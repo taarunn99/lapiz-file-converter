@@ -54,10 +54,15 @@ export function viewExtents(prims, V, filter) {
       const u = V.x[0] * x + V.x[1] * y + V.x[2] * z, v = V.y[0] * x + V.y[1] * y + V.y[2] * z;
       if (u < mnx) mnx = u; if (u > mxx) mxx = u; if (v < mny) mny = v; if (v > mxy) mxy = v;
     });
-    if (isFinite(mnx) && isFinite(mny) && Math.abs(mnx) < 1e15 && Math.abs(mxy) < 1e15) boxes.push([mnx, mny, mxx, mxy]);
+    let vis = null;
+    if (p.clip) { // only the part inside a block clip (XCLIP) is visible; outliers are still judged on the whole prim
+      const cb = clipExtents(p.clip, V);
+      if (cb) { vis = [Math.max(mnx, cb[0]), Math.max(mny, cb[1]), Math.min(mxx, cb[2]), Math.min(mxy, cb[3])]; if (vis[0] > vis[2] || vis[1] > vis[3]) continue; }
+    }
+    if (isFinite(mnx) && isFinite(mny) && Math.abs(mnx) < 1e15 && Math.abs(mxy) < 1e15) { const b = [mnx, mny, mxx, mxy]; if (vis) b.v = vis; boxes.push(b); }
   }
   if (!boxes.length) return null;
-  const full = boxes.reduce((a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])]);
+  const full = boxes.reduce((a, b) => { b = b.v || b; return [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])]; }, [Infinity, Infinity, -Infinity, -Infinity]);
   if (boxes.length < 10) return { box: full, dropped: 0 };
   // Drop only isolated stray objects (e.g. one block 100 m from the building), never real groups such as schedules,
   // notes or title blocks: split the objects at empty gaps along x or y; a side holding very few objects is dropped
@@ -89,7 +94,74 @@ export function viewExtents(prims, V, filter) {
       }
     }
   }
-  return { box: bboxOf(set), dropped: boxes.length - set.length };
+  return { box: bboxOf(set.map(b => b.v || b)), dropped: boxes.length - set.length }; // visible part of clipped prims
+}
+
+// ---- block clipping (XCLIP) ----
+// Prims inside a clipped block reference carry p.clip = { d (3D path, world), evenodd, n (clip normal), parent }.
+// A clip is exact when it is seen along its normal; in other views the block is drawn unclipped.
+const alongNormal = (c, V) => Math.abs(V.z[0] * c.n[0] + V.z[1] * c.n[1] + V.z[2] * c.n[2]) > 0.999;
+function clipExtents(c, V) {
+  if (c._eV === V) return c._ebox;
+  let box = c.parent ? clipExtents(c.parent, V) : null;
+  if (alongNormal(c, V)) {
+    const b = [Infinity, Infinity, -Infinity, -Infinity];
+    primPoints({ t: 'path', d: c.d }, (x, y, z) => {
+      const u = V.x[0] * x + V.x[1] * y + V.x[2] * z, v = V.y[0] * x + V.y[1] * y + V.y[2] * z;
+      if (u < b[0]) b[0] = u; if (u > b[2]) b[2] = u; if (v < b[1]) b[1] = v; if (v > b[3]) b[3] = v;
+    });
+    box = box ? [Math.max(box[0], b[0]), Math.max(box[1], b[1]), Math.min(box[2], b[2]), Math.min(box[3], b[3])] : b;
+  }
+  c._eV = V; c._ebox = box;
+  return box;
+}
+// Keeps the device clip stack equal to the clip chain of the current prim (nested clips intersect).
+function clipper(device, vt, P) {
+  const stack = [];
+  return {
+    cur: null, box: null,
+    set(c) {
+      const chain = [];
+      for (let k = c; k; k = k.parent) chain.unshift(k);
+      let k = 0;
+      while (k < stack.length && k < chain.length && stack[k] === chain[k]) k++;
+      while (stack.length > k) { device.restore(); stack.pop(); }
+      for (; k < chain.length; k++) {
+        const ck = chain[k];
+        device.save(); stack.push(ck);
+        if (ck._vt !== vt) { ck._vt = vt; ck._ops = alongNormal(ck, vt.V) ? opsTo2D(ck.d, P) : null; ck._box = ck._ops ? opsBox(ck._ops) : null; }
+        if (ck._ops) device.clip(ck._ops, ck.evenodd);
+      }
+      this.cur = c;
+      // sheet-space box of the active clips: prims entirely outside it are not written (no hidden text or paths in the PDF)
+      this.box = null;
+      for (const ck of stack) if (ck._box) this.box = this.box ? [Math.max(this.box[0], ck._box[0]), Math.max(this.box[1], ck._box[1]), Math.min(this.box[2], ck._box[2]), Math.min(this.box[3], ck._box[3])] : ck._box;
+    },
+    // true when prim p certainly draws nothing inside the active clips (conservative box, 1.5 mm margin for line widths)
+    hides(p) {
+      const b = this.box;
+      if (!b) return false;
+      let q = null;
+      if ((p.t === 'path' || p.t === 'hatch') && !p.widthW) q = opsBox(opsTo2D(p.d, P));
+      else if (p.t === 'text') {
+        const n = [...p.s].length * 1.2 + 0.5, o = p.org, ax = p.ax, ay = p.ay;
+        const pts = [[-0.5, -0.5], [n, -0.5], [n, 1.5], [-0.5, 1.5]].map(([u, v]) => P(o[0] + ax[0] * u + ay[0] * v, o[1] + ax[1] * u + ay[1] * v, o[2] + ax[2] * u + ay[2] * v));
+        q = [Math.min(...pts.map(t => t[0])), Math.min(...pts.map(t => t[1])), Math.max(...pts.map(t => t[0])), Math.max(...pts.map(t => t[1]))];
+      }
+      if (!q || !isFinite(q[0])) return false;
+      const m = 1.5;
+      return q[2] < b[0] - m || q[0] > b[2] + m || q[3] < b[1] - m || q[1] > b[3] + m;
+    },
+  };
+}
+function opsBox(ops) {
+  const b = [Infinity, Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < ops.length;) {
+    const op = ops[i]; const n = op === 0 || op === 1 ? 1 : op === 2 ? 3 : 0;
+    for (let k = 0; k < n; k++) { const x = ops[i + 1 + 2 * k], y = ops[i + 2 + 2 * k]; if (x < b[0]) b[0] = x; if (x > b[2]) b[2] = x; if (y < b[1]) b[1] = y; if (y > b[3]) b[3] = y; }
+    i += 1 + 2 * n;
+  }
+  return b;
 }
 
 // ---- styling ----
@@ -133,8 +205,11 @@ function drawPrims(prims, vt, device, styler, ctx) {
   const P = projector(vt);
   const scale = vt.scale;
   const solids = [];
+  const clips = clipper(device, vt, P);
   for (const p of prims) {
     if (ctx.frozen && ctx.frozen.size && p.layers && p.layers.some(l => ctx.frozen.has(l))) continue;
+    if ((p.clip || null) !== clips.cur) clips.set(p.clip || null);
+    if (p.clip && clips.box && clips.hides(p)) continue;
     switch (p.t) {
       case 'path': {
         const st = styler(p, scale);
@@ -226,10 +301,17 @@ function drawPrims(prims, vt, device, styler, ctx) {
       default: break;
     }
   }
+  clips.set(null);
   if (solids.length && solidsMod) {
-    try {
-      solidsMod.drawSolids(solids, vt, device, { visualStyle: ctx.visualStyle, styleFor: (p) => styler(p, scale), clipRectMM: ctx.clipRect, tolMM: 0.05 });
-    } catch (e) { if (ctx.warn) ctx.warn('3D: ' + e.message); }
+    const groups = new Map(); // solids of clipped block references are drawn inside their clip
+    for (const s of solids) { const k = s.clip || null; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(s); }
+    for (const [c, list] of groups) {
+      clips.set(c);
+      try {
+        solidsMod.drawSolids(list, vt, device, { visualStyle: ctx.visualStyle, styleFor: (p) => styler(p, scale), clipRectMM: ctx.clipRect, tolMM: 0.05 });
+      } catch (e) { if (ctx.warn) ctx.warn('3D: ' + e.message); }
+    }
+    clips.set(null);
   }
 }
 

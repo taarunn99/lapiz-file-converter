@@ -40,6 +40,131 @@ export function buildDrawing(db, fonts, extra = {}) {
   const dimstyles = new Map();
   for (const d of T.DIMSTYLE.entries) dimstyles.set(d.name.toLowerCase(), d);
 
+  // ---------- draw order (SORTENTSTABLE) ----------
+  // AutoCAD draws the entities of a block or space in ascending order of their sort handle; an entity that is
+  // not in the table sorts by its own handle. Blocks without a table keep their stored order.
+  const sortTables = extra.sortents instanceof Map && extra.sortents.size ? extra.sortents : null;
+  const orderCache = new WeakMap();
+  function drawOrder(ents, ownerHandle) {
+    if (!ents) return [];
+    if (!sortTables || ents.length < 2) return ents;
+    let res = orderCache.get(ents);
+    if (res) return res;
+    res = ents;
+    const owner = ownerHandle != null ? ownerHandle : ents[0].ownerBlockRecordSoftId;
+    const table = sortTables.get(String(owner || '').toUpperCase());
+    if (table) {
+      try {
+        const keyed = ents.map((e, i) => { const h = String(e.handle || '').toUpperCase(); return { e, i, k: BigInt('0x' + (table.get(h) || h)) }; });
+        keyed.sort((a, b) => (a.k < b.k ? -1 : a.k > b.k ? 1 : a.i - b.i));
+        res = keyed.map(x => x.e);
+      } catch (err) { res = ents; }
+    }
+    orderCache.set(ents, res);
+    return res;
+  }
+
+  // ---------- block clipping (XCLIP) ----------
+  // SPATIAL_FILTER reached through the insert's extension dictionary: ACAD_FILTER -> SPATIAL.
+  // Boundary vertices are in the clip coordinate system; block coordinates = inverse block transform (at clip time)
+  // x inverse(clip transform) x vertex. Inverted clips keep their hole in the ACAD_XREC_ROUNDTRIP xrecord.
+  const spatialFilters = new Map(((db.objects && db.objects.SPATIAL_FILTER) || []).map(f => [String(f.handle).toUpperCase(), f]));
+  let dictIndex = null;
+  function dictsOf() {
+    if (dictIndex) return dictIndex;
+    dictIndex = { byHandle: new Map(), byOwner: new Map(), xrec: new Map() };
+    for (const d of (db.objects && db.objects.DICTIONARY) || []) {
+      dictIndex.byHandle.set(String(d.handle).toUpperCase(), d);
+      const o = String(d.ownerHandle || '').toUpperCase();
+      if (spatialFilters.has(o)) dictIndex.byOwner.set(o, d);
+    }
+    for (const x of (db.objects && db.objects.XRECORD) || []) dictIndex.xrec.set(String(x.handle).toUpperCase(), x);
+    return dictIndex;
+  }
+  const m12 = (a) => (Array.isArray(a) && a.length >= 12 && a.slice(0, 12).every(v => typeof v === 'number' && isFinite(v)))
+    ? [a[0], a[4], a[8], a[1], a[5], a[9], a[2], a[6], a[10], a[3], a[7], a[11]] : null;
+  function inv12(M) {
+    const d = det3(M);
+    if (!(Math.abs(d) > 1e-300)) return null;
+    const [a, b, c, dd, e, f, g, h, i] = M;
+    const R = [(e * i - f * h) / d, (c * h - b * i) / d, (b * f - c * e) / d, (f * g - dd * i) / d, (a * i - c * g) / d, (c * dd - a * f) / d, (dd * h - e * g) / d, (b * g - a * h) / d, (a * e - b * dd) / d, 0, 0, 0];
+    const t = applyDir(R, M[9], M[10], M[11]);
+    R[9] = -t[0]; R[10] = -t[1]; R[11] = -t[2];
+    return R;
+  }
+  const rectOf = (q) => { const xs = q.map(v => v[0]), ys = q.map(v => v[1]); const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys); return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]; };
+  const boxArea = (q) => { if (!q.length) return Infinity; const r = rectOf(q); return (r[1][0] - r[0][0]) * (r[2][1] - r[0][1]); };
+  function blockClip(e) {
+    if (!spatialFilters.size || !e.ownerDictionaryHardId) return null;
+    if (e.__clip !== undefined) return e.__clip;
+    e.__clip = null;
+    const D = dictsOf();
+    const xd = D.byHandle.get(String(e.ownerDictionaryHardId).toUpperCase());
+    if (xd && xd.ownerHandle && xd.ownerHandle !== '0' && String(xd.ownerHandle).toUpperCase() !== String(e.handle).toUpperCase()) return null; // not this insert's (bound xref copies)
+    const fd = xd && xd.entries && xd.entries.ACAD_FILTER && D.byHandle.get(String(xd.entries.ACAD_FILTER).toUpperCase());
+    const sf = fd && fd.entries && fd.entries.SPATIAL && spatialFilters.get(String(fd.entries.SPATIAL).toUpperCase());
+    if (!sf || sf.clipBoundaryVisible === false) return null; // group 71: clipping on (XCLIP ON/OFF)
+    const T = m12(sf.matrix), IB = m12(sf.invertBlockMatrix);
+    const C2W = T ? inv12(T) : IDENT;
+    if (!C2W) return null;
+    const K = mmul(IB || IDENT, C2W); // clip coordinates -> block coordinates
+    const v2 = (arr) => (arr || []).filter(p => p && isFinite(p.x) && isFinite(p.y)).map(p => [p.x, p.y]);
+    let verts = v2(sf.vertices);
+    if (verts.length === 2) verts = rectOf(verts);
+    if (verts.length < 3) return null;
+    let outer = verts, inner = null;
+    // inverted clip (AutoCAD 2015+): hole = the smaller of the boundary and ACAD_INVERTEDCLIP_ROUNDTRIP, outer = extents of the
+    // ACAD_INVERTEDCLIP_ROUNDTRIP_COMPARE polygon
+    const sx = D.byOwner.get(String(sf.handle).toUpperCase());
+    const xr = sx && sx.entries && sx.entries.ACAD_XREC_ROUNDTRIP && D.xrec.get(String(sx.entries.ACAD_XREC_ROUNDTRIP).toUpperCase());
+    if (xr && Array.isArray(xr.data)) {
+      const sec = {}; let cur = null;
+      for (const t of xr.data) {
+        if (t.code === 102) { cur = String(t.value); sec[cur] = []; } else if (cur && t.code === 10 && t.value) sec[cur].push(t.value);
+      }
+      if (sec.ACAD_INVERTEDCLIP_ROUNDTRIP) {
+        let hole = v2(sec.ACAD_INVERTEDCLIP_ROUNDTRIP);
+        if (hole.length === 2) hole = rectOf(hole);
+        if (boxArea(verts) < boxArea(hole)) hole = verts;
+        const cmp = v2(sec.ACAD_INVERTEDCLIP_ROUNDTRIP_COMPARE);
+        if (hole.length >= 3) { inner = hole; outer = rectOf(cmp.length >= 3 ? cmp : verts.concat(hole)); }
+      }
+    }
+    const toBlock = (q) => q.map(v => apply(K, v[0], v[1], 0));
+    const zc = (sf.frontClippingPlaneFlag || sf.backClippingPlaneFlag) ? {
+      front: sf.frontClippingPlaneFlag ? sf.frontClippingPlaneDistance : null, back: sf.backClippingPlaneFlag ? sf.backClippingPlaneDistance : null, W2C: inv12(K),
+    } : null;
+    e.__clip = { outer: toBlock(outer), inner: inner ? toBlock(inner) : null, n: applyDir(K, 0, 0, 1), zc };
+    return e.__clip;
+  }
+  // clip region in world coordinates for one placement M of the block (block coordinates -> world)
+  function worldClip(c, M, parent) {
+    const p = new Path3();
+    for (const poly of c.inner ? [c.outer, c.inner] : [c.outer]) { poly.forEach((q, i) => { const w = apply(M, q[0], q[1], q[2]); if (i) p.lineTo(w); else p.moveTo(w); }); p.close(); }
+    return { d: p.d, evenodd: true, n: vnorm(applyDir(M, c.n[0], c.n[1], c.n[2])), parent: parent || null };
+  }
+  // front / back clipping planes: drop the primitives that lie entirely in front of or behind them
+  function depthClip(out, from, c, M) {
+    const zc = c.zc, Mi = inv12(M);
+    if (!zc || !zc.W2C || !Mi) return;
+    const W2C = mmul(zc.W2C, Mi);
+    // front plane at +front along the clip normal; the back distance is read as lying behind the boundary plane
+    // whatever its stored sign (no sample file has either plane, so this errs on keeping geometry)
+    const lo = zc.back != null ? -Math.abs(zc.back) : -Infinity;
+    const hi = zc.front != null ? zc.front : Infinity;
+    let k = from;
+    for (let i = from; i < out.length; i++) {
+      const p = out[i];
+      let zmin = Infinity, zmax = -Infinity;
+      const z = (x, y, w) => { const q = W2C[2] * x + W2C[5] * y + W2C[8] * w + W2C[11]; if (q < zmin) zmin = q; if (q > zmax) zmax = q; };
+      if (p.d) for (let j = 0; j < p.d.length;) { const op = p.d[j]; const nn = op === 0 || op === 1 ? 1 : op === 2 ? 3 : 0; for (let s = 0; s < nn; s++) z(p.d[j + 1 + 3 * s], p.d[j + 2 + 3 * s], p.d[j + 3 + 3 * s]); j += 1 + 3 * nn; }
+      else if (p.org) z(...p.org); else if (p.at) z(...p.at); else if (p.pts) for (const q of p.pts) z(...q);
+      if (zmax < lo - 1e-9 || zmin > hi + 1e-9) continue;
+      out[k++] = p;
+    }
+    out.length = k;
+  }
+
   const LTSCALE = H.LTSCALE > 0 ? H.LTSCALE : 1;
   const lwDefault = (extra.LWDEFAULT > 0 ? extra.LWDEFAULT : 25) / 100;
   const PDMODE = extra.PDMODE ?? H.PDMODE ?? 0, PDSIZE = extra.PDSIZE ?? H.PDSIZE ?? 0;
@@ -116,10 +241,12 @@ export function buildDrawing(db, fonts, extra = {}) {
   // ---------- emit ----------
   let order = 0;
   function mkBase(ctx, props, e) {
-    return {
+    const b = {
       color: props.color, lw: props.lw, layers: ctx.layerChain.concat(props.layer),
       handle: e && e.handle, o: order++, tr: e && e.transparency ? transparencyOf(e.transparency) : 0,
     };
+    if (ctx.clip) b.clip = ctx.clip;
+    return b;
   }
   function transparencyOf(t) {
     // DWG transparency: 0x020000TT -> alpha byte TT (0=transparent,255 opaque)
@@ -829,6 +956,7 @@ export function buildDrawing(db, fonts, extra = {}) {
       ltMul: ctx.ltMul * meanScale(M) / meanScale(ctx.M),
       layerChain: ctx.layerChain.concat(props.layer),
       space: ctx.space,
+      clip: ctx.clip || null,
     };
   }
   function insertVisible(e, ctx, props) {
@@ -838,7 +966,7 @@ export function buildDrawing(db, fonts, extra = {}) {
     return true;
   }
   function drawBlock(out, ctx, block) {
-    for (const ent of block.entities) drawEntity(out, ctx, ent);
+    for (const ent of drawOrder(block.entities, block.handle)) drawEntity(out, ctx, ent);
   }
   let expansions = 0;
   function insert(out, ctx, e) {
@@ -848,6 +976,8 @@ export function buildDrawing(db, fonts, extra = {}) {
     const block = blocks.get(e.name);
     const props = resolve(e, ctx);
     if (!insertVisible(e, ctx, props)) return;
+    const xclip = blockClip(e);
+    let attClip = null;
     if (block && !block.name.startsWith('*') || block) {
       const bp = block ? (block.basePoint || { x: 0, y: 0, z: 0 }) : { x: 0, y: 0, z: 0 };
       const Mo = mmul(ctx.M, ocsMatrix(e.extrusionDirection));
@@ -858,11 +988,19 @@ export function buildDrawing(db, fonts, extra = {}) {
         if (rows > 1 || cols > 1) M = mmul(M, translate(c * (e.columnSpacing || 0), r * (e.rowSpacing || 0), 0));
         M = mmul(M, scale(e.xScale || 1, e.yScale || 1, e.zScale || 1));
         M = mmul(M, translate(-bp.x, -bp.y, -(bp.z || 0)));
-        if (block) drawBlock(out, childCtx(ctx, e, props, M, e.name), block);
+        if (!block) continue;
+        const cctx = childCtx(ctx, e, props, M, e.name);
+        if (xclip) { cctx.clip = worldClip(xclip, M, ctx.clip); if (!attClip) attClip = cctx.clip; }
+        const from = out.length;
+        drawBlock(out, cctx, block);
+        if (xclip && xclip.zc) depthClip(out, from, xclip, M);
+        // clip frame: plotted only when XCLIPFRAME = 1
+        if (xclip && H.XCLIPFRAME === 1 && visible(e, ctx, props)) emitPath(out, ctx, props, e, { d: cctx.clip.d, empty: false }, { nodash: true });
       }
     }
     if (e.attribs) {
       const cctx = { ...ctx, byBlock: { color: props.color, ltype: props.ltName, lw: props.lw } };
+      if (attClip) cctx.clip = attClip;
       for (const a of e.attribs) drawEntity(out, cctx, a);
     }
   }
@@ -1057,7 +1195,7 @@ export function buildDrawing(db, fonts, extra = {}) {
   function compileBlockRecord(br, space) {
     const out = [];
     const ctx = rootCtx(space);
-    for (const e of br.entities || []) drawEntity(out, ctx, e);
+    for (const e of drawOrder(br.entities || [], br.handle)) drawEntity(out, ctx, e);
     return out;
   }
 

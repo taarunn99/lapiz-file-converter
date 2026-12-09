@@ -401,6 +401,37 @@ function stripMTextEmbeddedObjects(bytes) {
   return out;
 }
 
+// Draw order (DRAWORDER command): SORTENTSTABLE objects, which the converter does not keep.
+// Returns Map(block record handle -> Map(entity handle -> sort handle)), all handles as upper case hex.
+function readSortents(dwgPtr) {
+  const W = lib.wasmInstance;
+  const out = new Map();
+  const ref = (r) => {
+    if (!r) return null;
+    const a = r.absolute_ref;
+    if (a != null && a != 0) return hx(a);
+    const v = r.handleref && r.handleref.value;
+    return v != null && v != 0 ? hx(v) : null;
+  };
+  const n = W.dwg_get_num_objects(dwgPtr);
+  for (let i = 0; i < n; i++) {
+    const obj = W.dwg_get_object(dwgPtr, i);
+    if (!obj || W.dwg_object_get_fixedtype(obj) !== 715) continue; // DWG_TYPE_SORTENTSTABLE
+    try {
+      const tio = W.dwg_object_to_object_tio(obj);
+      const v = (f) => lib.dwg_dynapi_entity_value(tio, f).data;
+      const num = v('num_ents');
+      if (!(num > 0)) continue;
+      const owner = hx(lib.dwg_ref_get_absref(v('block_owner')));
+      const E = lib.dwg_ptr_to_object_ref_array(v('ents'), num), S = lib.dwg_ptr_to_object_ref_array(v('sort_ents'), num);
+      const m = out.get(owner) || new Map();
+      for (let k = 0; k < num; k++) { const he = ref(E[k]), hs = ref(S[k]); if (he && hs) m.set(he, hs); }
+      if (m.size) out.set(owner, m);
+    } catch (e) { /* skip this table */ }
+  }
+  return out;
+}
+
 function readDb(bytes, fileName) {
   const isDxf = /\.dxf$/i.test(fileName) || isDxfText(bytes);
   if (isDxf && !isBinaryDxf(bytes)) { try { bytes = stripMTextEmbeddedObjects(bytes); } catch (e) { /* read as is */ } }
@@ -412,6 +443,7 @@ function readDb(bytes, fileName) {
     db = lib.convert(dwg);
     extra = readExtra(dwg);
     try { extra.raw = readRawInfo(lib, dwg, db, isDxf); } catch (e) { /* ignore */ }
+    try { extra.sortents = readSortents(dwg); } catch (e) { /* no draw order */ }
     try { const more = readExtraInserts(dwg, db); if (more.length) db.entities.push(...more); } catch (e) { /* ignore */ }
     try { const more = readLegacyExtras(dwg, db, !isDxf && isPreR13(bytes), isDxf); if (more.length) db.entities.push(...more); } catch (e) { /* ignore */ }
     if (isDxf) { try { applyDxfFixes(db, scanDxfFixes(bytes)); } catch (e) { /* ignore */ } }
