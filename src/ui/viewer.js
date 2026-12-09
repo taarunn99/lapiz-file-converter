@@ -33,18 +33,7 @@ export class SheetViewer {
   _watchDpr() {
     if (typeof matchMedia !== 'function') return;
     const mq = matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
-    const on = () => {
-      mq.removeEventListener('change', on);
-      const nd = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
-      if (nd !== this.dpr) {
-        const f = nd / this.dpr;
-        this.dpr = nd;
-        if (this.state) this.state = { s: this.state.s * f, x: this.state.x * f, y: this.state.y * f };
-        this.snap = null;
-        this.resize();
-      }
-      this._watchDpr();
-    };
+    const on = () => { mq.removeEventListener('change', on); this.resize(); this._watchDpr(); };
     mq.addEventListener('change', on);
     this._dpr = { mq, on };
   }
@@ -61,6 +50,13 @@ export class SheetViewer {
     this.errEl.classList.remove('hidden');
   }
   resize() {
+    const nd = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+    if (nd !== this.dpr) { // same view, new pixel density
+      const f = nd / this.dpr;
+      this.dpr = nd;
+      if (this.state) this.state = { s: this.state.s * f, x: this.state.x * f, y: this.state.y * f };
+      this.snap = null;
+    }
     const r = this.canvas.getBoundingClientRect();
     if (!r.width || !r.height) return;
     const W = Math.round(r.width * this.dpr), H = Math.round(r.height * this.dpr);

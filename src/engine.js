@@ -736,7 +736,8 @@ export async function openDrawing(buffer, fileName = 'drawing.dwg', opts = {}) {
   if (read.converted) {
     doc.converted = read.converted;
     warnings.unshift(`This ${read.convertedLabel} file was converted inside your browser so it could be shown. Nothing was uploaded.`);
-  } else if (looksDamaged(read)) {
+  } else if (looksDamaged(read) && (db.entities.length || db.tables.BLOCK_RECORD.entries.some(b => (b.entities || []).length))) {
+    // (a file with nothing readable at all gets the page's "Nothing could be read" note instead)
     doc.damaged = true;
     warnings.unshift('This file looks damaged, part of the drawing may be missing.');
   }
