@@ -64,10 +64,10 @@ export class Progress {
     const N = 14, T = 6 * Math.max(200, tau);
     const total = jump + T;
     const frames = [{ transform: `scaleX(${v0})`, offset: 0, easing: 'ease-out' }];
-    if (jump) frames.push({ transform: `scaleX(${a})`, offset: jump / total });
+    if (jump) frames.push({ transform: `scaleX(${a})`, offset: Math.min(1, jump / total) });
     for (let i = 1; i <= N; i++) {
       const t = T * i / N;
-      frames.push({ transform: `scaleX(${(c - (c - a) * Math.exp(-t / tau)).toFixed(4)})`, offset: (jump + t) / total });
+      frames.push({ transform: `scaleX(${(c - (c - a) * Math.exp(-t / tau)).toFixed(4)})`, offset: i === N ? 1 : Math.min(1, (jump + t) / total) });
     }
     this._play(frames, total);
   }
