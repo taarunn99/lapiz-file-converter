@@ -1,0 +1,907 @@
+// Compiles a libredwg-web DwgDatabase into display primitives (3D, WCS or paper space units).
+import { ACI, rgbInt } from './colors.js';
+import {
+  IDENT, mmul, apply, applyP, applyDir, translate, scale, rotZ, ocsMatrix, meanScale, Path3, arcToPath, bulgeTo, det3,
+  vlen, vnorm, vcross,
+} from './math3.js';
+import { decodeTextCodes, parseMText } from './text.js';
+import { evalSpline, interpolateFitSpline } from './spline.js';
+import { buildHatch } from './hatch.js';
+
+export const LW_TABLE = [0, 5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60, 70, 80, 90, 100, 106, 120, 140, 158, 200, 211];
+const LW_BYLAYER = 29, LW_BYBLOCK = 30, LW_DEFAULT = 31;
+
+export function buildDrawing(db, fonts, extra = {}) {
+  const T = db.tables;
+  const H = db.header || {};
+  const layers = new Map();
+  const layersByHandle = new Map();
+  for (const l of T.LAYER.entries) { layers.set(l.name, l); layersByHandle.set(String(l.handle).toUpperCase(), l); }
+  const ltypes = new Map();
+  for (const lt of T.LTYPE.entries) ltypes.set(lt.name.toLowerCase(), lt);
+  const blocks = new Map(), blocksByHandle = new Map();
+  for (const b of T.BLOCK_RECORD.entries) { blocks.set(b.name, b); blocksByHandle.set(String(b.handle).toUpperCase(), b); }
+  // Some files only list top level entities in db.entities: attach them to their owner block
+  {
+    const seen = new Map();
+    for (const b of T.BLOCK_RECORD.entries) { const s = new Set(); for (const e of b.entities || []) s.add(e.handle); seen.set(b, s); }
+    for (const e of db.entities || []) {
+      const b = blocksByHandle.get(String(e.ownerBlockRecordSoftId || '').toUpperCase());
+      if (!b) continue;
+      const s = seen.get(b);
+      if (s.has(e.handle)) continue;
+      if (!b.entities) b.entities = [];
+      b.entities.push(e); s.add(e.handle);
+    }
+  }
+  const styles = new Map();
+  for (const s of T.STYLE.entries) styles.set(s.name.toLowerCase(), s);
+  const dimstyles = new Map();
+  for (const d of T.DIMSTYLE.entries) dimstyles.set(d.name.toLowerCase(), d);
+
+  const LTSCALE = H.LTSCALE > 0 ? H.LTSCALE : 1;
+  const lwDefault = (extra.LWDEFAULT > 0 ? extra.LWDEFAULT : 25) / 100;
+  const PDMODE = extra.PDMODE ?? H.PDMODE ?? 0, PDSIZE = extra.PDSIZE ?? H.PDSIZE ?? 0;
+  const FILLMODE = extra.FILLMODE ?? 1;
+  const textStrings = [];
+
+  // ---------- property resolution ----------
+  // DXF input and old DWGs carry no reliable plot flag: only honour it when some layer has it set
+  const plotFlagReliable = T.LAYER.entries.some(l => l.plotFlag);
+  const noPlot = (L) => (plotFlagReliable && L.plotFlag === 0) || /^defpoints$/i.test(L.name || '');
+  const layerOf = (name) => layers.get(name) || layers.get('0') || { name: '0', colorIndex: 7, lineType: 'Continuous', lineweight: LW_DEFAULT, plotFlag: 1 };
+
+  function layerColor(L) {
+    if (L.colorIndex === 256 || L.colorIndex == null) return { rgb: rgbInt(L.color ?? 0xffffff), aci: null };
+    const ci = Math.abs(L.colorIndex) || 7;
+    return { rgb: ACI[ci] || ACI[7], aci: ci };
+  }
+
+  function resolve(e, ctx) {
+    // effective layer for ByLayer
+    const eLayerName = (e.layer === '0' && ctx.inheritLayer) ? ctx.inheritLayer : (e.layer || '0');
+    const L = layerOf(eLayerName);
+    let color;
+    if (e.color != null && e.color !== undefined && typeof e.color === 'number' && (e.colorIndex == null || e.colorIndex === 256 || e.colorIndex === 257 || e.colorIndex < 0 || e.colorIndex > 0)) {
+      // true color set on entity
+      color = e.colorIndex === 0 ? ctx.byBlock.color : { rgb: rgbInt(e.color), aci: (e.colorIndex > 0 && e.colorIndex < 256) ? e.colorIndex : null };
+    } else if (e.colorIndex === 0) color = ctx.byBlock.color;
+    else if (e.colorIndex == null || e.colorIndex === 256 || e.colorIndex === 257) color = layerColor(L);
+    else color = { rgb: ACI[e.colorIndex] || ACI[7], aci: e.colorIndex };
+    // linetype
+    let lt = e.lineType || 'ByLayer';
+    const ltl = lt.toLowerCase();
+    let ltName;
+    if (ltl === 'bylayer') ltName = L.lineType || 'Continuous';
+    else if (ltl === 'byblock') ltName = ctx.byBlock.ltype || 'Continuous';
+    else ltName = lt;
+    // lineweight
+    let lwi = e.lineweight;
+    let lw;
+    if (lwi == null || lwi === LW_BYLAYER) lw = lwFromIndex(L.lineweight);
+    else if (lwi === LW_BYBLOCK) lw = ctx.byBlock.lw;
+    else lw = lwFromIndex(lwi);
+    return { color, ltName, lw, ltScale: (e.lineTypeScale > 0 ? e.lineTypeScale : 1), layer: eLayerName };
+  }
+  function lwFromIndex(i) {
+    if (i == null || i === LW_DEFAULT || i === LW_BYLAYER || i === LW_BYBLOCK) return null; // default
+    if (i >= 0 && i < LW_TABLE.length) return LW_TABLE[i] / 100;
+    if (i > 31) return i / 100;
+    return null;
+  }
+  function dashFor(ltName, ltScale, ctx) {
+    if (!ltName) return null;
+    const lt = ltypes.get(String(ltName).toLowerCase());
+    if (!lt || !lt.pattern || !lt.pattern.length || !(lt.totalPatternLength > 0)) return null;
+    const f = ltScale * ctx.ltMul;
+    const pat = lt.pattern.map(p => p.elementLength * f);
+    if (!pat.some(v => v < 0)) return null; // all dashes: continuous
+    return pat;
+  }
+  function visible(e, ctx, props) {
+    if (e.isVisible === false) return false;
+    const L = layerOf(e.layer || '0');
+    if (e.layer === '0' && ctx.inheritLayer) {
+      // floats with the insert: hidden only if the insert's layer is off/frozen
+      const IL = layerOf(ctx.inheritLayer);
+      if (IL.off || IL.frozen || noPlot(IL)) return false;
+      return true;
+    }
+    if (L.off || L.frozen) return false;
+    if (noPlot(L)) return false;
+    return true;
+  }
+
+  // ---------- emit ----------
+  let order = 0;
+  function mkBase(ctx, props, e) {
+    return {
+      color: props.color, lw: props.lw, layers: ctx.layerChain.concat(props.layer),
+      handle: e && e.handle, o: order++, tr: e && e.transparency ? transparencyOf(e.transparency) : 0,
+    };
+  }
+  function transparencyOf(t) {
+    // DWG transparency: 0x020000TT -> alpha byte TT (0=transparent,255 opaque)
+    if (typeof t !== 'number' || t === 0) return 0;
+    const type = (t >>> 24) & 0xff;
+    if (type === 0x02) { const a = t & 0xff; return 1 - a / 255; }
+    return 0;
+  }
+  function emitPath(out, ctx, props, e, path, { fill = false, stroke = true, width = 0, evenodd = true, nodash = false } = {}) {
+    if (path.empty) return;
+    const p = mkBase(ctx, props, e);
+    p.t = 'path'; p.d = path.d; p.fill = fill; p.stroke = stroke; p.evenodd = evenodd;
+    if (stroke && !nodash) p.dash = dashFor(props.ltName, props.ltScale, ctx);
+    if (width) p.widthW = width;
+    out.push(p);
+  }
+
+  // ---------- text ----------
+  function styleOf(name) { return styles.get(String(name || 'standard').toLowerCase()) || styles.get('standard') || { widthFactor: 1, obliqueAngle: 0, font: 'txt' }; }
+
+  // Emit a single line of text. origin (WCS 3D), xdir/ydir unit vectors in WCS (text plane), height (cap height), wf width factor,
+  // oblique (rad). str may contain special codes already decoded.
+  function emitTextRun(out, ctx, props, e, str, fontKey, origin, xd, yd, h, wf, oblique, deco) {
+    if (!str) return 0;
+    textStrings.push(str);
+    const fm = fonts.metrics(fontKey);
+    const em = h / fm.cap;
+    let x = 0;
+    for (const run of fonts.runs(str, fontKey)) {
+      const rm = fonts.metrics(run.key);
+      const emR = h / fm.cap; // keep the size of the primary font
+      const w = fonts.width(run.s, run.key) * emR * wf;
+      const o = [origin[0] + xd[0] * x, origin[1] + xd[1] * x, origin[2] + xd[2] * x];
+      const tanO = Math.tan(oblique || 0);
+      const ax = [xd[0] * emR * wf, xd[1] * emR * wf, xd[2] * emR * wf];
+      const ay = [(yd[0] + xd[0] * tanO) * emR, (yd[1] + xd[1] * tanO) * emR, (yd[2] + xd[2] * tanO) * emR];
+      const p = mkBase(ctx, props, e);
+      p.t = 'text'; p.s = run.s; p.font = run.key; p.org = o; p.ax = ax; p.ay = ay;
+      out.push(p);
+      x += w;
+      void rm;
+    }
+    const total = x;
+    if (deco && (deco.underline || deco.overline || deco.strike)) {
+      const mk = (yy) => { const pth = new Path3(); const a = [origin[0] + yd[0] * yy, origin[1] + yd[1] * yy, origin[2] + yd[2] * yy]; pth.moveTo(a); pth.lineTo([a[0] + xd[0] * total, a[1] + xd[1] * total, a[2] + xd[2] * total]); emitPath(out, ctx, props, e, pth, { nodash: true }); };
+      if (deco.underline) mk(-h * 0.2);
+      if (deco.overline) mk(h * 1.2);
+      if (deco.strike) mk(h * 0.5);
+    }
+    return total;
+  }
+  function textWidth(str, fontKey, h, wf) {
+    const fm = fonts.metrics(fontKey); const em = h / fm.cap;
+    let w = 0; for (const r of fonts.runs(str, fontKey)) w += fonts.width(r.s, r.key);
+    return w * em * wf;
+  }
+
+  // TEXT / ATTRIB / ATTDEF
+  function drawText(out, ctx, e, tb, overrideStr) {
+    const props = resolve(e, ctx);
+    if (!visible(e, ctx, props)) return;
+    const st = styleOf(tb.styleName);
+    let h = tb.textHeight > 0 ? tb.textHeight : (st.fixedTextHeight > 0 ? st.fixedTextHeight : 2.5);
+    let wf = tb.xScale > 0 ? tb.xScale : (st.widthFactor > 0 ? st.widthFactor : 1);
+    const oblique = tb.obliqueAngle || 0;
+    const fontKey = fonts.pick(st.font || st.extendedFont, false);
+    const runs = decodeTextCodes(overrideStr != null ? overrideStr : tb.text);
+    const full = runs.map(r => r.text).join('');
+    if (!full.trim()) return;
+    const N = tb.extrusionDirection;
+    const Mo = mmul(ctx.M, ocsMatrix(N));
+    const z = tb.elevation || 0;
+    const halign = tb.halign | 0, valign = tb.valign | 0;
+    const p1 = [tb.startPoint.x, tb.startPoint.y], p2 = tb.endPoint ? [tb.endPoint.x, tb.endPoint.y] : p1;
+    let rot = tb.rotation || 0;
+    let width = textWidth(full, fontKey, h, wf);
+    let anchor = p1;
+    const fm = fonts.metrics(fontKey);
+    if (halign === 3 || halign === 5) { // aligned / fit
+      const dx = p2[0] - p1[0], dy = p2[1] - p1[1], L = Math.hypot(dx, dy);
+      if (L > 1e-9 && width > 1e-12) {
+        rot = Math.atan2(dy, dx);
+        const f = L / width;
+        if (halign === 3) { h *= f; wf *= 1; } else wf *= f;
+        width = L;
+      }
+      anchor = p1;
+    } else if (halign !== 0 || valign !== 0) anchor = p2;
+    // local offsets
+    let ox = 0, oy = 0;
+    if (halign === 1 || halign === 4) ox = -width / 2; else if (halign === 2) ox = -width;
+    if (halign === 4 && valign === 0) oy = -h / 2; // MIDDLE: vertical middle of cap height
+    else if (valign === 1) oy = fm.desc / fm.cap * h; // bottom
+    else if (valign === 2) oy = -h / 2;
+    else if (valign === 3) oy = -h;
+    if (halign === 3 || halign === 5) ox = 0;
+    // mirror flags
+    const gf = tb.generationFlag | 0;
+    let sx = (gf & 2) ? -1 : 1, sy = (gf & 4) ? -1 : 1;
+    const c = Math.cos(rot), s = Math.sin(rot);
+    // local text frame in OCS
+    const ox2 = ox * sx, oy2 = oy * sy;
+    const orgO = [anchor[0] + c * ox2 - s * oy2, anchor[1] + s * ox2 + c * oy2];
+    const org = apply(Mo, orgO[0], orgO[1], z);
+    let xd = applyDir(Mo, c * sx, s * sx, 0), yd = applyDir(Mo, -s * sy, c * sy, 0);
+    // keep the length scale of the block transform
+    let x = 0;
+    for (const r of runs) {
+      const o = [org[0] + xd[0] * x, org[1] + xd[1] * x, org[2] + xd[2] * x];
+      x += emitTextRun(out, ctx, props, e, r.text, fontKey, o, xd, yd, h, wf, oblique * sx * sy, r);
+    }
+  }
+
+  // MTEXT
+  function drawMText(out, ctx, e, opts = {}) {
+    const props = opts.props || resolve(e, ctx);
+    if (!opts.props && !visible(e, ctx, props)) return;
+    const st = styleOf(e.styleName);
+    const baseH = e.textHeight > 0 ? e.textHeight : (st.fixedTextHeight > 0 ? st.fixedTextHeight : 2.5);
+    const baseWf = st.widthFactor > 0 ? st.widthFactor : 1;
+    const baseFont = fonts.pick(st.font || st.extendedFont, false);
+    const paras = parseMText(e.text);
+    const boxW = e.rectWidth > 0 ? e.rectWidth : 0;
+    const spacingF = (e.lineSpacing > 0 ? e.lineSpacing : 1);
+    // layout lines: each line = { items:[{kind, str, font, h, wf, color, x, deco, stack}], width, h }
+    const lines = [];
+    for (const para of paras) {
+      let line = { items: [], width: 0, h: baseH, align: para.align };
+      const pushLine = () => { lines.push(line); line = { items: [], width: 0, h: baseH, align: para.align }; };
+      for (const it of para.items) {
+        const h = (it.h || baseH) * (it.hRel || 1);
+        const wf = it.wf || baseWf;
+        const font = it.font ? fonts.pick(it.font, it.bold) : baseFont;
+        if (it.tab) { const tabW = baseH * 4; const nx = Math.ceil((line.width + 1e-9) / tabW) * tabW; line.width = nx; continue; }
+        if (it.stack) {
+          const sh = h * 0.7;
+          const wa = textWidth(it.stack.a, font, sh, wf), wb = textWidth(it.stack.b, font, sh, wf);
+          const w = Math.max(wa, wb) + h * 0.2;
+          if (boxW && line.width + w > boxW + 1e-9 && line.items.length) pushLine();
+          line.items.push({ stack: it.stack, font, h, wf, color: it.color, x: line.width, w, wa, wb });
+          line.width += w; line.h = Math.max(line.h, h);
+          continue;
+        }
+        const text = it.text || '';
+        if (!boxW) {
+          const w = textWidth(text, font, h, wf);
+          line.items.push({ str: text, font, h, wf, color: it.color, x: line.width, w, deco: it, oblique: it.oblique });
+          line.width += w; line.h = Math.max(line.h, h);
+          continue;
+        }
+        // word wrap
+        const words = text.split(/(\s+)/);
+        let cur = '';
+        let curX = line.width;
+        for (const wd of words) {
+          if (!wd) continue;
+          const cand = cur + wd;
+          const wc = textWidth(cand, font, h, wf);
+          if (curX + wc > boxW + 1e-6 && (cur.trim() || line.items.length) && !/^\s+$/.test(wd)) {
+            if (cur) { const w = textWidth(cur.replace(/\s+$/, ''), font, h, wf); line.items.push({ str: cur.replace(/\s+$/, ''), font, h, wf, color: it.color, x: curX, w, deco: it, oblique: it.oblique }); line.width = curX + w; line.h = Math.max(line.h, h); }
+            pushLine();
+            cur = wd; curX = 0;
+          } else cur = cand;
+        }
+        if (cur) { const w = textWidth(cur, font, h, wf); line.items.push({ str: cur, font, h, wf, color: it.color, x: curX, w, deco: it, oblique: it.oblique }); line.width = curX + w; line.h = Math.max(line.h, h); }
+      }
+      lines.push(line);
+    }
+    // strip trailing empty lines
+    while (lines.length > 1 && !lines[lines.length - 1].items.length) lines.pop();
+    for (const ln of lines) for (const it of ln.items) if (it.str) textStrings.push(it.str);
+    if (!lines.some(l => l.items.some(it => (it.str && it.str.trim()) || it.stack))) return;
+    const fm = fonts.metrics(baseFont);
+    const capF = 1;
+    // baselines
+    const lineGap = baseH * (5 / 3) * spacingF;
+    const ys = []; let y = 0;
+    lines.forEach((ln, i) => { if (i === 0) y = -ln.h * capF; else y -= Math.max(lineGap, ln.h * (5 / 3) * spacingF); ys.push(y); });
+    const maxW = Math.max(...lines.map(l => l.width), 0);
+    const ap = e.attachmentPoint || 1;
+    const col = (ap - 1) % 3, row = Math.floor((ap - 1) / 3);
+    const refW = boxW || maxW;
+    let ay = 0;
+    const lastY = ys[ys.length - 1];
+    if (row === 0) ay = 0;
+    else if (row === 1) ay = (0 + lastY) / 2 - 0;
+    else ay = lastY - baseH * (fm.desc / fm.cap) * 0.0; // bottom aligns to last baseline (AutoCAD uses extents)
+    if (row === 1) ay = lastY / 2;
+    if (row === 2) ay = lastY;
+    const ax = col === 0 ? 0 : col === 1 ? refW / 2 : refW;
+    // orientation
+    const N = e.extrusionDirection || { x: 0, y: 0, z: 1 };
+    let xdir;
+    const dirv = e.direction;
+    if (dirv && vlen([dirv.x, dirv.y, dirv.z || 0]) > 1e-9) xdir = vnorm([dirv.x, dirv.y, dirv.z || 0]);
+    else {
+      const Mo = ocsMatrix(N); const r = e.rotation || 0;
+      xdir = vnorm(applyDir(Mo, Math.cos(r), Math.sin(r), 0));
+    }
+    const nrm = vnorm([N.x ?? 0, N.y ?? 0, N.z ?? 1]);
+    const ydir = vnorm(vcross(nrm, xdir));
+    const ins = e.insertionPoint;
+    // world frame through ctx.M
+    const W = (lx, ly) => apply(ctx.M, ins.x + xdir[0] * lx + ydir[0] * ly, ins.y + xdir[1] * lx + ydir[1] * ly, (ins.z || 0) + xdir[2] * lx + ydir[2] * ly);
+    const XD = applyDir(ctx.M, xdir[0], xdir[1], xdir[2]), YD = applyDir(ctx.M, ydir[0], ydir[1], ydir[2]);
+    // background fill
+    if (e.backgroundFill && (e.backgroundFill & 1) && opts.allowBg !== false) {
+      const sc = e.fillBoxScale > 0 ? e.fillBoxScale : 1.5;
+      const m = baseH * (sc - 1);
+      const x0 = -ax - m, x1 = -ax + refW + m, y0 = lastY - ay - baseH * 0.3 - m, y1 = -ay + m;
+      const pth = new Path3(); pth.moveTo(W(x0, y0)); pth.lineTo(W(x1, y0)); pth.lineTo(W(x1, y1)); pth.lineTo(W(x0, y1)); pth.close();
+      const bgc = (e.backgroundFill & 2) ? { rgb: [255, 255, 255], aci: null, bg: true } : (e.backgroundFillColor != null ? { rgb: rgbInt(e.backgroundFillColor), aci: null } : { rgb: [255, 255, 255], bg: true });
+      emitPath(out, ctx, { ...props, color: bgc }, e, pth, { fill: true, stroke: false });
+    }
+    lines.forEach((ln, i) => {
+      let lx = 0;
+      const al = ln.align || (col === 0 ? 'l' : col === 1 ? 'c' : 'r');
+      if (al === 'c') lx = (refW - ln.width) / 2; else if (al === 'r') lx = refW - ln.width;
+      for (const it of ln.items) {
+        const c = it.color ? (it.color.aci != null ? (it.color.aci === 0 ? ctx.byBlock.color : it.color.aci === 256 ? props.color : { rgb: ACI[it.color.aci] || ACI[7], aci: it.color.aci }) : { rgb: rgbInt(it.color.rgb), aci: null }) : props.color;
+        const pr = { ...props, color: c };
+        const bx = lx + it.x - ax, by = ys[i] - ay;
+        if (it.stack) {
+          const sh = it.h * 0.7;
+          if (it.stack.type === '^') {
+            // superscript/subscript tolerance style
+            emitTextRun(out, ctx, pr, e, it.stack.a, it.font, W(bx, by + it.h * 0.45), XD, YD, sh, it.wf, 0);
+            emitTextRun(out, ctx, pr, e, it.stack.b, it.font, W(bx, by - it.h * 0.25), XD, YD, sh, it.wf, 0);
+          } else {
+            emitTextRun(out, ctx, pr, e, it.stack.a, it.font, W(bx + (it.w - it.wa) / 2, by + it.h * 0.55), XD, YD, sh, it.wf, 0);
+            emitTextRun(out, ctx, pr, e, it.stack.b, it.font, W(bx + (it.w - it.wb) / 2, by - it.h * 0.35), XD, YD, sh, it.wf, 0);
+            const pth = new Path3(); pth.moveTo(W(bx, by + it.h * 0.4)); pth.lineTo(W(bx + it.w, by + it.h * 0.4));
+            emitPath(out, ctx, pr, e, pth, { nodash: true });
+          }
+          continue;
+        }
+        emitTextRun(out, ctx, pr, e, it.str, it.font, W(bx, by), XD, YD, it.h, it.wf, (it.oblique || 0) * Math.PI / 180, it.deco);
+      }
+    });
+  }
+
+  // ---------- geometry entities ----------
+  function drawEntity(out, ctx, e) {
+    try {
+      switch (e.type) {
+        case 'LINE': return line(out, ctx, e);
+        case 'CIRCLE': return circle(out, ctx, e);
+        case 'ARC': return arc(out, ctx, e);
+        case 'ELLIPSE': return ellipse(out, ctx, e);
+        case 'LWPOLYLINE': return lwpoly(out, ctx, e);
+        case 'POLYLINE2D': return poly2d(out, ctx, e);
+        case 'POLYLINE3D': return poly3d(out, ctx, e);
+        case 'SPLINE': return spline(out, ctx, e);
+        case 'TEXT': return drawText(out, ctx, e, e);
+        case 'MTEXT': return drawMText(out, ctx, e);
+        case 'ATTDEF': return ctx.depth === 0 ? drawText(out, ctx, e, e.text, e.tag) : undefined;
+        case 'ATTRIB': return attrib(out, ctx, e);
+        case 'INSERT': return insert(out, ctx, e);
+        case 'DIMENSION': return dimension(out, ctx, e);
+        case 'ACAD_TABLE': case 'TABLE': return table(out, ctx, e);
+        case 'HATCH': return hatch(out, ctx, e);
+        case 'SOLID': case 'TRACE': return solid(out, ctx, e);
+        case '3DFACE': return face3d(out, ctx, e);
+        case 'POINT': return point(out, ctx, e);
+        case 'LEADER': return leader(out, ctx, e);
+        case 'MULTILEADER': return mleader(out, ctx, e);
+        case 'WIPEOUT': return wipeout(out, ctx, e);
+        case 'IMAGE': return image(out, ctx, e);
+        case 'XLINE': case 'RAY': return xline(out, ctx, e);
+        case 'MLINE': return mline(out, ctx, e);
+        case 'TOLERANCE': return tolerance(out, ctx, e);
+        case '3DSOLID': case 'REGION': case 'BODY': case 'SURFACE': case 'EXTRUDEDSURFACE': case 'LOFTEDSURFACE': case 'REVOLVEDSURFACE': case 'SWEPTSURFACE': case 'PLANESURFACE': case 'NURBSURFACE':
+          return acis(out, ctx, e);
+        case 'MESH': return mesh(out, ctx, e);
+        case 'VIEWPORT': return; // handled by sheets
+        default: return;
+      }
+    } catch (err) {
+      if (extra.onWarn) extra.onWarn(e.type + ' ' + e.handle + ': ' + err.message);
+    }
+  }
+
+  function line(out, ctx, e) {
+    const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
+    const p = new Path3(); p.moveTo(applyP(ctx.M, e.startPoint)); p.lineTo(applyP(ctx.M, e.endPoint));
+    emitPath(out, ctx, props, e, p);
+  }
+  function circle(out, ctx, e) {
+    const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
+    const M = mmul(ctx.M, ocsMatrix(e.extrusionDirection));
+    const c = apply(M, e.center.x, e.center.y, e.center.z || 0);
+    const r = e.radius; const u = applyDir(M, r, 0, 0), v = applyDir(M, 0, r, 0);
+    const p = new Path3(); arcToPath(p, c, u, v, 0, Math.PI * 2, true); p.close();
+    emitPath(out, ctx, props, e, p);
+  }
+  function arc(out, ctx, e) {
+    const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
+    const M = mmul(ctx.M, ocsMatrix(e.extrusionDirection));
+    const c = apply(M, e.center.x, e.center.y, e.center.z || 0);
+    const r = e.radius; const u = applyDir(M, r, 0, 0), v = applyDir(M, 0, r, 0);
+    let a0 = e.startAngle, a1 = e.endAngle;
+    while (a1 <= a0) a1 += Math.PI * 2;
+    const p = new Path3(); arcToPath(p, c, u, v, a0, a1, true);
+    emitPath(out, ctx, props, e, p);
+  }
+  function ellipse(out, ctx, e) {
+    const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
+    const c = [e.center.x, e.center.y, e.center.z || 0];
+    const M = [e.majorAxisEndPoint.x, e.majorAxisEndPoint.y, e.majorAxisEndPoint.z || 0];
+    const N = e.extrusionDirection ? vnorm([e.extrusionDirection.x, e.extrusionDirection.y, e.extrusionDirection.z]) : [0, 0, 1];
+    const m = vcross(N, M).map(x => x * e.axisRatio);
+    const cw = apply(ctx.M, ...c), uw = applyDir(ctx.M, ...M), vw = applyDir(ctx.M, ...m);
+    let a0 = e.startAngle || 0, a1 = e.endAngle; if (a1 == null) a1 = Math.PI * 2;
+    while (a1 <= a0 + 1e-12) a1 += Math.PI * 2;
+    const full = Math.abs(a1 - a0 - Math.PI * 2) < 1e-9;
+    const p = new Path3(); arcToPath(p, cw, uw, vw, a0, a1, true); if (full) p.close();
+    emitPath(out, ctx, props, e, p);
+  }
+  function polyWithBulges(out, ctx, e, props, verts, closed, M, z, constW, hasVarWidth) {
+    if (!verts.length) return;
+    const p = new Path3();
+    const pts = verts.map(v => [v.x, v.y]);
+    p.moveTo(apply(M, pts[0][0], pts[0][1], z));
+    const n = verts.length;
+    const segs = closed ? n : n - 1;
+    for (let i = 0; i < segs; i++) {
+      const a = verts[i], b = verts[(i + 1) % n];
+      bulgeTo(p, M, a.x, a.y, b.x, b.y, a.bulge || 0, z);
+    }
+    if (closed) p.close();
+    if (n === 1) { const q = new Path3(); q.moveTo(apply(M, pts[0][0], pts[0][1], z)); q.lineTo(apply(M, pts[0][0], pts[0][1], z)); emitPath(out, ctx, props, e, q); return; }
+    if (hasVarWidth) {
+      // variable width: emit per segment filled polygons
+      for (let i = 0; i < segs; i++) {
+        const a = verts[i], b = verts[(i + 1) % n];
+        const w0 = a.startWidth || 0, w1 = a.endWidth || 0;
+        widthSegment(out, ctx, props, e, M, z, a, b, w0, w1);
+      }
+      return;
+    }
+    const s = meanScale(M);
+    emitPath(out, ctx, props, e, p, constW > 0 ? { width: constW * s } : {});
+  }
+  function widthSegment(out, ctx, props, e, M, z, a, b, w0, w1) {
+    const bulge = a.bulge || 0;
+    const pts = [];
+    const N = bulge ? 16 : 1;
+    let cx = 0, cy = 0, r = 0, a0 = 0, th = 0;
+    if (bulge) {
+      th = 4 * Math.atan(bulge);
+      const dx = b.x - a.x, dy = b.y - a.y, ch = Math.hypot(dx, dy);
+      r = ch / (2 * Math.sin(th / 2));
+      const h = r * Math.cos(th / 2);
+      cx = (a.x + b.x) / 2 - dy / ch * h; cy = (a.y + b.y) / 2 + dx / ch * h;
+      a0 = Math.atan2(a.y - cy, a.x - cx);
+    }
+    const left = [], right = [];
+    for (let i = 0; i <= N; i++) {
+      const t = i / N, w = (w0 + (w1 - w0) * t) / 2;
+      let px, py, tx, ty;
+      if (bulge) { const ang = a0 + th * t; const R = Math.abs(r); px = cx + R * Math.cos(ang); py = cy + R * Math.sin(ang); tx = -Math.sin(ang) * Math.sign(th); ty = Math.cos(ang) * Math.sign(th); }
+      else { px = a.x + (b.x - a.x) * t; py = a.y + (b.y - a.y) * t; const L = Math.hypot(b.x - a.x, b.y - a.y) || 1; tx = (b.x - a.x) / L; ty = (b.y - a.y) / L; }
+      left.push([px - ty * w, py + tx * w]); right.push([px + ty * w, py - tx * w]);
+    }
+    const p = new Path3();
+    const all = left.concat(right.reverse());
+    all.forEach((q, i) => { const w = apply(M, q[0], q[1], z); if (i === 0) p.moveTo(w); else p.lineTo(w); });
+    p.close();
+    if (w0 === 0 && w1 === 0) { const q = new Path3(); q.moveTo(apply(M, a.x, a.y, z)); bulgeTo(q, M, a.x, a.y, b.x, b.y, bulge, z); emitPath(out, ctx, props, e, q); return; }
+    emitPath(out, ctx, props, e, p, { fill: true, stroke: false });
+  }
+  function lwpoly(out, ctx, e) {
+    const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
+    const M = mmul(ctx.M, ocsMatrix(e.extrusionDirection));
+    const closed = !!(e.flag & 0x200) || !!(e.flag & 1);
+    const verts = e.vertices || [];
+    const varW = verts.some(v => (v.startWidth || 0) !== (v.endWidth || 0) || ((v.startWidth || 0) !== (verts[0].startWidth || 0)));
+    const constW = e.constantWidth > 0 ? e.constantWidth : (verts.length && verts[0].startWidth > 0 && !varW ? verts[0].startWidth : 0);
+    polyWithBulges(out, ctx, e, props, verts, closed, M, e.elevation || 0, constW, varW && !(e.constantWidth > 0));
+  }
+  function poly2d(out, ctx, e) {
+    const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
+    const flag = e.flag || 0;
+    if (flag & 64) return polyface(out, ctx, e, props);
+    if (flag & 16) return polymesh(out, ctx, e, props);
+    const M = mmul(ctx.M, ocsMatrix(e.extrusionDirection));
+    let verts = (e.vertices || []);
+    if (flag & 4) verts = verts.filter(v => !(v.flag & 16)); // spline fit: drop frame control points
+    const closed = !!(flag & 1);
+    const varW = verts.some(v => (v.startWidth || 0) !== (v.endWidth || 0) || (v.startWidth || 0) !== (verts[0].startWidth || 0));
+    const constW = !varW && verts.length && verts[0].startWidth > 0 ? verts[0].startWidth : (!varW && e.startWidth > 0 && e.startWidth === e.endWidth ? e.startWidth : 0);
+    polyWithBulges(out, ctx, e, props, verts, closed, M, e.elevation || (verts[0] && verts[0].z) || 0, constW, varW);
+  }
+  function poly3d(out, ctx, e) {
+    const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
+    const flag = e.flag || 0;
+    let verts = e.vertices || [];
+    if (flag & 4) verts = verts.filter(v => !(v.flag & 16));
+    if (!verts.length) return;
+    const p = new Path3();
+    verts.forEach((v, i) => { const q = apply(ctx.M, v.x, v.y, v.z || 0); if (i === 0) p.moveTo(q); else p.lineTo(q); });
+    if (flag & 1) p.close();
+    emitPath(out, ctx, props, e, p);
+  }
+  function polyface(out, ctx, e, props) {
+    const verts = e.vertices || [];
+    const pos = verts.filter(v => (v.flag & 64) && (v.flag & 128));
+    const faces = verts.filter(v => (v.flag & 128) && !(v.flag & 64));
+    const p = new Path3();
+    if (faces.length) {
+      for (const f of faces) {
+        const idx = [f.polyfaceIndex0, f.polyfaceIndex1, f.polyfaceIndex2, f.polyfaceIndex3].filter(i => i);
+        for (let k = 0; k < idx.length; k++) {
+          const a = idx[k], b = idx[(k + 1) % idx.length];
+          if (a < 0) continue; // invisible edge
+          const A = pos[Math.abs(a) - 1], B = pos[Math.abs(b) - 1];
+          if (!A || !B) continue;
+          p.moveTo(apply(ctx.M, A.x, A.y, A.z || 0)); p.lineTo(apply(ctx.M, B.x, B.y, B.z || 0));
+        }
+      }
+    }
+    emitPath(out, ctx, props, e, p);
+  }
+  function polymesh(out, ctx, e, props) {
+    const m = e.meshMVertexCount || 0, n = e.meshNVertexCount || 0;
+    const v = e.vertices || [];
+    if (!m || !n || v.length < m * n) return;
+    const P = (i, j) => { const q = v[i * n + j]; return apply(ctx.M, q.x, q.y, q.z || 0); };
+    const p = new Path3();
+    const cm = !!(e.flag & 1), cn = !!(e.flag & 32);
+    for (let i = 0; i < m; i++) { p.moveTo(P(i, 0)); for (let j = 1; j < n; j++) p.lineTo(P(i, j)); if (cn) p.lineTo(P(i, 0)); }
+    for (let j = 0; j < n; j++) { p.moveTo(P(0, j)); for (let i = 1; i < m; i++) p.lineTo(P(i, j)); if (cm) p.lineTo(P(0, j)); }
+    emitPath(out, ctx, props, e, p);
+  }
+  function spline(out, ctx, e) {
+    const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
+    let pts;
+    if (e.controlPoints && e.controlPoints.length >= 2 && e.knots && e.knots.length) pts = evalSpline(e);
+    else if (e.fitPoints && e.fitPoints.length >= 2) pts = interpolateFitSpline(e);
+    else return;
+    if (!pts || pts.length < 2) return;
+    const p = new Path3();
+    pts.forEach((q, i) => { const w = apply(ctx.M, q[0], q[1], q[2] || 0); if (i === 0) p.moveTo(w); else p.lineTo(w); });
+    if (e.flag & 1) p.close();
+    emitPath(out, ctx, props, e, p);
+  }
+  function point(out, ctx, e) {
+    const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
+    const mode = PDMODE | 0;
+    if ((mode & 7) === 1 && !(mode & 96)) return;
+    const c = applyP(ctx.M, e.position);
+    let size = PDSIZE > 0 ? PDSIZE : (extra.pointSizeAbs || 0);
+    const pt = { t: 'point', at: c, mode, size, rel: PDSIZE, ...mkBase(ctx, props, e) };
+    out.push(pt);
+  }
+  function solid(out, ctx, e) {
+    const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
+    const M = mmul(ctx.M, ocsMatrix(e.extrusionDirection));
+    const c = [e.corner1, e.corner2, e.corner4 || e.corner3, e.corner3];
+    const p = new Path3();
+    c.forEach((q, i) => { const w = apply(M, q.x, q.y, q.z || 0); if (i === 0) p.moveTo(w); else p.lineTo(w); });
+    p.close();
+    emitPath(out, ctx, props, e, p, FILLMODE ? { fill: true, stroke: true, nodash: true, evenodd: false } : {});
+  }
+  function face3d(out, ctx, e) {
+    const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
+    const c = [e.corner1, e.corner2, e.corner3, e.corner4 || e.corner3];
+    const f = e.flag || 0;
+    const p = new Path3();
+    for (let i = 0; i < 4; i++) {
+      if (f & (1 << i)) continue;
+      const a = c[i], b = c[(i + 1) % 4];
+      p.moveTo(apply(ctx.M, a.x, a.y, a.z || 0)); p.lineTo(apply(ctx.M, b.x, b.y, b.z || 0));
+    }
+    emitPath(out, ctx, props, e, p);
+    // keep the face for shaded views
+    out.push({ t: 'face', pts: c.map(q => apply(ctx.M, q.x, q.y, q.z || 0)), ...mkBase(ctx, props, e) });
+  }
+  function xline(out, ctx, e) {
+    const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
+    const p0 = applyP(ctx.M, e.firstPoint);
+    const d = applyDir(ctx.M, e.unitDirection.x, e.unitDirection.y, e.unitDirection.z || 0);
+    out.push({ t: 'xline', p: p0, dir: d, ray: e.type === 'RAY', dash: dashFor(props.ltName, props.ltScale, ctx), ...mkBase(ctx, props, e) });
+  }
+  function wipeout(out, ctx, e) {
+    const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
+    const u = [e.uPixel.x, e.uPixel.y, e.uPixel.z || 0], v = [e.vPixel.x, e.vPixel.y, e.vPixel.z || 0];
+    const ins = [e.position.x, e.position.y, e.position.z || 0];
+    const hgt = (e.imageSize && e.imageSize.y) || 1;
+    let pts = e.clippingBoundaryPath || [];
+    if (e.clippingBoundaryType === 1 && pts.length === 2) { const [a, b] = pts; pts = [a, { x: b.x, y: a.y }, b, { x: a.x, y: b.y }]; }
+    if (pts.length < 3) return;
+    const p = new Path3();
+    pts.forEach((q, i) => {
+      const x = q.x + 0.5, y = hgt - q.y - 0.5;
+      const w = apply(ctx.M, ins[0] + u[0] * x + v[0] * y, ins[1] + u[1] * x + v[1] * y, ins[2] + u[2] * x + v[2] * y);
+      if (i === 0) p.moveTo(w); else p.lineTo(w);
+    });
+    p.close();
+    emitPath(out, ctx, { ...props, color: { rgb: [255, 255, 255], aci: null, bg: true } }, e, p, { fill: true, stroke: false });
+  }
+  function image(out, ctx, e) {
+    const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
+    if (!e.uPixel || !e.position) return;
+    const u = [e.uPixel.x, e.uPixel.y, e.uPixel.z || 0], v = [e.vPixel.x, e.vPixel.y, e.vPixel.z || 0];
+    const W = (e.imageSize && e.imageSize.x) || 1, Hh = (e.imageSize && e.imageSize.y) || 1;
+    const o = [e.position.x, e.position.y, e.position.z || 0];
+    const c = [[0, 0], [W, 0], [W, Hh], [0, Hh]].map(([x, y]) => apply(ctx.M, o[0] + u[0] * x + v[0] * y, o[1] + u[1] * x + v[1] * y, o[2] + u[2] * x + v[2] * y));
+    const p = new Path3(); c.forEach((q, i) => i ? p.lineTo(q) : p.moveTo(q)); p.close();
+    emitPath(out, ctx, props, e, p, { nodash: true });
+    if (extra.onMissingImage) extra.onMissingImage(e);
+  }
+  function mline(out, ctx, e) {
+    const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
+    const vs = e.vertices || [];
+    if (vs.length < 2) return;
+    const nl = e.numberOfLines || (vs[0].lines ? vs[0].lines.length : 0);
+    const closed = !!(e.flags & 2) && false;
+    for (let k = 0; k < nl; k++) {
+      const p = new Path3();
+      vs.forEach((v, i) => {
+        const ln = v.lines && v.lines[k];
+        const off = ln && ln.segmentParams && ln.segmentParams.length ? ln.segmentParams[0] : 0;
+        const q = [v.vertex.x + v.miterDirection.x * off, v.vertex.y + v.miterDirection.y * off, (v.vertex.z || 0) + (v.miterDirection.z || 0) * off];
+        const w = apply(ctx.M, ...q);
+        if (i === 0) p.moveTo(w); else p.lineTo(w);
+      });
+      if (e.flags & 2) p.close();
+      emitPath(out, ctx, props, e, p);
+    }
+    // end caps
+    void closed;
+  }
+  function tolerance(out, ctx, e) {
+    const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
+    const ds = dimstyles.get(String(e.styleName || '').toLowerCase()) || {};
+    const h = (ds.DIMTXT || 2.5) * ((ds.DIMSCALE > 0 ? ds.DIMSCALE : 1));
+    const txt = String(e.text || '').replace(/\{\\Fgdt;(.)\}/gi, (m, c) => GDT[c] || c).replace(/%%v/gi, ' | ');
+    const lines = txt.split(/\n|\^J/);
+    const x = vnorm([e.xAxisDirection.x, e.xAxisDirection.y, e.xAxisDirection.z || 0]);
+    const N = e.extrusionDirection ? vnorm([e.extrusionDirection.x, e.extrusionDirection.y, e.extrusionDirection.z]) : [0, 0, 1];
+    const y = vnorm(vcross(N, x));
+    const fontKey = 'sans';
+    lines.forEach((ln, i) => {
+      const o = [e.insertionPoint.x + y[0] * (-h * 1.5 - i * h * 2), e.insertionPoint.y + y[1] * (-h * 1.5 - i * h * 2), (e.insertionPoint.z || 0) + y[2] * (-h * 1.5 - i * h * 2)];
+      const org = apply(ctx.M, o[0] + x[0] * h * 0.5, o[1] + x[1] * h * 0.5, o[2] + x[2] * h * 0.5);
+      const w = emitTextRun(out, ctx, props, e, ln, fontKey, org, applyDir(ctx.M, ...x), applyDir(ctx.M, ...y), h, 1, 0);
+      const p = new Path3();
+      const c0 = [o[0] - y[0] * h * 0.5, o[1] - y[1] * h * 0.5, o[2] - y[2] * h * 0.5];
+      const corners = [c0, [c0[0] + x[0] * (w + h), c0[1] + x[1] * (w + h), c0[2] + x[2] * (w + h)]];
+      const top = corners.map(c => [c[0] + y[0] * h * 2, c[1] + y[1] * h * 2, c[2] + y[2] * h * 2]);
+      p.moveTo(apply(ctx.M, ...corners[0])); p.lineTo(apply(ctx.M, ...corners[1])); p.lineTo(apply(ctx.M, ...top[1])); p.lineTo(apply(ctx.M, ...top[0])); p.close();
+      emitPath(out, ctx, props, e, p, { nodash: true });
+    });
+  }
+  function attrib(out, ctx, e) {
+    if (e.flags & 1) return; // invisible
+    if (e.mtextFlag && e.mtext && e.mtext.text) {
+      const m = { ...e, ...e.mtext, type: 'MTEXT', layer: e.layer, colorIndex: e.colorIndex, color: e.color };
+      return drawMText(out, ctx, m);
+    }
+    return drawText(out, ctx, e, e.text);
+  }
+
+  // ---------- blocks ----------
+  function childCtx(ctx, e, props, M, blockName) {
+    return {
+      M, depth: ctx.depth + 1, stack: blockName != null ? (ctx.stack ? ctx.stack.concat(blockName) : [blockName]) : ctx.stack,
+      inheritLayer: props.layer,
+      byBlock: { color: props.color, ltype: props.ltName, lw: props.lw },
+      ltMul: ctx.ltMul * meanScale(M) / meanScale(ctx.M),
+      layerChain: ctx.layerChain.concat(props.layer),
+      space: ctx.space,
+    };
+  }
+  function insertVisible(e, ctx, props) {
+    if (e.isVisible === false) return false;
+    const L = layerOf(props.layer);
+    if (L.frozen) return false;
+    return true;
+  }
+  function drawBlock(out, ctx, block) {
+    for (const ent of block.entities) drawEntity(out, ctx, ent);
+  }
+  let expansions = 0;
+  function insert(out, ctx, e) {
+    if (ctx.depth > 24) return;
+    if (!e.name || (ctx.stack && ctx.stack.includes(e.name))) return; // unnamed or self referencing block
+    if (++expansions > 400000 || out.length > 4000000) { if (expansions === 400001 && extra.onWarn) extra.onWarn('Drawing is extremely large; some nested blocks were skipped.'); return; }
+    const block = blocks.get(e.name);
+    const props = resolve(e, ctx);
+    if (!insertVisible(e, ctx, props)) return;
+    if (block && !block.name.startsWith('*') || block) {
+      const bp = block ? (block.basePoint || { x: 0, y: 0, z: 0 }) : { x: 0, y: 0, z: 0 };
+      const Mo = mmul(ctx.M, ocsMatrix(e.extrusionDirection));
+      const rows = Math.max(1, e.rowCount || 1), cols = Math.max(1, e.columnCount || 1);
+      for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+        let M = mmul(Mo, translate(e.insertionPoint.x, e.insertionPoint.y, e.insertionPoint.z || 0));
+        M = mmul(M, rotZ(e.rotation || 0));
+        if (rows > 1 || cols > 1) M = mmul(M, translate(c * (e.columnSpacing || 0), r * (e.rowSpacing || 0), 0));
+        M = mmul(M, scale(e.xScale || 1, e.yScale || 1, e.zScale || 1));
+        M = mmul(M, translate(-bp.x, -bp.y, -(bp.z || 0)));
+        if (block) drawBlock(out, childCtx(ctx, e, props, M, e.name), block);
+      }
+    }
+    if (e.attribs) {
+      const cctx = { ...ctx, byBlock: { color: props.color, ltype: props.ltName, lw: props.lw } };
+      for (const a of e.attribs) drawEntity(out, cctx, a);
+    }
+  }
+  function dimension(out, ctx, e) {
+    const props = resolve(e, ctx);
+    if (!insertVisible(e, ctx, props) || e.isVisible === false) return;
+    const L = layerOf(props.layer); if (L.off || noPlot(L)) return;
+    const block = blocks.get(e.name);
+    if (!block) return;
+    // dimension blocks are in WCS (inserted at origin)
+    let M = ctx.M;
+    if (e.insertionPoint && (e.insertionPoint.x || e.insertionPoint.y) && false) M = mmul(M, translate(e.insertionPoint.x, e.insertionPoint.y, 0));
+    drawBlock(out, childCtx(ctx, e, props, M), block);
+  }
+  function table(out, ctx, e) {
+    const props = resolve(e, ctx);
+    if (!insertVisible(e, ctx, props)) return;
+    const block = blocksByHandle.get(String(e.blockRecordHandle || '').toUpperCase()) || blocks.get(e.name);
+    if (!block) return;
+    // table blocks contain geometry in WCS relative to origin like dimensions? Detect by testing extents.
+    let M = ctx.M;
+    if (block.__relative === undefined) {
+      block.__relative = isRelativeBlock(block, e.startPoint);
+    }
+    if (block.__relative) {
+      const d = e.directionVector || { x: 1, y: 0 };
+      const ang = (Math.abs(d.x) + Math.abs(d.y)) > 1e-9 ? Math.atan2(d.y, d.x) : 0;
+      M = mmul(mmul(ctx.M, translate(e.startPoint.x, e.startPoint.y, e.startPoint.z || 0)), rotZ(ang));
+    }
+    drawBlock(out, childCtx(ctx, e, props, M), block);
+  }
+  function isRelativeBlock(block, ins) {
+    // if the block's geometry is near the origin but the insertion point is far, it is relative
+    let n = 0, sx = 0, sy = 0;
+    for (const en of block.entities) {
+      const p = en.startPoint || en.insertionPoint || en.center;
+      if (p && isFinite(p.x)) { sx += p.x; sy += p.y; n++; }
+      if (n > 20) break;
+    }
+    if (!n || !ins) return false;
+    const cx = sx / n, cy = sy / n;
+    const dOrigin = Math.hypot(cx, cy), dIns = Math.hypot(cx - ins.x, cy - ins.y);
+    return dIns > dOrigin;
+  }
+
+  // ---------- leaders ----------
+  function arrowHead(out, ctx, props, e, tip, from, size) {
+    const d = [from[0] - tip[0], from[1] - tip[1], from[2] - tip[2]];
+    const L = vlen(d); if (L < 1e-12 || size <= 0) return;
+    const u = d.map(x => x / L);
+    // perpendicular in the plane containing the arrow and view: use world Z cross
+    let n = vcross([0, 0, 1], u); if (vlen(n) < 1e-9) n = vcross([0, 1, 0], u); n = vnorm(n);
+    const base = [tip[0] + u[0] * size, tip[1] + u[1] * size, tip[2] + u[2] * size];
+    const w = size / 6;
+    const p = new Path3();
+    p.moveTo(tip); p.lineTo([base[0] + n[0] * w, base[1] + n[1] * w, base[2] + n[2] * w]); p.lineTo([base[0] - n[0] * w, base[1] - n[1] * w, base[2] - n[2] * w]); p.close();
+    emitPath(out, ctx, props, e, p, { fill: true, stroke: true, nodash: true, evenodd: false });
+  }
+  function leader(out, ctx, e) {
+    const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
+    const vs = (e.vertices || []).map(v => applyP(ctx.M, v));
+    if (vs.length < 2) return;
+    const ds = dimstyles.get(String(e.styleName || '').toLowerCase()) || dimstyles.get('standard') || {};
+    const dimscale = ds.DIMSCALE > 0 ? ds.DIMSCALE : 1;
+    const asz = (ds.DIMASZ > 0 ? ds.DIMASZ : 2.5) * dimscale * meanScale(ctx.M);
+    const p = new Path3();
+    vs.forEach((q, i) => i ? p.lineTo(q) : p.moveTo(q));
+    emitPath(out, ctx, props, e, p);
+    if (e.isArrowheadEnabled !== false) arrowHead(out, ctx, props, e, vs[0], vs[1], asz);
+  }
+  function rawColor(c, props, ctx) {
+    if (c == null) return props.color;
+    const method = (c >>> 24) & 0xff;
+    if (method === 0xc0) return props.color;
+    if (method === 0xc1) return ctx.byBlock.color;
+    if (method === 0xc2) return { rgb: rgbInt(c & 0xffffff), aci: null };
+    if (method === 0xc3) { const a = c & 0xff; return { rgb: ACI[a] || ACI[7], aci: a }; }
+    return props.color;
+  }
+  function mleader(out, ctx, e) {
+    const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
+    const lc = { ...props, color: rawColor(e.leaderLineColor, props, ctx) };
+    const asz = (e.arrowheadSize > 0 ? e.arrowheadSize : 4) * (e.contentScale > 0 ? 1 : 1) * meanScale(ctx.M);
+    for (const sec of e.leaderSections || []) {
+      const last = sec.lastLeaderLinePoint ? applyP(ctx.M, sec.lastLeaderLinePoint) : null;
+      for (const ll of sec.leaderLines || []) {
+        const pts = (ll.vertices || []).map(v => applyP(ctx.M, v));
+        if (last) pts.push(last);
+        if (pts.length < 2) continue;
+        const p = new Path3(); pts.forEach((q, i) => i ? p.lineTo(q) : p.moveTo(q));
+        emitPath(out, ctx, lc, e, p);
+        arrowHead(out, ctx, lc, e, pts[0], pts[1], asz);
+      }
+      if (last && sec.doglegVector && e.doglegEnabled !== false && sec.doglegLength > 0) {
+        const d = applyDir(ctx.M, sec.doglegVector.x, sec.doglegVector.y, sec.doglegVector.z || 0);
+        const L = sec.doglegLength;
+        const p = new Path3(); p.moveTo(last); p.lineTo([last[0] + d[0] * L, last[1] + d[1] * L, last[2] + d[2] * L]);
+        emitPath(out, ctx, lc, e, p);
+      }
+    }
+    if (e.hasMText !== false && e.textContent && e.textAnchor) {
+      const dir = e.textDirection || { x: 1, y: 0, z: 0 };
+      const ap = e.textAttachmentPoint || 1;
+      const m = {
+        type: 'MTEXT', text: e.textContent, insertionPoint: e.textAnchor, textHeight: e.textHeight || 2.5,
+        rectWidth: e.textWidth && e.textColumnWidth ? e.textColumnWidth : 0, attachmentPoint: ap, direction: dir,
+        extrusionDirection: e.normal, lineSpacing: e.textLineSpacingFactor || 1, styleName: 'Standard',
+        layer: e.layer, colorIndex: e.colorIndex, color: e.color, handle: e.handle,
+      };
+      drawMText(out, ctx, m, { props: { ...props, color: rawColor(e.textColor, props, ctx) } });
+    }
+    if (e.hasBlock && e.blockContent && e.blockContentId) {
+      const block = blocksByHandle.get(String(e.blockContentId).toUpperCase());
+      const tm = e.blockContent.transformationMatrix;
+      if (block && tm && tm.length >= 12) {
+        const M = mmul(ctx.M, [tm[0], tm[4], tm[8], tm[1], tm[5], tm[9], tm[2], tm[6], tm[10], tm[3], tm[7], tm[11]]);
+        drawBlock(out, childCtx(ctx, e, props, M), block);
+      }
+    }
+  }
+
+  // ---------- hatch ----------
+  function hatch(out, ctx, e) {
+    const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
+    const M = mmul(ctx.M, ocsMatrix(e.extrusionDirection));
+    const h = buildHatch(e, M, (e.elevation || 0));
+    if (!h) return;
+    const base = mkBase(ctx, props, e);
+    if (e.solidFill === 1 || h.solid) {
+      let color = props.color;
+      if (e.gradientFlag === 1 && e.gradientColors && e.gradientColors.length) {
+        const g = e.gradientColors.map(gc => gc.rgb != null ? rgbInt(gc.rgb) : (ACI[gc.colorIndex] || props.color.rgb));
+        out.push({ ...base, t: 'path', d: h.boundary, fill: true, stroke: false, evenodd: true, gradient: { colors: g, angle: e.gradientRotation || 0, oneColor: e.gradientColorFlag === 1, tint: e.colorTint } });
+        return;
+      }
+      out.push({ ...base, t: 'path', d: h.boundary, fill: true, stroke: false, evenodd: true, color });
+      return;
+    }
+    out.push({ ...base, t: 'hatch', d: h.boundary, lines: h.lines });
+  }
+
+  // ---------- ACIS ----------
+  function acis(out, ctx, e) {
+    const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
+    const data = e.sabBytes || e.data;
+    if (!data) return;
+    out.push({ ...mkBase(ctx, props, e), t: 'acis', data, M: ctx.M, kind: e.type });
+  }
+  function mesh(out, ctx, e) {
+    const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
+    const V = e.vertices || e.vertexes || [];
+    const F = e.faces || [];
+    if (!V.length) return;
+    const p = new Path3();
+    const pt = (i) => { const v = V[i]; return v ? apply(ctx.M, v.x, v.y, v.z || 0) : null; };
+    if (e.edges && e.edges.length) for (const ed of e.edges) { const a = pt(ed[0] ?? ed.from), b = pt(ed[1] ?? ed.to); if (a && b) { p.moveTo(a); p.lineTo(b); } }
+    else for (const f of F) { const idx = Array.isArray(f) ? f : f.indices || []; for (let k = 0; k < idx.length; k++) { const a = pt(idx[k]), b = pt(idx[(k + 1) % idx.length]); if (a && b) { p.moveTo(a); p.lineTo(b); } } }
+    emitPath(out, ctx, props, e, p);
+  }
+
+  // ---------- compile spaces ----------
+  const rootCtx = (space) => ({
+    M: IDENT, depth: 0, inheritLayer: null, byBlock: { color: { rgb: ACI[7], aci: 7 }, ltype: 'Continuous', lw: null }, ltMul: 1, layerChain: [], space,
+  });
+  function compileBlockRecord(br, space) {
+    const out = [];
+    const ctx = rootCtx(space);
+    for (const e of br.entities || []) drawEntity(out, ctx, e);
+    return out;
+  }
+
+  return {
+    db, layers, layersByHandle, ltypes, blocks, blocksByHandle, styles, LTSCALE, lwDefault, noPlot,
+    compileBlockRecord, textStrings,
+    header: H, extra,
+  };
+}
+
+const GDT = { a: '∠', b: '⟂', c: '▱', d: '⌒', e: '○', f: '∥', g: '⌭', h: '↗', i: '⌯', j: '⊕', k: '⌓', l: 'Ⓛ', m: 'Ⓜ', n: '⌀', p: 'Ⓟ', r: '◎', s: 'Ⓢ', t: '⌰', u: '—' };

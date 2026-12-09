@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Lapiz File Converter</title>
+  <meta name="description" content="Open AutoCAD drawings (DWG, DXF) in your browser and convert them to PDF and PNG. Free. Files never leave your computer." />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/src/ui/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="2" width="28" height="28" rx="7" fill="#0b4fa8"/><path d="M9 22V9h3v10.4h7V22z" fill="#fff"/><path d="M19 9h4v4" stroke="#9fd0ff" stroke-width="2" fill="none"/></svg>
+      <div>
+        <h1>Lapiz File Converter</h1>
+        <p class="tag">Open AutoCAD drawings and save them as PDF or PNG. Free. Your files never leave this computer.</p>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section id="drop" class="drop" tabindex="0" role="button" aria-label="Choose AutoCAD files">
+      <input id="file" type="file" accept=".dwg,.dxf" multiple hidden />
+      <svg viewBox="0 0 48 48" class="drop-ico" aria-hidden="true"><path d="M24 31V11m0 0-8 8m8-8 8 8" stroke="currentColor" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M9 29v7a3 3 0 0 0 3 3h24a3 3 0 0 0 3-3v-7" stroke="currentColor" stroke-width="3" fill="none" stroke-linecap="round"/></svg>
+      <div class="drop-title">Drop AutoCAD files here (.dwg, .dxf)</div>
+      <div class="drop-sub">or <span class="link">choose files</span>. You can open several at once.</div>
+    </section>
+
+    <div id="engineNote" class="note hidden"></div>
+
+    <section id="docs" class="docs hidden">
+      <nav id="docTabs" class="doc-tabs" aria-label="Open files"></nav>
+      <div id="docPanel" class="panel"></div>
+    </section>
+
+    <section class="recent">
+      <div class="recent-head">
+        <h2>Recent files</h2>
+        <button id="clearAll" class="btn ghost small" type="button">Clear all</button>
+      </div>
+      <p class="muted small">Saved only in this browser on this computer. Nothing is uploaded.</p>
+      <ul id="recentList" class="recent-list"></ul>
+    </section>
+  </main>
+
+  <footer class="foot muted small">Lapiz File Converter. Drawings are read and converted inside your browser.</footer>
+
+  <template id="tplPanel">
+    <div class="panel-inner">
+      <div class="status hidden"><span class="spinner"></span><span class="status-text">Opening drawing</span></div>
+      <div class="error hidden"></div>
+      <div class="viewer-wrap hidden">
+        <div class="sheet-tabs" role="tablist"></div>
+        <div class="toolbar">
+          <div class="tool-group">
+            <button class="btn small fit" type="button" title="Fit to window">Fit</button>
+            <button class="btn small zin" type="button" title="Zoom in">+</button>
+            <button class="btn small zout" type="button" title="Zoom out">&minus;</button>
+            <span class="zoom muted small">100%</span>
+          </div>
+          <div class="tool-group">
+            <label class="lbl">Colours
+              <select class="colorMode">
+                <option value="auto">As plotted</option>
+                <option value="color">Colour</option>
+                <option value="mono">Black and white</option>
+                <option value="gray">Grayscale</option>
+              </select>
+            </label>
+            <label class="lbl paperLbl">Paper (Model)
+              <select class="modelPaper">
+                <option value="auto">Auto</option>
+                <option value="A4">A4</option>
+                <option value="A3">A3</option>
+                <option value="A2">A2</option>
+                <option value="A1">A1</option>
+                <option value="A0">A0</option>
+              </select>
+            </label>
+          </div>
+        </div>
+        <div class="stage">
+          <canvas class="view2d"></canvas>
+          <div class="view3d hidden"></div>
+          <div class="busy hidden"><span class="spinner"></span><span class="busy-text">Working</span></div>
+        </div>
+        <div class="downloads">
+          <div class="dl-group dl2d">
+            <button class="btn primary pdfAll" type="button">PDF (all sheets)</button>
+            <button class="btn pdfOne" type="button">PDF (this sheet)</button>
+            <span class="png-group">
+              <button class="btn png" type="button">PNG</button>
+              <select class="dpi" aria-label="PNG resolution">
+                <option value="150">150 DPI</option>
+                <option value="300" selected>300 DPI</option>
+                <option value="600">600 DPI</option>
+              </select>
+            </span>
+          </div>
+          <div class="dl-group dl3d hidden">
+            <button class="btn glb" type="button">3D model (.glb)</button>
+            <button class="btn pdf3d" type="button">3D PDF</button>
+            <span class="muted small">3D PDF: rotate in Adobe Acrobat. Other viewers show a picture.</span>
+          </div>
+        </div>
+        <details class="warnings hidden">
+          <summary>Notes about this drawing (<span class="wcount">0</span>)</summary>
+          <ul class="wlist"></ul>
+        </details>
+      </div>
+    </div>
+  </template>
+
+  <script type="module" src="/src/ui/main.js"></script>
+</body>
+</html>

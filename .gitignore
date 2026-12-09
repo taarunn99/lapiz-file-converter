@@ -1,0 +1,6 @@
+node_modules/
+dist/
+public/fonts/
+public/wasm/
+.vercel/
+.DS_Store

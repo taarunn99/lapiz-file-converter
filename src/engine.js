@@ -1,0 +1,401 @@
+// Engine facade used by the UI (browser) and by node tests.
+import { Dwg_File_Type, LibreDwg } from '@mlightcad/libredwg-web';
+import { FontSet, FONT_FILES } from './core/fonts.js';
+import { buildDrawing } from './core/scene.js';
+import { buildSheets } from './core/sheets.js';
+import { renderSheet, sheetGeometry, setSolidsModule } from './render/render.js';
+import { CanvasDevice, fontFamily } from './render/canvasDevice.js';
+import { plotColorFallback } from './render/colorfallback.js';
+
+const isNode = typeof window === 'undefined';
+const nodeImport = (m) => import(/* @vite-ignore */ m);
+let lib = null, fonts = null, assetBase = '/', solids = null, ctbMod = null;
+let nodeCanvas = null;
+
+async function loadAsset(rel) {
+  if (isNode) {
+    const fs = await nodeImport('fs');
+    const path = await nodeImport('path');
+    const url = await nodeImport('url');
+    const root = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), '../public');
+    return new Uint8Array(fs.readFileSync(path.join(root, rel)));
+  }
+  const r = await fetch(assetBase + rel);
+  if (!r.ok) throw new Error('Could not load ' + rel);
+  return new Uint8Array(await r.arrayBuffer());
+}
+
+export async function initEngine(opts = {}) {
+  if (opts.assetBase) assetBase = opts.assetBase;
+  if (!lib) {
+    if (isNode) {
+      const path = await nodeImport('path'); const url = await nodeImport('url');
+      const dir = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), '../node_modules/@mlightcad/libredwg-web/wasm/') + '/';
+      lib = await LibreDwg.create(dir);
+    } else {
+      lib = await LibreDwg.create(assetBase + 'wasm/');
+    }
+  }
+  if (!fonts) {
+    fonts = new FontSet((file) => loadAsset('fonts/' + file));
+    await fonts.init();
+    try { await fonts.load('sansBold'); } catch (e) { /* optional */ }
+    if (!isNode) await registerBrowserFonts();
+    else await registerNodeFonts();
+  }
+  try { solids = await import('./render/solids.js'); setSolidsModule(solids); } catch (e) { solids = null; }
+  try { ctbMod = await import('./render/ctb.js'); } catch (e) { ctbMod = null; }
+  return true;
+}
+
+const registered = new Set();
+async function registerBrowserFonts() {
+  for (const [key, f] of Object.entries(fonts.fonts)) {
+    if (registered.has(key)) continue;
+    try { const ff = new FontFace(fontFamily(key), f.bytes); await ff.load(); document.fonts.add(ff); registered.add(key); } catch (e) { /* ignore */ }
+  }
+}
+async function registerNodeFonts() {
+  if (!nodeCanvas) nodeCanvas = await nodeImport('@napi-rs/canvas');
+  for (const [key, f] of Object.entries(fonts.fonts)) {
+    if (registered.has(key)) continue;
+    nodeCanvas.GlobalFonts.register(Buffer.from(f.bytes), fontFamily(key)); registered.add(key);
+  }
+}
+
+function hx(v) { try { return (typeof v === 'bigint' ? v : BigInt(Math.round(Number(v)))).toString(16).toUpperCase(); } catch (e) { return String(v); } }
+// Inventor and other applications write block references as custom classes (ACIDBLOCKREFERENCE...).
+function readExtraInserts(dwgPtr, db) {
+  const W = lib.wasmInstance;
+  const layerByHandle = new Map(db.tables.LAYER.entries.map(l => [String(l.handle).toUpperCase(), l.name]));
+  const out = [];
+  const n = W.dwg_get_num_objects(dwgPtr);
+  for (let i = 0; i < n; i++) {
+    const obj = W.dwg_get_object(dwgPtr, i);
+    const d = W.dwg_object_get_dxfname(obj);
+    if (d !== 'ACIDBLOCKREFERENCE' && d !== 'ACAD_PROXY_ENTITY_INSERT') continue;
+    try {
+      const tio = W.dwg_object_to_entity_tio(obj);
+      const ent = W.dwg_object_to_entity(obj);
+      const v = (f) => { try { return lib.dwg_dynapi_entity_value(tio, f).data; } catch (e) { return undefined; } };
+      const ref = v('block_header');
+      let name = null;
+      try { name = lib.dwg_ref_get_object_name(ref); } catch (e) { name = null; }
+      if (!name) continue;
+      try { const abs = lib.dwg_ref_get_absref(ref); const bh = db.tables.BLOCK_RECORD.entries.find(b => String(b.handle).toUpperCase() === hx(abs)); if (bh) name = bh.name; } catch (e) { /* keep */ }
+      const own = W.dwg_object_entity_get_ownerhandle_object(ent);
+      const lay = W.dwg_object_entity_get_layer_object_ref(ent);
+      const col = W.dwg_object_entity_get_color_object(ent);
+      const h = W.dwg_object_get_handle_object(obj);
+      const ins = v('ins_pt') || { x: 0, y: 0, z: 0 }, sc = v('scale') || { x: 1, y: 1, z: 1 };
+      if (!own || !own.absolute_ref) continue;
+      out.push({
+        type: 'INSERT', handle: hx(h && h.value), ownerBlockRecordSoftId: hx(own && own.absolute_ref),
+        layer: layerByHandle.get(hx(lay && lay.handleref && lay.handleref.value)) || '0',
+        colorIndex: col && col.index != null ? col.index : 256, lineType: '', lineweight: 29, lineTypeScale: 1, isVisible: true,
+        name, insertionPoint: ins, xScale: sc.x || 1, yScale: sc.y || 1, zScale: sc.z || 1, rotation: v('rotation') || 0,
+        extrusionDirection: v('extrusion') || { x: 0, y: 0, z: 1 }, columnCount: 1, rowCount: 1, attribs: [],
+      });
+    } catch (e) { /* skip */ }
+  }
+  return out;
+}
+
+function readExtra(dwgPtr) {
+  const W = lib.wasmInstance;
+  const extra = {};
+  for (const v of ['ISOLINES', 'PDMODE', 'PDSIZE', 'FILLMODE', 'LTSCALE', 'PSLTSCALE', 'MIRRTEXT', 'DISPSILH']) {
+    try { const val = lib.dwg_dynapi_header_data(dwgPtr, v); if (typeof val === 'number') extra[v] = val; } catch (e) { /* ignore */ }
+  }
+  const vs = new Map();
+  try {
+    const n = W.dwg_get_num_objects(dwgPtr);
+    for (let i = 0; i < n; i++) {
+      const obj = W.dwg_get_object(dwgPtr, i);
+      const dxf = W.dwg_object_get_dxfname(obj);
+      if (dxf === 'VISUALSTYLE') {
+        const tio = W.dwg_object_to_object_tio(obj);
+        const h = W.dwg_object_get_handle_object(obj);
+        const name = lib.dwg_dynapi_entity_data(tio, 'description');
+        if (h && h.value != null) vs.set(h.value.toString(16).toUpperCase(), name);
+      }
+    }
+  } catch (e) { /* ignore */ }
+  extra.visualStyles = vs;
+  return extra;
+}
+
+function readDb(bytes, fileName) {
+  const isDxf = /\.dxf$/i.test(fileName) || isDxfText(bytes);
+  const dwg = lib.dwg_read_data(bytes, isDxf ? Dwg_File_Type.DXF : Dwg_File_Type.DWG);
+  if (!dwg) throw new Error('This file could not be read. It may be damaged or not an AutoCAD drawing.');
+  let db, extra;
+  try {
+    db = lib.convert(dwg);
+    extra = readExtra(dwg);
+    try { const more = readExtraInserts(dwg, db); if (more.length) db.entities.push(...more); } catch (e) { /* ignore */ }
+  } finally {
+    try { lib.dwg_free(dwg); } catch (e) { /* ignore */ }
+  }
+  return { db, extra };
+}
+
+// Bind external references (xrefs) from sibling files dropped together, like AutoCAD does when the files are present.
+function bindXrefs(db, siblings, depth = 0) {
+  const bound = [];
+  if (!siblings || !siblings.length || depth > 3) return bound;
+  const byName = new Map(siblings.map(f => [String(f.name).replace(/\.(dwg|dxf)$/i, '').toLowerCase(), f]));
+  const xrefBlocks = db.tables.BLOCK_RECORD.entries.filter(b => (b.flags & 4) || (b.flags & 8));
+  for (const xb of xrefBlocks) {
+    const f = byName.get(String(xb.name).toLowerCase());
+    if (!f) continue;
+    let sub;
+    try { sub = readDb(new Uint8Array(f.bytes), f.name).db; } catch (e) { continue; }
+    bindXrefs(sub, siblings.filter(x => x !== f), depth + 1);
+    const pre = xb.name + '|';
+    const rn = (n) => n && !/^\*model_space$|^\*paper_space/i.test(n) ? pre + n : n;
+    const layerMap = new Map();
+    for (const l of sub.tables.LAYER.entries) {
+      const nn = l.name === '0' ? '0' : pre + l.name;
+      layerMap.set(l.name, nn);
+      if (l.name !== '0' && !db.tables.LAYER.entries.some(x => x.name === nn)) db.tables.LAYER.entries.push({ ...l, name: nn, handle: 'X' + depth + '_' + l.handle });
+    }
+    for (const t of ['LTYPE', 'STYLE', 'DIMSTYLE']) {
+      for (const e of (sub.tables[t] && sub.tables[t].entries) || []) if (!db.tables[t].entries.some(x => String(x.name).toLowerCase() === String(e.name).toLowerCase())) db.tables[t].entries.push(e);
+    }
+    const fix = (e) => {
+      const c = { ...e, layer: layerMap.get(e.layer) || e.layer };
+      if (c.type === 'INSERT' || c.type === 'DIMENSION') c.name = rn(c.name);
+      if (c.attribs) c.attribs = c.attribs.map(fix);
+      return c;
+    };
+    const subBlocks = sub.tables.BLOCK_RECORD.entries;
+    const ms = subBlocks.find(b => /^\*model_space$/i.test(b.name));
+    const own = new Map();
+    for (const e of sub.entities) { const k = String(e.ownerBlockRecordSoftId).toUpperCase(); if (!own.has(k)) own.set(k, []); own.get(k).push(e); }
+    const entsOf = (b) => { const set = new Set((b.entities || []).map(e => e.handle)); return (b.entities || []).concat((own.get(String(b.handle).toUpperCase()) || []).filter(e => !set.has(e.handle))); };
+    for (const b of subBlocks) {
+      if (b === ms || /^\*paper_space/i.test(b.name)) continue;
+      const nn = rn(b.name);
+      if (db.tables.BLOCK_RECORD.entries.some(x => x.name === nn)) continue;
+      db.tables.BLOCK_RECORD.entries.push({ ...b, name: nn, handle: 'X' + depth + '_' + xb.name + '_' + b.handle, entities: entsOf(b).map(fix) });
+    }
+    xb.entities = ms ? entsOf(ms).map(fix) : [];
+    xb.flags &= ~12;
+    bound.push(xb.name);
+  }
+  return bound;
+}
+
+export async function openDrawing(buffer, fileName = 'drawing.dwg', opts = {}) {
+  if (!lib) await initEngine();
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  const { db, extra } = readDb(bytes, fileName);
+  let boundXrefs = [];
+  try { boundXrefs = bindXrefs(db, opts.siblings || []); } catch (e) { /* ignore */ }
+  const warnings = [];
+  extra.onWarn = (w) => { if (warnings.length < 200) warnings.push(w); };
+  let missingImages = 0;
+  extra.onMissingImage = () => { missingImages++; };
+  // fonts for every string in the drawing
+  const strings = [];
+  collectStrings(db, strings);
+  await fonts.ensureFor(strings);
+  if (!isNode) await registerBrowserFonts(); else await registerNodeFonts();
+  const drawing = buildDrawing(db, fonts, extra);
+  const vsName = (h) => extra.visualStyles.get(String(h).toUpperCase()) || null;
+  const sheets = buildSheets(drawing, { visualStyleName: vsName });
+  const has3D = hasSolids(db);
+  const doc = {
+    name: fileName.replace(/\.(dwg|dxf)$/i, ''), fileName, drawing, sheetsRaw: sheets,
+    sheets: sheets.map((s, i) => ({ index: i, name: s.name, kind: s.kind })),
+    has3D, warnings, geomCache: new Map(),
+    get missingImages() { return missingImages; },
+  };
+  // sizes
+  for (const s of doc.sheets) {
+    const g = geometry(doc, s.index, 'auto');
+    s.widthMM = g.widthMM; s.heightMM = g.heightMM;
+  }
+  const xrefs = db.tables.BLOCK_RECORD.entries.filter(b => (b.flags & 4) || (b.flags & 8)).map(b => b.name);
+  if (boundXrefs.length) warnings.unshift(`Included ${boundXrefs.length} linked drawing(s) from the files you opened together: ${boundXrefs.join(', ')}.`);
+  if (xrefs.length) warnings.unshift(`This drawing links to ${xrefs.length} other drawing file(s) (external references): ${xrefs.slice(0, 8).join(', ')}${xrefs.length > 8 ? '...' : ''}. Their content is not inside this file. To include them, open those .dwg files together with this one (select or drop them all at once).`);
+  doc.xrefs = xrefs;
+  if (missingImages) warnings.unshift(`${missingImages} attached image(s) are stored outside the DWG file and are shown as frames.`);
+  return doc;
+}
+
+function isDxfText(b) {
+  const head = String.fromCharCode(...b.subarray(0, Math.min(64, b.length)));
+  return /^\s*0\s*\r?\n\s*SECTION/.test(head) || head.startsWith('AutoCAD Binary DXF');
+}
+function collectStrings(db, out) {
+  const visit = (e) => {
+    if (typeof e.text === 'string') out.push(e.text);
+    else if (e.text && typeof e.text.text === 'string') out.push(e.text.text);
+    if (e.textContent) out.push(e.textContent);
+    if (e.mtext && e.mtext.text) out.push(e.mtext.text);
+    if (e.attribs) e.attribs.forEach(visit);
+    if (e.tag) out.push(e.tag);
+  };
+  for (const e of db.entities) visit(e);
+  for (const b of db.tables.BLOCK_RECORD.entries) for (const e of b.entities || []) visit(e);
+}
+function hasSolids(db) {
+  const is3d = (e) => e.sabBytes || e.data && typeof e.data === 'string' && (e.type === '3DSOLID' || e.type === 'BODY' || /SURFACE/.test(e.type));
+  if (db.entities.some(is3d)) return true;
+  for (const b of db.tables.BLOCK_RECORD.entries) if ((b.entities || []).some(is3d)) return true;
+  return false;
+}
+
+function ctbFor(doc, sheet, colorMode) {
+  if (colorMode !== 'auto' || !ctbMod) return null;
+  const name = String(sheet.ctb || '').toLowerCase();
+  if (doc.customCtb) return doc.customCtb;
+  try { return ctbMod.standardCtb ? ctbMod.standardCtb(name) : null; } catch (e) { return null; }
+}
+function plotColorFn() { return ctbMod && ctbMod.plotColor ? ctbMod.plotColor : plotColorFallback; }
+
+function geometry(doc, idx, modelPaper) {
+  const key = idx + '|' + modelPaper;
+  let g = doc.geomCache.get(key);
+  if (!g) { g = sheetGeometry(doc.drawing, doc.sheetsRaw[idx], { modelPaper }); doc.geomCache.set(key, g); }
+  return g;
+}
+
+function renderOpts(doc, idx, o = {}) {
+  const sheet = doc.sheetsRaw[idx];
+  const colorMode = o.colorMode || 'auto';
+  return {
+    colorMode: colorMode === 'auto' ? 'color' : colorMode,
+    ctb: ctbFor(doc, sheet, colorMode),
+    plotColor: plotColorFn(),
+    plotLineweight: ctbMod && ctbMod.plotLineweight ? ctbMod.plotLineweight : null,
+    geometry: geometry(doc, idx, o.modelPaper || doc.modelPaper || 'auto'),
+    warn: (w) => doc.warnings.length < 200 && doc.warnings.push(w),
+  };
+}
+
+export function sheetSize(doc, idx, modelPaper = 'auto') { const g = geometry(doc, idx, modelPaper); return [g.widthMM, g.heightMM]; }
+
+export function setModelPaper(doc, paper) {
+  doc.modelPaper = paper || 'auto';
+  for (const s of doc.sheets) { const g = geometry(doc, s.index, doc.modelPaper); s.widthMM = g.widthMM; s.heightMM = g.heightMM; }
+}
+
+// UI contract: pxPerMM, offsetX/offsetY = device pixel position of the sheet's top-left corner (y down).
+// The canvas is not cleared (the viewer paints the paper).
+export function renderSheetToCanvas(doc, idx, canvas, o = {}) {
+  const ctx = canvas.getContext('2d');
+  ctx.save();
+  const dev = new CanvasDevice(ctx, { pxPerMM: o.pxPerMM || 2, topLeftPx: [o.offsetX || 0, o.offsetY || 0], background: null });
+  dev.makeCanvas = (w, h) => {
+    if (isNode) return nodeCanvas.createCanvas(w, h);
+    if (typeof OffscreenCanvas !== 'undefined') return new OffscreenCanvas(w, h);
+    const c = document.createElement('canvas'); c.width = w; c.height = h; return c;
+  };
+  try { renderSheet(doc.drawing, doc.sheetsRaw[idx], dev, renderOpts(doc, idx, { modelPaper: doc.modelPaper, ...o })); }
+  finally { ctx.restore(); }
+}
+
+export async function exportPNG(doc, idx, o = {}) {
+  const dpi = o.dpi || 300;
+  const [w, h] = sheetSize(doc, idx, o.modelPaper || doc.modelPaper || 'auto');
+  let k = dpi / 25.4;
+  // canvas limits (browser safe area)
+  const maxSide = 16000, maxArea = 140e6;
+  if (w * k > maxSide) k = maxSide / w; if (h * k > maxSide) k = maxSide / h;
+  if (w * h * k * k > maxArea) k = Math.sqrt(maxArea / (w * h));
+  const W = Math.max(1, Math.round(w * k)), Hh = Math.max(1, Math.round(h * k));
+  let canvas;
+  if (isNode) canvas = nodeCanvas.createCanvas(W, Hh);
+  else if (typeof OffscreenCanvas !== 'undefined') canvas = new OffscreenCanvas(W, Hh);
+  else { canvas = document.createElement('canvas'); canvas.width = W; canvas.height = Hh; }
+  { const c2 = canvas.getContext('2d'); c2.fillStyle = '#fff'; c2.fillRect(0, 0, W, Hh); }
+  renderSheetToCanvas(doc, idx, canvas, { ...o, pxPerMM: k, offsetX: 0, offsetY: 0 });
+  const realDpi = Math.round(k * 25.4);
+  if (isNode) return { bytes: new Uint8Array(canvas.toBuffer('image/png')), dpi: realDpi, width: W, height: Hh };
+  const blob = canvas.convertToBlob ? await canvas.convertToBlob({ type: 'image/png' }) : await new Promise(r => canvas.toBlob(r, 'image/png'));
+  try { blob.dpi = realDpi; } catch (e) { /* ignore */ }
+  return blob;
+}
+
+export async function exportPDF(doc, o = {}) {
+  const { PDFDocument } = await import('pdf-lib');
+  const fontkit = (await import('@pdf-lib/fontkit')).default;
+  const { PdfDevice } = await import('./render/pdfDevice.js');
+  const pdf = await PDFDocument.create();
+  pdf.registerFontkit(fontkit);
+  pdf.setTitle(doc.name); pdf.setCreator('Lapiz File Converter'); pdf.setProducer('Lapiz File Converter');
+  const dev = new PdfDevice(pdf, fonts);
+  if (dev.prepareFonts) await dev.prepareFonts(Object.keys(fonts.fonts));
+  const list = o.sheets && o.sheets.length ? o.sheets : doc.sheets.map(s => s.index);
+  for (const idx of list) {
+    await renderSheet(doc.drawing, doc.sheetsRaw[idx], dev, renderOpts(doc, idx, o));
+  }
+  if (dev.finalize) await dev.finalize();
+  return await pdf.save({ useObjectStreams: true });
+}
+
+export function get3DMeshes(doc) {
+  if (!solids) return [];
+  return import('./export/mesh3d.js').then(m => m.collectMeshes(all3DPrims(doc)));
+}
+function all3DPrims(doc) {
+  const ms = doc.sheetsRaw.find(s => s.kind === 'model');
+  const prims = ms ? ms.getPrims() : [];
+  return prims.filter(p => p.t === 'acis' || p.t === 'face');
+}
+export async function exportGLB(doc) {
+  const m = await import('./export/mesh3d.js');
+  return m.buildGLB(m.collectMeshes(all3DPrims(doc)));
+}
+export async function export3DPDF(doc, o = {}) {
+  const m = await import('./export/mesh3d.js');
+  const p = await import('./export/pdf3d.js');
+  const meshes = m.collectMeshes(all3DPrims(doc));
+  if (!meshes.length) throw new Error('This drawing has no 3D solids.');
+  const poster = await renderPoster(meshes, 1800, 1100);
+  return p.build3DPdf(meshes, { title: doc.name, posterRGBA: poster.rgba, posterW: poster.w, posterH: poster.h });
+}
+
+// Shaded isometric picture of the meshes (used as the 3D PDF poster).
+export async function renderPoster(meshes, W, H) {
+  const { Raster, makeView } = await import('./render/raster.js');
+  const ss = 2;
+  const R = new Raster(W * ss, H * ss, [255, 255, 255, 255]);
+  const V = makeView([1, -1, 1]);
+  let mn = [Infinity, Infinity], mx = [-Infinity, -Infinity], c3 = [0, 0, 0], n = 0;
+  for (const me of meshes) for (let i = 0; i < me.positions.length; i += 3) {
+    const x = me.positions[i], y = me.positions[i + 1], z = me.positions[i + 2];
+    const u = V.x[0] * x + V.x[1] * y + V.x[2] * z, v = V.y[0] * x + V.y[1] * y + V.y[2] * z;
+    if (u < mn[0]) mn[0] = u; if (v < mn[1]) mn[1] = v; if (u > mx[0]) mx[0] = u; if (v > mx[1]) mx[1] = v; n++;
+  }
+  if (!n) return { rgba: R.rgba, w: W * ss, h: H * ss };
+  const sc = Math.min(W * ss * 0.9 / ((mx[0] - mn[0]) || 1), H * ss * 0.9 / ((mx[1] - mn[1]) || 1));
+  const cu = (mn[0] + mx[0]) / 2, cv = (mn[1] + mx[1]) / 2;
+  const proj = (x, y, z) => [W * ss / 2 + ((V.x[0] * x + V.x[1] * y + V.x[2] * z) - cu) * sc, H * ss / 2 - ((V.y[0] * x + V.y[1] * y + V.y[2] * z) - cv) * sc, (V.z[0] * x + V.z[1] * y + V.z[2] * z) * sc];
+  const L = [0.35, 0.45, 0.82];
+  for (const me of meshes) {
+    const P = [], C = [];
+    const col = me.color || [200, 200, 200];
+    for (let i = 0; i < me.positions.length; i += 3) {
+      P.push(proj(me.positions[i], me.positions[i + 1], me.positions[i + 2]));
+      const nx = me.normals[i], ny = me.normals[i + 1], nz = me.normals[i + 2];
+      const vx = V.x[0] * nx + V.x[1] * ny + V.x[2] * nz, vy = V.y[0] * nx + V.y[1] * ny + V.y[2] * nz, vz = V.z[0] * nx + V.z[1] * ny + V.z[2] * nz;
+      const d = Math.abs(vx * L[0] + vy * L[1] + vz * L[2]);
+      const sh = 0.35 + 0.65 * d;
+      C.push([col[0] * sh, col[1] * sh, col[2] * sh]);
+    }
+    const tris = [];
+    for (let i = 0; i < me.indices.length; i += 3) tris.push([me.indices[i], me.indices[i + 1], me.indices[i + 2]]);
+    R.fillTriangles(P, C, tris);
+  }
+  for (const me of meshes) {
+    const E = me.edges; if (!E) continue;
+    for (let i = 0; i + 5 < E.length; i += 6) R.drawLine(proj(E[i], E[i + 1], E[i + 2]), proj(E[i + 3], E[i + 4], E[i + 5]), [40, 40, 40], 1.5, true, 3);
+  }
+  const d = R.downsample(ss);
+  return { rgba: d.rgba, w: d.w, h: d.h };
+}
+export function getFonts() { return fonts; }

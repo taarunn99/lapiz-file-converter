@@ -1,0 +1,303 @@
+// Renders a sheet (model or layout) to a 2D device (canvas or PDF).
+import { viewTransform, isPlanView, PAPERS } from '../core/sheets.js';
+import { plotColorFallback } from './colorfallback.js';
+
+let solidsMod = null;
+export function setSolidsModule(m) { solidsMod = m; }
+
+const MARGIN_MM = 8;
+
+export function projector(vt) {
+  const { A, t } = vt;
+  return (x, y, z) => [A[0] * x + A[1] * y + A[2] * z + t[0], A[3] * x + A[4] * y + A[5] * z + t[1]];
+}
+export function opsTo2D(d, P) {
+  const out = [];
+  let i = 0;
+  while (i < d.length) {
+    const op = d[i];
+    if (op === 0 || op === 1) { const q = P(d[i + 1], d[i + 2], d[i + 3]); out.push(op, q[0], q[1]); i += 4; }
+    else if (op === 2) {
+      const a = P(d[i + 1], d[i + 2], d[i + 3]), b = P(d[i + 4], d[i + 5], d[i + 6]), c = P(d[i + 7], d[i + 8], d[i + 9]);
+      out.push(2, a[0], a[1], b[0], b[1], c[0], c[1]); i += 10;
+    } else { out.push(3); i += 1; }
+  }
+  return out;
+}
+
+// ---- extents ----
+function primPoints(p, cb) {
+  if (p.t === 'path' || p.t === 'hatch') {
+    const d = p.d; let i = 0;
+    while (i < d.length) { const op = d[i]; const n = op === 0 || op === 1 ? 1 : op === 2 ? 3 : 0; for (let k = 0; k < n; k++) cb(d[i + 1 + 3 * k], d[i + 2 + 3 * k], d[i + 3 + 3 * k]); i += 1 + 3 * n; }
+  } else if (p.t === 'text') {
+    const o = p.org; cb(o[0], o[1], o[2]);
+    const L = Math.max(1, p.s.length * 0.6);
+    cb(o[0] + p.ax[0] * L + p.ay[0], o[1] + p.ax[1] * L + p.ay[1], o[2] + p.ax[2] * L + p.ay[2]);
+  } else if (p.t === 'point') cb(p.at[0], p.at[1], p.at[2]);
+  else if (p.t === 'face') for (const q of p.pts) cb(q[0], q[1], q[2]);
+  else if (p.t === 'acis' && solidsMod) {
+    const e = solidsMod.solidExtents(p);
+    if (e) { cb(e[0], e[1], e[2]); cb(e[3], e[4], e[5]); cb(e[0], e[4], e[2]); cb(e[3], e[1], e[5]); cb(e[0], e[1], e[5]); cb(e[3], e[4], e[2]); }
+  }
+}
+
+export function viewExtents(prims, V, filter) {
+  // returns robust bbox in view coords
+  const boxes = [];
+  for (const p of prims) {
+    if (filter && !filter(p)) continue;
+    let mnx = Infinity, mny = Infinity, mxx = -Infinity, mxy = -Infinity;
+    primPoints(p, (x, y, z) => {
+      const u = V.x[0] * x + V.x[1] * y + V.x[2] * z, v = V.y[0] * x + V.y[1] * y + V.y[2] * z;
+      if (u < mnx) mnx = u; if (u > mxx) mxx = u; if (v < mny) mny = v; if (v > mxy) mxy = v;
+    });
+    if (isFinite(mnx) && isFinite(mny) && Math.abs(mnx) < 1e15 && Math.abs(mxy) < 1e15) boxes.push([mnx, mny, mxx, mxy]);
+  }
+  if (!boxes.length) return null;
+  const full = boxes.reduce((a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])]);
+  if (boxes.length < 10) return { box: full, dropped: 0 };
+  // robust: drop far outliers
+  const cx = boxes.map(b => (b[0] + b[2]) / 2).sort((a, b) => a - b), cy = boxes.map(b => (b[1] + b[3]) / 2).sort((a, b) => a - b);
+  const q = (arr, f) => arr[Math.min(arr.length - 1, Math.max(0, Math.floor(arr.length * f)))];
+  const r = [q(cx, 0.02), q(cy, 0.02), q(cx, 0.98), q(cy, 0.98)];
+  const S = Math.max(r[2] - r[0], r[3] - r[1], 1e-9);
+  const lim = [r[0] - 1.5 * S, r[1] - 1.5 * S, r[2] + 1.5 * S, r[3] + 1.5 * S];
+  let kept = null, dropped = 0;
+  for (const b of boxes) {
+    if (b[0] >= lim[0] && b[1] >= lim[1] && b[2] <= lim[2] && b[3] <= lim[3]) kept = kept ? [Math.min(kept[0], b[0]), Math.min(kept[1], b[1]), Math.max(kept[2], b[2]), Math.max(kept[3], b[3])] : b.slice();
+    else dropped++;
+  }
+  return { box: kept || full, dropped };
+}
+
+// ---- styling ----
+function makeStyler(drawing, opts, dashScaleMM) {
+  const lwDefault = drawing.lwDefault || 0.25;
+  const LT = drawing.LTSCALE || 1;
+  const pc = opts.plotColor || plotColorFallback;
+  return (p, scaleMM) => {
+    const col = pc(p.color, opts.colorMode, opts.ctb);
+    let lw = p.lw == null ? lwDefault : p.lw;
+    if (opts.ctb && opts.plotLineweight) { const l = opts.plotLineweight(p.color, opts.colorMode, opts.ctb); if (l != null) lw = l; }
+    let dash = null;
+    if (p.dash && opts.linetypes !== false) {
+      const f = LT * dashScaleMM;
+      dash = [];
+      let total = 0;
+      for (const v of p.dash) { const L = Math.abs(v) * f; total += L; dash.push(v === 0 ? 0 : L); }
+      // build on/off array starting with "on"
+      const arr = [];
+      let on = true;
+      for (const v of p.dash) {
+        const isOn = v >= 0;
+        const L = Math.abs(v) * f;
+        if (isOn === on) { arr.push(L); on = !on; }
+        else { if (arr.length) arr[arr.length - 1] += L; else { arr.push(0, L); on = true; continue; } }
+      }
+      if (arr.length % 2) arr.push(0);
+      dash = total > 0.05 ? arr : null;
+    }
+    const style = { stroke: p.stroke === false ? null : col, lw, dash, phase: 0, cap: dash && dash.some(v => v === 0) ? 'round' : 'butt', join: 'round', fill: null, evenodd: p.evenodd !== false, alpha: p.tr ? 1 - p.tr : 1 };
+    if (p.widthW) { style.lw = Math.max(p.widthW * scaleMM, lw); style.cap = 'butt'; style.join = 'miter'; }
+    if (p.fill) style.fill = col;
+    return style;
+  };
+}
+
+// ---- drawing primitives ----
+function drawPrims(prims, vt, device, styler, ctx) {
+  const P = projector(vt);
+  const scale = vt.scale;
+  const solids = [];
+  for (const p of prims) {
+    if (ctx.frozen && ctx.frozen.size && p.layers && p.layers.some(l => ctx.frozen.has(l))) continue;
+    switch (p.t) {
+      case 'path': {
+        const st = styler(p, scale);
+        const ops = opsTo2D(p.d, P);
+        if (p.gradient) {
+          const c = p.gradient.colors[0];
+          st.fill = ctx.colorMode === 'mono' ? [0, 0, 0] : ctx.colorMode === 'gray' ? gray(c) : c;
+        }
+        if (p.fill && !p.stroke) st.stroke = null;
+        if (!p.fill && !st.stroke) break;
+        device.path(ops, st);
+        break;
+      }
+      case 'hatch': {
+        const st = styler(p, scale);
+        const clip = opsTo2D(p.d, P);
+        device.save();
+        device.clip(clip, true);
+        // group by dash pattern
+        const groups = new Map();
+        for (const ln of p.lines) {
+          const a = P(...ln.p0), b = P(...ln.p1);
+          let dash = null, extend = 0;
+          const wl = Math.hypot(ln.p1[0] - ln.p0[0], ln.p1[1] - ln.p0[1], ln.p1[2] - ln.p0[2]);
+          const pl = Math.hypot(b[0] - a[0], b[1] - a[1]);
+          const k = wl > 0 ? pl / wl : scale;
+          if (ln.dash) {
+            const arr = []; let on = true;
+            for (const v of ln.dash) {
+              const isOn = v >= 0, L = Math.abs(v) * k;
+              if (isOn === on) { arr.push(L); on = !on; } else if (arr.length) arr[arr.length - 1] += L; else { arr.push(0, L); on = true; }
+            }
+            if (arr.length % 2) arr.push(0);
+            const tot = arr.reduce((s, v) => s + v, 0);
+            if (tot > 0.05) { dash = arr; extend = (ln.phase || 0) * k; }
+          }
+          const key = dash ? dash.map(v => v.toFixed(4)).join(',') : '-';
+          let g = groups.get(key); if (!g) { g = { dash, ops: [] }; groups.set(key, g); }
+          let sx = a[0], sy = a[1];
+          if (extend && pl > 0) { sx -= (b[0] - a[0]) / pl * extend; sy -= (b[1] - a[1]) / pl * extend; }
+          g.ops.push(0, sx, sy, 1, b[0], b[1]);
+        }
+        for (const g of groups.values()) {
+          device.path(g.ops, { ...st, fill: null, dash: g.dash, phase: 0, cap: g.dash && g.dash.some(v => v === 0) ? 'round' : 'butt', lw: Math.min(st.lw, 0.25) });
+        }
+        device.restore();
+        break;
+      }
+      case 'text': {
+        const o = P(...p.org);
+        const x1 = P(p.org[0] + p.ax[0], p.org[1] + p.ax[1], p.org[2] + p.ax[2]);
+        const y1 = P(p.org[0] + p.ay[0], p.org[1] + p.ay[1], p.org[2] + p.ay[2]);
+        const m = [x1[0] - o[0], x1[1] - o[1], y1[0] - o[0], y1[1] - o[1], o[0], o[1]];
+        const sz = Math.hypot(m[2], m[3]);
+        if (sz < 0.01) break; // too small to see at any zoom of interest (<0.01 mm em)
+        const st = styler(p, scale);
+        device.text(p.s, p.font, m, st.stroke || [0, 0, 0], st.alpha);
+        break;
+      }
+      case 'point': {
+        const st = styler(p, scale);
+        const c = P(...p.at);
+        const mode = p.mode | 0;
+        let size = p.size > 0 ? p.size * scale : (p.rel < 0 ? -p.rel / 100 * ctx.heightMM : ctx.heightMM * 0.05);
+        const h = size / 2;
+        const ops = [];
+        const base = mode & 7;
+        if (base === 0) { const r = Math.max(st.lw, 0.1) / 2; device.path(circleOps(c, r), { ...st, stroke: null, fill: st.stroke }); }
+        if (base === 2) ops.push(0, c[0] - h, c[1], 1, c[0] + h, c[1], 0, c[0], c[1] - h, 1, c[0], c[1] + h);
+        if (base === 3) ops.push(0, c[0] - h, c[1] - h, 1, c[0] + h, c[1] + h, 0, c[0] - h, c[1] + h, 1, c[0] + h, c[1] - h);
+        if (base === 4) ops.push(0, c[0], c[1], 1, c[0], c[1] + h);
+        if (mode & 32) ops.push(...circleOps(c, h));
+        if (mode & 64) ops.push(0, c[0] - h, c[1] - h, 1, c[0] + h, c[1] - h, 1, c[0] + h, c[1] + h, 1, c[0] - h, c[1] + h, 3);
+        if (ops.length) device.path(ops, { ...st, dash: null });
+        break;
+      }
+      case 'xline': {
+        const st = styler(p, scale);
+        const a = P(...p.p), b = P(p.p[0] + p.dir[0], p.p[1] + p.dir[1], p.p[2] + p.dir[2]);
+        const seg = clipInfinite(a, [b[0] - a[0], b[1] - a[1]], ctx.clipRect, p.ray);
+        if (seg) device.path([0, seg[0], seg[1], 1, seg[2], seg[3]], st);
+        break;
+      }
+      case 'acis': solids.push(p); break;
+      case 'face': break;
+      default: break;
+    }
+  }
+  if (solids.length && solidsMod) {
+    try {
+      solidsMod.drawSolids(solids, vt, device, { visualStyle: ctx.visualStyle, styleFor: (p) => styler(p, scale), clipRectMM: ctx.clipRect, tolMM: 0.05 });
+    } catch (e) { if (ctx.warn) ctx.warn('3D: ' + e.message); }
+  }
+}
+
+function gray(c) { const l = Math.round(0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]); return [l, l, l]; }
+function circleOps(c, r) {
+  const k = 0.5522847498 * r, [x, y] = c;
+  return [0, x + r, y, 2, x + r, y + k, x + k, y + r, x, y + r, 2, x - k, y + r, x - r, y + k, x - r, y, 2, x - r, y - k, x - k, y - r, x, y - r, 2, x + k, y - r, x + r, y - k, x + r, y, 3];
+}
+function clipInfinite(a, d, rect, ray) {
+  if (!rect) return null;
+  let t0 = ray ? 0 : -Infinity, t1 = Infinity;
+  const [x0, y0, x1, y1] = rect;
+  const clip = (p, q) => { if (Math.abs(p) < 1e-15) return q >= 0; const r = q / p; if (p < 0) { if (r > t1) return false; if (r > t0) t0 = r; } else { if (r < t0) return false; if (r < t1) t1 = r; } return true; };
+  if (!clip(-d[0], a[0] - x0) || !clip(d[0], x1 - a[0]) || !clip(-d[1], a[1] - y0) || !clip(d[1], y1 - a[1])) return null;
+  if (!isFinite(t0) || !isFinite(t1)) return null;
+  return [a[0] + d[0] * t0, a[1] + d[1] * t0, a[0] + d[0] * t1, a[1] + d[1] * t1];
+}
+
+// ---- sheet geometry (computed once per sheet) ----
+export function sheetGeometry(drawing, sheet, opts = {}) {
+  if (sheet.kind === 'model') {
+    const prims = sheet.getPrims();
+    const vw = sheet.view;
+    const probe = viewTransform(vw.dir, vw.twist, [0, 0, 0], 1, [0, 0], [0, 0]);
+    const ext = viewExtents(prims, probe.V, (p) => p.t !== 'xline');
+    let box = ext ? ext.box : [0, 0, 297, 210];
+    let w = Math.max(box[2] - box[0], 1e-9), h = Math.max(box[3] - box[1], 1e-9);
+    // paper
+    let paper = opts.modelPaper || sheet.paperChoice || 'auto';
+    let pw, ph;
+    if (paper === 'auto') {
+      const ps = sheet.layout && sheet.layout.plotSettings;
+      if (ps && ps.paperWidth > 50 && ps.paperHeight > 50 && Math.max(ps.paperWidth, ps.paperHeight) >= 297) { pw = ps.paperWidth; ph = ps.paperHeight; }
+      else { pw = 297; ph = 420; }
+      // A3 minimum, scale up for large drawings is handled by vector output anyway
+    } else { [pw, ph] = PAPERS[paper] || PAPERS.A3; }
+    // orientation to match drawing
+    if ((w > h) !== (pw > ph)) { const t = pw; pw = ph; ph = t; }
+    const sc = Math.min((pw - 2 * MARGIN_MM) / w, (ph - 2 * MARGIN_MM) / h);
+    const cView = [(box[0] + box[2]) / 2, (box[1] + box[3]) / 2];
+    const vt = viewTransform(vw.dir, vw.twist, [0, 0, 0], sc, cView, [pw / 2, ph / 2]);
+    return { widthMM: pw, heightMM: ph, items: [{ prims, vt, clipRect: [0, 0, pw, ph], dashScale: sc, visualStyle: vw.visualStyle, frozen: null }], dropped: ext ? ext.dropped : 0 };
+  }
+  // layout
+  const u = sheet.unitMM, o = sheet.origin;
+  const W = sheet.widthMM, H = sheet.heightMM;
+  const items = [];
+  const PS = drawing.header.PSLTSCALE ?? 1;
+  for (const vp of sheet.viewports) {
+    const sc = (vp.h / (vp.viewHeight || vp.h)) * u;
+    const cPaper = [(vp.center[0] - o[0]) * u, (vp.center[1] - o[1]) * u];
+    const vt = viewTransform(vp.dir, vp.twist, vp.target, sc, vp.viewCenter, cPaper);
+    const rect = [cPaper[0] - vp.w * u / 2, cPaper[1] - vp.h * u / 2, cPaper[0] + vp.w * u / 2, cPaper[1] + vp.h * u / 2];
+    items.push({ model: true, vp, vt, clipRect: rect, dashScale: PS ? u : sc, visualStyle: vp.visualStyle || (isPlanView(vp.dir) ? null : null), frozen: vp.frozen });
+  }
+  const pvt = viewTransform([0, 0, 1], 0, [0, 0, 0], u, [0, 0], [-o[0] * u, -o[1] * u]);
+  items.push({ paper: true, vt: pvt, clipRect: [0, 0, W, H], dashScale: u });
+  return { widthMM: W, heightMM: H, items };
+}
+
+export function renderSheet(drawing, sheet, device, opts = {}) {
+  const g = opts.geometry || sheetGeometry(drawing, sheet, opts);
+  device.begin(g.widthMM, g.heightMM);
+  const warn = opts.warn;
+  for (const it of g.items) {
+    const prims = it.paper ? (sheet._paper || (sheet._paper = sheet.getPaperPrims())) : it.model ? sheet.getModelPrims() : it.prims;
+    const styler = makeStyler(drawing, opts, it.dashScale);
+    device.save();
+    if (it.model) {
+      // clip to viewport (non rectangular boundary if available)
+      let clipOps = null;
+      if (it.vp.clipHandle) {
+        const paper = sheet._paper || (sheet._paper = sheet.getPaperPrims());
+        const cp = paper.find(p => p.handle && String(p.handle).toUpperCase() === String(it.vp.clipHandle).toUpperCase() && p.t === 'path');
+        const pv = g.items.find(x => x.paper);
+        if (cp && pv) clipOps = opsTo2D(cp.d, projector(pv.vt));
+      }
+      const r = it.clipRect;
+      device.clip(clipOps || [0, r[0], r[1], 1, r[2], r[1], 1, r[2], r[3], 1, r[0], r[3], 3], false);
+    }
+    drawPrims(prims, it.vt, device, styler, { frozen: it.frozen, clipRect: it.clipRect, visualStyle: it.visualStyle, heightMM: g.heightMM, colorMode: opts.colorMode, warn });
+    device.restore();
+    if (it.model) {
+      // viewport frame (plotted unless its layer is off / not plottable)
+      const ve = it.vp.entity;
+      const L = drawing.layers.get(ve.layer || '0');
+      if (!L || (!L.off && !L.frozen && !(drawing.noPlot && drawing.noPlot(L)))) {
+        const r = it.clipRect;
+        const col = { rgb: L ? (L.colorIndex === 256 ? [0, 0, 0] : null) : null, aci: ve.colorIndex > 0 && ve.colorIndex < 256 ? ve.colorIndex : (L ? Math.abs(L.colorIndex) : 7) };
+        const pc = opts.plotColor || plotColorFallback;
+        const rgb = pc({ rgb: col.rgb || [0, 0, 0], aci: col.aci }, opts.colorMode, opts.ctb);
+        if (!it.vp.clipHandle) device.path([0, r[0], r[1], 1, r[2], r[1], 1, r[2], r[3], 1, r[0], r[3], 3], { stroke: rgb, lw: drawing.lwDefault || 0.25, dash: null, fill: null, cap: 'butt', join: 'miter', alpha: 1 });
+      }
+    }
+  }
+  return device.end();
+}
