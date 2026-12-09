@@ -131,6 +131,7 @@ function drawPrims(prims, vt, device, styler, ctx) {
       case 'hatch': {
         const st = styler(p, scale);
         const clip = opsTo2D(p.d, P);
+        if (device.isOutside && device.isOutside(clip)) break; // PDF: boundary outside the viewport, nothing shows
         device.save();
         device.clip(clip, true);
         // group by dash pattern
@@ -158,7 +159,7 @@ function drawPrims(prims, vt, device, styler, ctx) {
           g.ops.push(0, sx, sy, 1, b[0], b[1]);
         }
         for (const g of groups.values()) {
-          device.path(g.ops, { ...st, fill: null, dash: g.dash, phase: 0, cap: g.dash && g.dash.some(v => v === 0) ? 'round' : 'butt', lw: Math.min(st.lw, 0.25) });
+          device.path(g.ops, { ...st, fill: null, dash: g.dash, phase: 0, cap: g.dash && g.dash.some(v => v === 0) ? 'round' : 'butt', lw: Math.min(st.lw, 0.25), hatch: true });
         }
         device.restore();
         break;
@@ -327,7 +328,8 @@ export function renderSheet(drawing, sheet, device, opts = {}) {
       const r = it.clipRect;
       device.clip(clipOps || [0, r[0], r[1], 1, r[2], r[1], 1, r[2], r[3], 1, r[0], r[3], 3], false);
     }
-    drawPrims(prims, it.vt, device, styler, { frozen: it.frozen, clipRect: it.clipRect, visualStyle: it.visualStyle, heightMM: g.heightMM, colorMode: opts.colorMode, warn });
+    // PDF: a viewport that lies wholly off the sheet shows nothing, skip its model
+    if (!(it.model && device.isClipEmpty && device.isClipEmpty())) drawPrims(prims, it.vt, device, styler, { frozen: it.frozen, clipRect: it.clipRect, visualStyle: it.visualStyle, heightMM: g.heightMM, colorMode: opts.colorMode, warn });
     device.restore();
     if (it.model) {
       // viewport frame (plotted unless its layer is off / not plottable)

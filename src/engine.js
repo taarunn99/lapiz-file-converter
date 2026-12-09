@@ -702,13 +702,27 @@ export async function exportPDF(doc, o = {}) {
   pdf.registerFontkit(fontkit);
   pdf.setTitle(doc.name); pdf.setCreator('Lapiz File Converter'); pdf.setProducer('Lapiz File Converter');
   const dev = new PdfDevice(pdf, fonts);
-  if (dev.prepareFonts) await dev.prepareFonts(Object.keys(fonts.fonts));
-  const list = o.sheets && o.sheets.length ? o.sheets : doc.sheets.map(s => s.index);
+  // default: every layout sheet, or the Model sheet when the drawing has no layouts (like AutoCAD "all layouts")
+  let list = o.sheets && o.sheets.length ? o.sheets : doc.sheets.filter(s => s.kind === 'layout').map(s => s.index);
+  if (!list.length) list = doc.sheets.map(s => s.index);
+  // embed only the fonts the exported sheets use
+  if (dev.prepareFonts) await dev.prepareFonts(usedFontKeys(doc, list));
   for (const idx of list) {
     await renderSheet(doc.drawing, doc.sheetsRaw[idx], dev, renderOpts(doc, idx, o));
   }
   if (dev.finalize) await dev.finalize();
   return await pdf.save({ useObjectStreams: true });
+}
+function usedFontKeys(doc, list) {
+  const keys = new Set();
+  const scan = (prims) => { for (const p of prims || []) if (p.t === 'text' && p.s) keys.add(p.font); };
+  for (const idx of list) {
+    const s = doc.sheetsRaw[idx];
+    if (!s) continue;
+    if (s.kind === 'model') scan(s.getPrims());
+    else { scan(s.viewports && s.viewports.length ? s.getModelPrims() : null); scan(s._paper || (s._paper = s.getPaperPrims())); }
+  }
+  return [...keys];
 }
 
 export function get3DMeshes(doc) {

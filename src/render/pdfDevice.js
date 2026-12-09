@@ -1,5 +1,19 @@
 // PDF implementation of the 2D drawing device (see src/CONTRACT.md) on top of pdf-lib.
 // Content is written as raw PDF operators (mm user space via CTM) and flate compressed.
+//
+// Size and speed measures (none of them changes what is drawn):
+// - coordinates are written with 0.001 mm precision without trailing zeros (dash arrays, line widths, text and
+//   image matrices keep 0.0001 mm);
+// - graphics state operators are only written when the value changes;
+// - subpaths and text that lie completely outside the current clip region (viewport rectangle or clip polygon,
+//   hatch boundary, sheet) are not written; degenerate subpaths are dropped when the line cap would not paint them;
+// - dashed hatch pattern lines whose dashes all fall outside the clip region are dropped, the others are shortened
+//   by whole dash periods;
+// - hatch pattern lines (style.hatch, drawn inside the hatch boundary clip) are written per line family in a
+//   rotated frame where each line is horizontal; solid pattern lines then run between whole millimetres and dashed
+//   lines end on a whole millimetre (the extra length lies outside the boundary, so the clip removes it);
+// - fonts are subset (named TAG+Name) and the content stream is compressed with the native CompressionStream
+//   when available (pako otherwise).
 import { PDFDocument, PDFName, PDFNumber } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
 import { encodePNG } from '../util/png.js';
@@ -8,16 +22,33 @@ const MM = 72 / 25.4;
 const CAPS = { butt: 0, round: 1, square: 2 };
 const JOINS = { miter: 0, round: 1, bevel: 2 };
 
-function n(v) {
-  // compact number formatting (4 decimals), no exponent
+const P10 = [1, 10, 100, 1000, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9];
+const ZEROS = ['', '0', '00', '000', '0000', '00000', '000000', '0000000', '00000000', '000000000'];
+// Plain decimal with at most d decimals, no exponent, no trailing zeros.
+export function fmt(v, d) {
   if (!isFinite(v)) return '0';
-  const r = Math.round(v * 10000) / 10000;
+  if (v >= 1e12 || v <= -1e12) return (v < 0 ? '-' : '') + Math.min(Math.round(Math.abs(v)), 1e20).toFixed(0);
+  const p = P10[d];
+  let r = Math.round(v * p);
   if (r === 0) return '0';
-  let s = r.toFixed(4);
-  if (s.indexOf('.') >= 0) s = s.replace(/0+$/, '').replace(/\.$/, '');
-  return s === '-0' ? '0' : s;
+  let s = '';
+  if (r < 0) { s = '-'; r = -r; }
+  const ip = Math.floor(r / p);
+  let fp = r - ip * p;
+  s += ip;
+  if (fp === 0) return s;
+  let dd = d;
+  while (fp % 10 === 0) { fp /= 10; dd--; }
+  const fs = '' + fp;
+  return s + '.' + ZEROS[dd - fs.length] + fs;
 }
+const n = (v) => fmt(v, 4); // dash arrays, line widths, colours, text and image matrices
+const c3 = (v) => fmt(v, 3); // path coordinates in mm (0.001 mm)
 const c255 = (v) => n(Math.max(0, Math.min(255, v)) / 255);
+
+const FRAME_MIN_LINES = 4; // hatch line families with fewer lines are written in page coordinates
+
+function newState() { return { stroke: null, fill: null, lw: null, dash: null, cap: null, join: null, alpha: 1 }; }
 
 export class PdfDevice {
   constructor(pdfDoc, fontSet) {
@@ -34,10 +65,13 @@ export class PdfDevice {
     this.imgCount = 0;
     this.state = null;
     this.stack = [];
+    this.clipBox = null; // [x0, y0, x1, y1] bounding box of the current clip region (page mm)
+    this.hatchClip = false; // a hatch boundary clip is active at this save level
+    this.clipPoly = null; // vertices of a non rectangular viewport clip polygon (straight edges), for culling
   }
 
   // Fonts must be embedded before text is written (encodeText needs the PDFFont). Call prepareFonts(keys) up front,
-  // or rely on text() which embeds synchronously from the cached promise result (see ensureFont).
+  // or rely on text() which embeds asynchronously (see text()).
   async prepareFonts(keys) {
     for (const k of keys) await this._font(k);
   }
@@ -49,6 +83,8 @@ export class PdfDevice {
       // pdf-lib's built-in TrueType subsetter drops glyphs for some fonts; use our own glyph-preserving subsetter
       const emb = font.embedder;
       if (emb && emb.glyphIdMap && isTrueType(meta.bytes)) {
+        // subset fonts are named TAG+Name (PDF 9.6.4); the tag differs per font of the document
+        if (emb.fontName && !emb.customName) emb.customName = subsetTag(this.tagCount = (this.tagCount || 0) + 1) + '+' + String(emb.fontName).replace(/[^\x21-\x7e]|[()<>[\]{}/%#]/g, '');
         emb.serializeFont = async () => {
           const order = [0];
           for (const [orig, sid] of emb.glyphIdMap) order[sid] = orig;
@@ -69,33 +105,63 @@ export class PdfDevice {
     this.buf = [];
     this.fontNames = new Map();
     this.gsNames = new Map();
-    this.state = { stroke: null, fill: null, lw: null, dash: null, cap: null, join: null, alpha: 1 };
+    this.state = newState();
     this.stack = [];
+    this.clipBox = [0, 0, widthMM, heightMM];
+    this.hatchClip = false;
+    this.clipPoly = null;
     this.buf.push(`${n(MM)} 0 0 ${n(MM)} 0 0 cm 1 j 1 J`);
     this.state.join = 1; this.state.cap = 1;
   }
 
-  save() { this.buf.push('q'); this.stack.push({ ...this.state }); }
-  restore() { this.buf.push('Q'); this.state = this.stack.pop() || { stroke: null, fill: null, lw: null, dash: null, cap: null, join: null, alpha: 1 }; }
+  save() {
+    this.buf.push('q');
+    this.stack.push({ state: { ...this.state }, clipBox: this.clipBox, hatchClip: this.hatchClip, clipPoly: this.clipPoly });
+  }
+  restore() {
+    this.buf.push('Q');
+    const s = this.stack.pop();
+    if (s) { this.state = s.state; this.clipBox = s.clipBox; this.hatchClip = s.hatchClip; this.clipPoly = s.clipPoly; }
+    else { this.state = newState(); this.clipBox = this.page ? [0, 0, this.page.getWidth() / MM, this.page.getHeight() / MM] : null; this.hatchClip = false; this.clipPoly = null; }
+  }
 
-  _ops(ops) {
-    const b = [];
-    let i = 0;
-    const L = ops.length;
+  _ops(ops, from = 0, to = ops.length) {
+    let s = '';
+    let i = from;
+    const L = to;
     while (i < L) {
       const op = ops[i];
-      if (op === 0) { b.push(n(ops[i + 1]) + ' ' + n(ops[i + 2]) + ' m'); i += 3; }
-      else if (op === 1) { b.push(n(ops[i + 1]) + ' ' + n(ops[i + 2]) + ' l'); i += 3; }
-      else if (op === 2) { b.push(n(ops[i + 1]) + ' ' + n(ops[i + 2]) + ' ' + n(ops[i + 3]) + ' ' + n(ops[i + 4]) + ' ' + n(ops[i + 5]) + ' ' + n(ops[i + 6]) + ' c'); i += 7; }
-      else if (op === 3) { b.push('h'); i += 1; }
+      if (op === 0) { s += (s ? '\n' : '') + c3(ops[i + 1]) + ' ' + c3(ops[i + 2]) + ' m'; i += 3; }
+      else if (op === 1) { s += (s ? '\n' : '') + c3(ops[i + 1]) + ' ' + c3(ops[i + 2]) + ' l'; i += 3; }
+      else if (op === 2) { s += (s ? '\n' : '') + c3(ops[i + 1]) + ' ' + c3(ops[i + 2]) + ' ' + c3(ops[i + 3]) + ' ' + c3(ops[i + 4]) + ' ' + c3(ops[i + 5]) + ' ' + c3(ops[i + 6]) + ' c'; i += 7; }
+      else if (op === 3) { s += (s ? '\n' : '') + 'h'; i += 1; }
       else break;
     }
-    return b.join('\n');
+    return s;
+  }
+
+  // true when the bounding box of ops lies completely outside the current clip region (nothing of it can show)
+  isOutside(ops, margin = 0) {
+    const b = opsBox(ops, 0, ops.length);
+    if (!b) return true;
+    return this._boxOutside(b[0] - margin, b[1] - margin, b[2] + margin, b[3] + margin);
+  }
+  // nothing can show: the clip region is empty
+  isClipEmpty() { const c = this.clipBox; return !c || !(c[0] <= c[2] && c[1] <= c[3]); }
+  // true when the box [x0, y0, x1, y1] lies completely outside the current clip region
+  _boxOutside(x0, y0, x1, y1) {
+    const c = this.clipBox;
+    if (!c || x1 < c[0] || x0 > c[2] || y1 < c[1] || y0 > c[3] || !(c[0] <= c[2] && c[1] <= c[3])) return true;
+    return this.clipPoly ? boxOutsidePolygon(x0, y0, x1, y1, this.clipPoly) : false;
   }
 
   clip(ops, evenodd) {
     if (!ops || !ops.length) return;
     this.buf.push(this._ops(ops) + (evenodd ? ' W* n' : ' W n'));
+    const b = opsBox(ops, 0, ops.length), c = this.clipBox;
+    if (b && c) this.clipBox = [Math.max(c[0], b[0]), Math.max(c[1], b[1]), Math.min(c[2], b[2]), Math.min(c[3], b[3])];
+    if (evenodd) this.hatchClip = true;
+    else if (!this.clipPoly) this.clipPoly = clipPolygon(ops);
   }
 
   _gsName(a, page = this.page, gsNames = this.gsNames) {
@@ -110,23 +176,22 @@ export class PdfDevice {
     if (!name) { name = page.node.newExtGState('GS', ref); gsNames.set(key, name); }
     return name;
   }
-  _alpha(a) {
+  _alpha(a, out) {
     a = Math.max(0, Math.min(1, a == null ? 1 : a));
     if (a === this.state.alpha) return;
-    this.buf.push(this._gsName(a).toString() + ' gs');
+    out.push(this._gsName(a).toString() + ' gs');
     this.state.alpha = a;
   }
-
-  _strokeColor(c) {
-    const k = c.join(',');
+  _strokeColor(c, out) {
+    const k = c[0] + ',' + c[1] + ',' + c[2];
     if (this.state.stroke === k) return;
-    this.buf.push(`${c255(c[0])} ${c255(c[1])} ${c255(c[2])} RG`);
+    out.push(`${c255(c[0])} ${c255(c[1])} ${c255(c[2])} RG`);
     this.state.stroke = k;
   }
-  _fillColor(c) {
-    const k = c.join(',');
+  _fillColor(c, out) {
+    const k = c[0] + ',' + c[1] + ',' + c[2];
     if (this.state.fill === k) return;
-    this.buf.push(`${c255(c[0])} ${c255(c[1])} ${c255(c[2])} rg`);
+    out.push(`${c255(c[0])} ${c255(c[1])} ${c255(c[2])} rg`);
     this.state.fill = k;
   }
 
@@ -134,54 +199,220 @@ export class PdfDevice {
     if (!ops || !ops.length) return;
     const stroke = style.stroke, fill = style.fill;
     if (!stroke && !fill) return;
-    this._alpha(style.alpha == null ? 1 : style.alpha);
-    if (stroke) {
-      this._strokeColor(stroke);
-      const lw = Math.max(0.05, style.lw || 0);
-      if (this.state.lw !== lw) { this.buf.push(n(lw) + ' w'); this.state.lw = lw; }
-      const cap = CAPS[style.cap || 'round'] ?? 1, join = JOINS[style.join || 'round'] ?? 1;
-      if (this.state.cap !== cap) { this.buf.push(cap + ' J'); this.state.cap = cap; }
-      if (this.state.join !== join) { this.buf.push(join + ' j'); this.state.join = join; }
-      let dk = 'none';
-      let dash = null;
-      if (style.dash && style.dash.length) {
-        dash = style.dash.map(v => Math.max(0, v));
-        if (dash.every(v => v === 0)) dash = null;
+    const lw = stroke ? Math.max(0.05, style.lw || 0) : 0;
+    const cap = stroke ? (CAPS[style.cap || 'round'] ?? 1) : 1, join = stroke ? (JOINS[style.join || 'round'] ?? 1) : 1;
+    let dash = null;
+    if (stroke && style.dash && style.dash.length) {
+      dash = style.dash.map(v => Math.max(0, v));
+      if (dash.every(v => v === 0)) dash = null;
+    }
+    const phase = dash ? style.phase || 0 : 0;
+    // subpaths to keep: inside the clip region, and not degenerate unless a round cap paints a dot
+    const margin = stroke ? lw * (join === 0 ? 5 : 1) + 0.01 : 0.01;
+    const c = this.clipBox;
+    const cx0 = c[0] - margin, cy0 = c[1] - margin, cx1 = c[2] + margin, cy1 = c[3] + margin;
+    const dropDegenerate = !fill && cap !== 1;
+    const empty = this.isClipEmpty(), poly = this.clipPoly;
+    let keep = [];
+    const L = ops.length;
+    let i = 0;
+    while (i < L) {
+      const s = i;
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      while (i < L) {
+        const op = ops[i];
+        if (op === 0 && i > s) break;
+        if (op === 0 || op === 1) {
+          const x = ops[i + 1], y = ops[i + 2];
+          if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+          i += 3;
+        } else if (op === 2) {
+          for (let k = 1; k < 7; k += 2) {
+            const x = ops[i + k], y = ops[i + k + 1];
+            if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+          }
+          i += 7;
+        } else if (op === 3) i += 1;
+        else { i = L; break; }
       }
-      if (dash) dk = dash.map(n).join(' ') + '|' + n(style.phase || 0);
+      if (!(x0 <= x1)) continue;
+      if (x1 < cx0 || x0 > cx1 || y1 < cy0 || y0 > cy1 || empty) continue;
+      if (poly && boxOutsidePolygon(x0 - margin, y0 - margin, x1 + margin, y1 + margin, poly)) continue;
+      if (dropDegenerate && x1 - x0 < 0.0005 && y1 - y0 < 0.0005) continue;
+      keep.push(s, i);
+    }
+    if (!keep.length) return;
+    // dashed hatch pattern lines: drop lines whose dashes all fall outside the clip region, shorten the others
+    if (style.hatch && dash && !phase && this.hatchClip) {
+      const r = this._trimDashed(ops, keep, dash, lw);
+      ops = r.ops; keep = r.keep;
+      if (!keep.length) return;
+    }
+    const alpha = style.alpha == null ? 1 : Math.max(0, Math.min(1, style.alpha));
+    // graphics state changes
+    const st = [];
+    this._alpha(alpha, st);
+    if (stroke) {
+      this._strokeColor(stroke, st);
+      if (this.state.lw !== lw) { st.push(n(lw) + ' w'); this.state.lw = lw; }
+      if (this.state.cap !== cap) { st.push(cap + ' J'); this.state.cap = cap; }
+      if (this.state.join !== join) { st.push(join + ' j'); this.state.join = join; }
+      const dk = dash ? dash.map(n).join(' ') + '|' + n(phase) : 'none';
       if (this.state.dash !== dk) {
-        this.buf.push(dash ? `[${dash.map(n).join(' ')}] ${n(style.phase || 0)} d` : '[] 0 d');
+        st.push(dash ? `[${dash.map(n).join(' ')}] ${n(phase)} d` : '[] 0 d');
         this.state.dash = dk;
       }
     }
-    if (fill) this._fillColor(fill);
-    const p = this._ops(ops);
+    if (fill) this._fillColor(fill, st);
+    const opaqueStroke = stroke && !fill && alpha === 1;
+    if (st.length) this.buf.push(st.join('\n'));
+    // hatch pattern lines: rotated frames per line family
+    let rest = keep;
+    if (style.hatch && opaqueStroke && this.hatchClip && !phase) {
+      rest = this._hatchFrames(ops, keep, dash);
+      if (!rest.length) return;
+    }
+    let body = '';
+    for (let k = 0; k < rest.length; k += 2) body += (body ? '\n' : '') + this._ops(ops, rest[k], rest[k + 1]);
+    if (!body) return;
     let op;
     if (fill && stroke) op = style.evenodd ? 'B*' : 'B';
     else if (fill) op = style.evenodd ? 'f*' : 'f';
     else op = 'S';
-    this.buf.push(p + ' ' + op);
+    this.buf.push(body + ' ' + op);
+  }
+
+  // Dashed 2-point lines inside a hatch boundary clip: a line none of whose dashes reaches the clip region paints
+  // nothing and is dropped; the others start whole dash periods later (same dash positions) and end at the region.
+  _trimDashed(ops, keep, dash, lw) {
+    const D = dash.map(v => +n(v)); // the dash array as written, so the positions match what viewers compute
+    let per = 0;
+    for (const v of D) per += v;
+    if (!(per > 0)) return { ops, keep };
+    const c = this.clipBox, m = lw + 0.01;
+    const bx0 = c[0] - m, by0 = c[1] - m, bx1 = c[2] + m, by1 = c[3] + m;
+    const out = [], k2 = [];
+    for (let k = 0; k < keep.length; k += 2) {
+      const s = keep[k], e = keep[k + 1];
+      const x0 = ops[s + 1], y0 = ops[s + 2], x1 = ops[s + 4], y1 = ops[s + 5];
+      const dx = x1 - x0, dy = y1 - y0, len = Math.hypot(dx, dy);
+      if (e - s !== 6 || ops[s] !== 0 || ops[s + 3] !== 1 || !(len > 0)) {
+        const o = out.length;
+        for (let q = s; q < e; q++) out.push(ops[q]);
+        k2.push(o, out.length);
+        continue;
+      }
+      // part of the line inside the (widened) clip box: t in [t0, t1]
+      let t0 = 0, t1 = 1, ok = true;
+      const edge = (p, q) => {
+        if (p === 0) { if (q < 0) ok = false; return; }
+        const r = q / p;
+        if (p < 0) { if (r > t1) ok = false; else if (r > t0) t0 = r; } else { if (r < t0) ok = false; else if (r < t1) t1 = r; }
+      };
+      edge(-dx, x0 - bx0); edge(dx, bx1 - x0); edge(-dy, y0 - by0); edge(dy, by1 - y0);
+      if (!ok) continue;
+      const lo = Math.max(0, t0 * len - m), hi = Math.min(len, t1 * len + m);
+      if (hi - lo < per) {
+        let vis = false;
+        for (let p = Math.floor(lo / per) * per; p <= hi && !vis; p += per) {
+          let off = p;
+          for (let q = 0; q < D.length; q += 2) {
+            if (off + D[q] >= lo && off <= hi) { vis = true; break; }
+            off += D[q] + (D[q + 1] || 0);
+          }
+        }
+        if (!vis) continue;
+      }
+      const sh = Math.floor(lo / per) * per;
+      const ux = dx / len, uy = dy / len;
+      const o = out.length;
+      out.push(0, x0 + ux * sh, y0 + uy * sh, 1, hi >= len ? x1 : x0 + ux * hi, hi >= len ? y1 : y0 + uy * hi);
+      k2.push(o, out.length);
+    }
+    return { ops: out, keep: k2 };
+  }
+
+  // Writes the 2-point subpaths of a hatch path in rotated frames (one per line direction) and returns the
+  // [start, end] index pairs of the subpaths left for the caller. Runs inside the hatch boundary clip only:
+  // pattern lines were trimmed to the boundary, so lengthening them outside it changes nothing that is visible.
+  _hatchFrames(ops, keep, dash) {
+    const period = dash ? dash.reduce((s, v) => s + v, 0) : 0;
+    const fams = new Map();
+    const rest = [];
+    for (let k = 0; k < keep.length; k += 2) {
+      const s = keep[k], e = keep[k + 1];
+      if (e - s !== 6 || ops[s] !== 0 || ops[s + 3] !== 1) { rest.push(s, e); continue; }
+      const dx = ops[s + 4] - ops[s + 1], dy = ops[s + 5] - ops[s + 2];
+      const len = Math.hypot(dx, dy);
+      if (!(len > 0.001)) { rest.push(s, e); continue; }
+      const key = Math.round(Math.atan2(dy, dx) * 1e5);
+      let f = fams.get(key);
+      if (!f) { f = []; fams.set(key, f); }
+      f.push(s);
+    }
+    const out = [];
+    for (const f of fams.values()) {
+      if (f.length < FRAME_MIN_LINES) { for (const s of f) rest.push(s, s + 6); continue; }
+      const s0 = f[0];
+      const ang = Math.atan2(ops[s0 + 5] - ops[s0 + 2], ops[s0 + 4] - ops[s0 + 1]);
+      const ca = Math.round(Math.cos(ang) * 1e8) / 1e8, sa = Math.round(Math.sin(ang) * 1e8) / 1e8;
+      const ox = Math.round(ops[s0 + 1] * 1000) / 1000, oy = Math.round(ops[s0 + 2] * 1000) / 1000;
+      let body = `q ${fmt(ca, 8)} ${fmt(sa, 8)} ${fmt(-sa, 8)} ${fmt(ca, 8)} ${c3(ox)} ${c3(oy)} cm`;
+      for (const s of f) {
+        const x0 = ops[s + 1] - ox, y0 = ops[s + 2] - oy, x1 = ops[s + 4] - ox, y1 = ops[s + 5] - oy;
+        let u0 = x0 * ca + y0 * sa, u1 = x1 * ca + y1 * sa;
+        const v0 = -x0 * sa + y0 * ca, v1 = -x1 * sa + y1 * ca;
+        if (Math.abs(v1 - v0) > 0.00005 || !(u1 > u0)) {
+          // not parallel enough to the frame: keep the exact end points
+          body += `\n${c3(u0)} ${c3(v0)} m\n${c3(u1)} ${c3(v1)} l`;
+          continue;
+        }
+        const v = c3((v0 + v1) / 2);
+        // the dash pattern starts at u0, so a dashed line keeps its start; a solid line may start earlier
+        if (!period) u0 = Math.floor(u0 + 1e-9);
+        u1 = Math.ceil(u1 - 1e-9);
+        body += `\n${c3(u0)} ${v} m\n${c3(u1)} ${v} l`;
+      }
+      out.push(body + '\nS Q');
+    }
+    if (out.length) this.buf.push(out.join('\n'));
+    return rest;
   }
 
   text(str, fontKey, m, rgb, alpha) {
     if (!str) return;
+    if (this._textOutside(str, fontKey, m)) return; // fully outside the viewport / page: not visible, not written
     let f = this.embedded.get(fontKey);
     if (!f || typeof f.then === 'function') {
       // not yet embedded: queue an async write slot
       const slot = this.buf.length;
       this.buf.push('');
       const page = this.page, fontNames = this.fontNames, gsNames = this.gsNames;
-      const st = { ...this.state };
       const gs = this._gsName(alpha == null ? 1 : alpha, page, gsNames);
       this.pending.push(this._font(fontKey).then((font) => {
-        this.buf[slot] = this._textOps(font, fontKey, str, m, rgb, alpha, page, fontNames, st, true, gs);
+        this.buf[slot] = this._textOps(font, fontKey, str, m, rgb, alpha, page, fontNames, true, gs);
       }));
       return;
     }
-    this.buf.push(this._textOps(f, fontKey, str, m, rgb, alpha, this.page, this.fontNames, this.state, false));
+    this.buf.push(this._textOps(f, fontKey, str, m, rgb, alpha, this.page, this.fontNames, false));
   }
 
-  _textOps(font, fontKey, str, m, rgb, alpha, page, fontNames, st, isolated, gs) {
+  // conservative box of the glyphs: advance width plus 0.3 em, from 0.5 em below the baseline to 1.5 em above
+  _textOutside(str, fontKey, m) {
+    let w;
+    try { w = this.fonts && this.fonts.width ? this.fonts.width(str, fontKey) : NaN; } catch (e) { w = NaN; }
+    if (!(w >= 0)) w = str.length * 1.2;
+    const xs = [-0.3, w + 0.3], ys = [-0.5, 1.5];
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const a of xs) for (const b of ys) {
+      const x = m[4] + a * m[0] + b * m[2], y = m[5] + a * m[1] + b * m[3];
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+    }
+    if (!(x0 <= x1 && y0 <= y1)) return false;
+    return this._boxOutside(x0, y0, x1, y1);
+  }
+
+  _textOps(font, fontKey, str, m, rgb, alpha, page, fontNames, isolated, gs) {
     let name = fontNames.get(fontKey);
     if (!name) { name = page.node.newFontDictionary('F', font.ref); fontNames.set(fontKey, name); }
     let hex;
@@ -189,12 +420,11 @@ export class PdfDevice {
     const parts = [];
     if (isolated) { parts.push('q'); if (gs) parts.push(gs.toString() + ' gs'); }
     const a = alpha == null ? 1 : alpha;
-    if (!isolated) this._alpha(a);
-    if (!isolated) this._fillColor(rgb);
+    if (!isolated) this._alpha(a, parts);
+    if (!isolated) this._fillColor(rgb, parts);
     else parts.push(`${c255(rgb[0])} ${c255(rgb[1])} ${c255(rgb[2])} rg`);
     parts.push(`BT ${name.toString()} 1 Tf ${n(m[0])} ${n(m[1])} ${n(m[2])} ${n(m[3])} ${n(m[4])} ${n(m[5])} Tm ${hex} Tj ET`);
     if (isolated) parts.push('Q');
-    void st;
     return parts.join(' ');
   }
 
@@ -212,11 +442,110 @@ export class PdfDevice {
   async end() {
     if (this.pending.length) { await Promise.all(this.pending); this.pending = []; }
     const content = this.buf.join('\n');
-    const stream = this.doc.context.flateStream(content);
+    this.buf = [];
+    const bytes = asciiBytes(content);
+    const z = await nativeDeflate(bytes);
+    const stream = z ? this.doc.context.stream(z, { Filter: 'FlateDecode' }) : this.doc.context.flateStream(bytes);
     const ref = this.doc.context.register(stream);
     this.page.node.addContentStream(ref);
-    this.buf = [];
   }
+}
+
+// end index of the subpath starting at ops[i] (a subpath starts with a move)
+function subpathEnd(ops, i) {
+  const L = ops.length;
+  let j = i;
+  while (j < L) {
+    const op = ops[j];
+    if (op === 0 && j > i) break;
+    if (op === 0 || op === 1) j += 3;
+    else if (op === 2) j += 7;
+    else if (op === 3) j += 1;
+    else return L;
+  }
+  return j;
+}
+// bounding box of the points (and bezier control points) of ops[s..e)
+function opsBox(ops, s, e) {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  let i = s;
+  while (i < e) {
+    const op = ops[i];
+    const k = op === 0 || op === 1 ? 1 : op === 2 ? 3 : 0;
+    for (let j = 0; j < k; j++) {
+      const x = ops[i + 1 + 2 * j], y = ops[i + 2 + 2 * j];
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+    }
+    if (op > 3 || op < 0) break;
+    i += 1 + 2 * k;
+  }
+  return x0 <= x1 ? [x0, y0, x1, y1] : null;
+}
+
+// vertices of a clip path that is one closed polygon with straight edges (null otherwise, then only its box is used)
+function clipPolygon(ops) {
+  const pts = [];
+  for (let i = 0; i < ops.length;) {
+    const op = ops[i];
+    if (op === 0) { if (pts.length) return null; pts.push([ops[i + 1], ops[i + 2]]); i += 3; }
+    else if (op === 1) { pts.push([ops[i + 1], ops[i + 2]]); i += 3; }
+    else if (op === 3) i += 1;
+    else return null;
+  }
+  if (pts.length < 3) return null;
+  // an axis aligned rectangle is fully described by the clip box
+  if (pts.length <= 5) {
+    let rect = true;
+    for (let i = 0; i < pts.length; i++) { const a = pts[i], b = pts[(i + 1) % pts.length]; if (a[0] !== b[0] && a[1] !== b[1]) rect = false; }
+    if (rect) return null;
+  }
+  return pts;
+}
+// true only when the box certainly lies outside the polygon: no polygon vertex inside the box, no polygon edge
+// crossing the box, and the box centre outside the polygon (even-odd)
+function boxOutsidePolygon(x0, y0, x1, y1, pts) {
+  const n = pts.length;
+  for (let i = 0; i < n; i++) { const p = pts[i]; if (p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1) return false; }
+  for (let i = 0, j = n - 1; i < n; j = i++) if (segHitsBox(pts[j][0], pts[j][1], pts[i][0], pts[i][1], x0, y0, x1, y1)) return false;
+  const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+  let inside = false;
+  for (let i = 0, j = n - 1; i < n; j = i++) {
+    const a = pts[i], b = pts[j];
+    if ((a[1] > cy) !== (b[1] > cy) && cx < (b[0] - a[0]) * (cy - a[1]) / (b[1] - a[1]) + a[0]) inside = !inside;
+  }
+  return !inside;
+}
+function segHitsBox(ax, ay, bx, by, x0, y0, x1, y1) {
+  let t0 = 0, t1 = 1;
+  const dx = bx - ax, dy = by - ay;
+  const P = [-dx, dx, -dy, dy], Q = [ax - x0, x1 - ax, ay - y0, y1 - ay];
+  for (let k = 0; k < 4; k++) {
+    if (P[k] === 0) { if (Q[k] < 0) return false; continue; }
+    const r = Q[k] / P[k];
+    if (P[k] < 0) { if (r > t1) return false; if (r > t0) t0 = r; } else { if (r < t0) return false; if (r < t1) t1 = r; }
+  }
+  return t0 <= t1;
+}
+function subsetTag(i) {
+  let t = '';
+  for (let k = 0, v = i + 7 * 26 * 26; k < 6; k++, v = Math.floor(v / 26)) t = String.fromCharCode(65 + (v % 26)) + t;
+  return t;
+}
+
+function asciiBytes(str) {
+  if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(str); // content is plain ASCII
+  const out = new Uint8Array(str.length);
+  for (let i = 0; i < str.length; i++) out[i] = str.charCodeAt(i);
+  return out;
+}
+
+// zlib (FlateDecode) compression with the platform's native CompressionStream; null when not available
+async function nativeDeflate(bytes) {
+  if (typeof CompressionStream !== 'function' || typeof Response !== 'function' || typeof Blob !== 'function') return null;
+  try {
+    const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate'));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+  } catch (e) { return null; }
 }
 
 // helper: build a PDF with drawFn(device) (may call device.begin/end multiple times; must await end())
