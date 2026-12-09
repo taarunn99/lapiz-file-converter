@@ -312,7 +312,9 @@ export function sheetGeometry(drawing, sheet, opts = {}) {
     let paper = opts.modelPaper || sheet.paperChoice || 'auto';
     // "auto" with a Model page setup that names an output device: plot what AutoCAD plots (plot area, paper, scale,
     // offset). Otherwise (template page setup "none_device", or a chosen paper size): fit the whole drawing.
-    const mp = paper === 'auto' && sheet.plot && sheet.plot.page ? sheet.plot : null;
+    // The Model sheet always shows the whole drawing (robust extents): the Model tab's own plot window is not
+    // applied, because its coordinates could not be checked against AutoCAD output (see sheets.js modelPlot).
+    const mp = null;
     const area = mp && mp.area && anyPrimIn(prims, probe.V, mp.area) ? mp.area : null;
     if (area) box = area;
     let w = Math.max(box[2] - box[0], 1e-9), h = Math.max(box[3] - box[1], 1e-9);
