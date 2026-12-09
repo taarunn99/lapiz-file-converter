@@ -41,6 +41,11 @@ export function buildSheets(drawing, { modelPaper = 'auto', extentsOf, visualSty
   const ms = blocks.get('*Model_Space') || [...blocks.values()].find(b => /^\*model_space$/i.test(b.name));
   let modelPrims = null;
   const getModel = () => (modelPrims || (modelPrims = drawing.compileBlockRecord(ms || { entities: db.entities.filter(e => !e.isInPaperSpace) }, 'model')));
+  // the same in time slices (see scene.js compileBlockRecordG)
+  const getModelG = function* (slice) {
+    if (!modelPrims) { const p = yield* drawing.compileBlockRecordG(ms || { entities: db.entities.filter(e => !e.isInPaperSpace) }, 'model', slice); if (!modelPrims) modelPrims = p; }
+    return modelPrims;
+  };
 
   const layouts = (db.objects.LAYOUT || []).slice().sort((a, b) => (a.tabOrder || 0) - (b.tabOrder || 0));
   // pre-R13 drawings keep paper space without LAYOUT objects: AutoCAD opens it as "Layout1" on the paper limits
@@ -59,7 +64,7 @@ export function buildSheets(drawing, { modelPaper = 'auto', extentsOf, visualSty
       name: 'Model', kind: 'model', layout: modelLayout,
       paperChoice: modelPaper,
       ctb: modelLayout && modelLayout.plotSettings ? modelLayout.plotSettings.currentStyleSheet : '',
-      getPrims: getModel, view: { dir, twist, target, visualStyle: vs || renderModeStyle(active && active.renderMode) || (isPlanView(dir) ? '2dWireframe' : null) },
+      getPrims: getModel, getPrimsG: getModelG, view: { dir, twist, target, visualStyle: vs || renderModeStyle(active && active.renderMode) || (isPlanView(dir) ? '2dWireframe' : null) },
       plot: modelPlot(modelLayout, active, H, dir, twist),
     });
   }
@@ -97,7 +102,8 @@ export function buildSheets(drawing, { modelPaper = 'auto', extentsOf, visualSty
       unitMM, origin: [x0, y0], widthMM, heightMM, plotClip,
       ctb: ps.currentStyleSheet || '',
       getPaperPrims: () => drawing.compileBlockRecord({ entities: others }, 'paper'),
-      getModelPrims: getModel,
+      getPaperPrimsG: (slice) => drawing.compileBlockRecordG({ entities: others }, 'paper', slice),
+      getModelPrims: getModel, getModelPrimsG: getModelG,
       viewports,
       paperEntities: others,
     });

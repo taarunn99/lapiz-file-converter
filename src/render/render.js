@@ -202,12 +202,17 @@ function makeStyler(drawing, opts, dashScaleMM) {
 }
 
 // ---- drawing primitives ----
-function drawPrims(prims, vt, device, styler, ctx) {
+// ctx.slice (optional, sliced drawing): the loop yields the share of prims done whenever ctx.slice.due() says
+// the page needs the thread back. Without it the generator never yields; renderSheet runs it straight through.
+function* drawPrims(prims, vt, device, styler, ctx) {
   const P = projector(vt);
   const scale = vt.scale;
   const solids = [];
   const clips = clipper(device, vt, P);
+  const slice = ctx.slice || null;
+  let count = 0;
   for (const p of prims) {
+    if (slice && (++count & 3) === 0 && slice.due()) yield count / prims.length;
     if (ctx.frozen && ctx.frozen.size && p.layers && p.layers.some(l => ctx.frozen.has(l))) continue;
     if ((p.clip || null) !== clips.cur) clips.set(p.clip || null);
     if (p.clip && clips.box && clips.hides(p)) continue;
@@ -470,6 +475,24 @@ export function sheetGeometry(drawing, sheet, opts = {}) {
 }
 
 export function renderSheet(drawing, sheet, device, opts = {}) {
+  const it = renderSheetSteps(drawing, sheet, device, opts, null);
+  let r;
+  while (!(r = it.next()).done);
+  return r.value;
+}
+// The same drawing in time slices: slice.due() true = give the thread back (the generator yields), the caller resumes
+// it (engine.js). Paper space is compiled in slices too when the sheet has not been drawn before.
+export function renderSheetSliced(drawing, sheet, device, opts, slice) {
+  return renderSheetSteps(drawing, sheet, device, opts, slice);
+}
+function* paperPrims(sheet, slice) {
+  if (!sheet._paper) {
+    const p = slice && sheet.getPaperPrimsG ? yield* sheet.getPaperPrimsG(slice) : sheet.getPaperPrims();
+    if (!sheet._paper) sheet._paper = p;
+  }
+  return sheet._paper;
+}
+function* renderSheetSteps(drawing, sheet, device, opts, slice) {
   const g = opts.geometry || sheetGeometry(drawing, sheet, opts);
   device.begin(g.widthMM, g.heightMM);
   const warn = opts.warn;
@@ -477,14 +500,14 @@ export function renderSheet(drawing, sheet, device, opts = {}) {
   const pcl = g.plotClip;
   if (pcl) { device.save(); device.clip([0, pcl[0], pcl[1], 1, pcl[2], pcl[1], 1, pcl[2], pcl[3], 1, pcl[0], pcl[3], 3], false); }
   for (const it of g.items) {
-    const prims = it.paper ? (sheet._paper || (sheet._paper = sheet.getPaperPrims())) : it.model ? sheet.getModelPrims() : it.prims;
+    const prims = it.paper ? yield* paperPrims(sheet, slice) : it.model ? (slice && sheet.getModelPrimsG ? yield* sheet.getModelPrimsG(slice) : sheet.getModelPrims()) : it.prims;
     const styler = makeStyler(drawing, opts, it.dashScale);
     device.save();
     if (it.model) {
       // clip to viewport (non rectangular boundary if available)
       let clipOps = null;
       if (it.vp.clipHandle) {
-        const paper = sheet._paper || (sheet._paper = sheet.getPaperPrims());
+        const paper = yield* paperPrims(sheet, slice);
         const cp = paper.find(p => p.handle && String(p.handle).toUpperCase() === String(it.vp.clipHandle).toUpperCase() && p.t === 'path');
         const pv = g.items.find(x => x.paper);
         if (cp && pv) clipOps = opsTo2D(cp.d, projector(pv.vt));
@@ -493,7 +516,7 @@ export function renderSheet(drawing, sheet, device, opts = {}) {
       device.clip(clipOps || [0, r[0], r[1], 1, r[2], r[1], 1, r[2], r[3], 1, r[0], r[3], 3], false);
     }
     // PDF: a viewport that lies wholly off the sheet shows nothing, skip its model
-    if (!(it.model && device.isClipEmpty && device.isClipEmpty())) drawPrims(prims, it.vt, device, styler, { frozen: it.frozen, clipRect: it.clipRect, visualStyle: it.visualStyle, heightMM: g.heightMM, colorMode: opts.colorMode, warn, isolines: drawing.extra && drawing.extra.ISOLINES });
+    if (!(it.model && device.isClipEmpty && device.isClipEmpty())) yield* drawPrims(prims, it.vt, device, styler, { frozen: it.frozen, clipRect: it.clipRect, visualStyle: it.visualStyle, heightMM: g.heightMM, colorMode: opts.colorMode, warn, isolines: drawing.extra && drawing.extra.ISOLINES, slice });
     device.restore();
     if (it.model) {
       // viewport frame (plotted unless its layer is off / not plottable)

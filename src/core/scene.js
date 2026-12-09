@@ -1215,10 +1215,22 @@ export function buildDrawing(db, fonts, extra = {}) {
     for (const e of drawOrder(br.entities || [], br.handle)) drawEntity(out, ctx, e);
     return out;
   }
+  // Same as compileBlockRecord, in time slices: yields the share done (0..1) whenever slice.due() says the page
+  // needs the thread back; returns the same primitives.
+  function* compileBlockRecordG(br, space, slice) {
+    const out = [];
+    const ctx = rootCtx(space);
+    const ents = drawOrder(br.entities || [], br.handle);
+    for (let i = 0; i < ents.length; i++) {
+      drawEntity(out, ctx, ents[i]);
+      if (slice && slice.due()) yield (i + 1) / ents.length;
+    }
+    return out;
+  }
 
   return {
     db, layers, layersByHandle, ltypes, blocks, blocksByHandle, styles, LTSCALE, lwDefault, noPlot,
-    compileBlockRecord, textStrings,
+    compileBlockRecord, compileBlockRecordG, textStrings,
     // OLE2FRAME objects with a readable picture are drawn (see ole2frame); notes.js counts only the others
     canDrawOle: (e) => e.type === 'OLE2FRAME' && !decodeOle(e).error,
     header: H, extra,
