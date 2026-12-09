@@ -702,7 +702,7 @@ export async function openDrawing(buffer, fileName = 'drawing.dwg', opts = {}) {
   const drawing = buildDrawing(db, fonts, extra);
   const vsName = (h) => extra.visualStyles.get(String(h).toUpperCase()) || null;
   const sheets = buildSheets(drawing, { visualStyleName: vsName });
-  const has3D = hasSolids(db);
+  const has3D = hasSolids(db, sheets);
   const doc = {
     name: fileName.replace(/\.(dwg|dxf)$/i, ''), fileName, drawing, sheetsRaw: sheets,
     sheets: sheets.map((s, i) => ({ index: i, name: s.name, kind: s.kind })),
@@ -779,11 +779,42 @@ function collectStrings(db, out) {
   for (const e of db.entities) visit(e);
   for (const b of db.tables.BLOCK_RECORD.entries) for (const e of b.entities || []) visit(e);
 }
-function hasSolids(db) {
+function hasSolids(db, sheets) {
   const is3d = (e) => e.sabBytes || e.data && typeof e.data === 'string' && (e.type === '3DSOLID' || e.type === 'BODY' || /SURFACE/.test(e.type));
   if (db.entities.some(is3d)) return true;
   for (const b of db.tables.BLOCK_RECORD.entries) if ((b.entities || []).some(is3d)) return true;
-  return false;
+  // models made of faces (3DFACE, POLYFACE, polygon mesh, MESH) in model space
+  const ms = sheets && sheets.find(s => s.kind === 'model');
+  return ms ? faceModelStats(ms.getPrims()).is3D : false;
+}
+
+// Is the set of face prims a real 3D model? 2D plans also contain faces: single face polyfaces and 3DFACEs
+// used as fills, all lying flat (parallel to the XY plane). A model needs faces that stand out of the XY
+// plane (normal more than 1 degree from the Z axis) covering at least 1% of the face area, and a height
+// (Z extent of the faces) of at least 1% of their plan size.
+export function faceModelStats(prims) {
+  let faces = 0, tilted = 0, area = 0, tiltedArea = 0;
+  const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+  const cosTilt = Math.cos(Math.PI / 180);
+  for (const p of prims) {
+    if (p.t !== 'face') continue;
+    for (const poly of p.faces || [p.pts]) {
+      if (!poly || poly.length < 3) continue;
+      const n = [0, 0, 0];
+      for (let i = 0; i < poly.length; i++) {
+        const a = poly[i], b = poly[(i + 1) % poly.length];
+        n[0] += (a[1] - b[1]) * ((a[2] || 0) + (b[2] || 0)); n[1] += ((a[2] || 0) - (b[2] || 0)) * (a[0] + b[0]); n[2] += (a[0] - b[0]) * (a[1] + b[1]);
+      }
+      const A = Math.hypot(n[0], n[1], n[2]) / 2;
+      if (!(A > 0) || !isFinite(A)) continue;
+      faces++; area += A;
+      for (const q of poly) for (let k = 0; k < 3; k++) { const v = q[k] || 0; if (v < mn[k]) mn[k] = v; if (v > mx[k]) mx[k] = v; }
+      if (Math.abs(n[2]) < cosTilt * 2 * A) { tilted++; tiltedArea += A; }
+    }
+  }
+  const size = faces ? Math.hypot(mx[0] - mn[0], mx[1] - mn[1]) : 0, height = faces ? mx[2] - mn[2] : 0;
+  const is3D = tilted > 0 && tiltedArea >= 0.01 * area && height > 0 && height >= 0.01 * size;
+  return { faces, tilted, area, tiltedArea, height, size, is3D };
 }
 
 // Page setup of a sheet: "Plot with plot styles" (flag 32) and "Plot object lineweights" (flag 128; always on with
@@ -1000,34 +1031,59 @@ function usedFontKeys(doc, list) {
   return [...keys];
 }
 
-export function get3DMeshes(doc) {
+// Meshes of the model's 3D objects (solids and face models), computed once per drawing. Positions are
+// relative to meshes.origin; meshes.viewDir is the direction to look from (the drawing's saved 3D view,
+// otherwise a standard south east isometric view); meshes.unitScale is metres per drawing unit.
+export async function get3DMeshes(doc) {
   if (!solids) return [];
-  return import('./export/mesh3d.js').then(m => m.collectMeshes(all3DPrims(doc)));
+  const m = await import('./export/mesh3d.js');
+  return meshes3D(doc, m);
+}
+function meshes3D(doc, m) {
+  if (!doc.meshes3D) {
+    const meshes = m.collectMeshes(all3DPrims(doc));
+    meshes.viewDir = viewDir3D(doc);
+    const H = doc.drawing.header || {};
+    meshes.unitScale = m.metresPerUnit(H.INSUNITS, H.MEASUREMENT);
+    doc.meshes3D = meshes;
+  }
+  return doc.meshes3D;
+}
+function viewDir3D(doc) {
+  const ms = doc.sheetsRaw.find(s => s.kind === 'model');
+  const d = ms && ms.view && ms.view.dir;
+  if (d && Math.hypot(d[0], d[1], d[2]) > 0 && (Math.hypot(d[0], d[1]) > 1e-6 * Math.abs(d[2]) || d[2] < 0)) return d.slice(0, 3);
+  return [1, -1, 1];
 }
 function all3DPrims(doc) {
   const ms = doc.sheetsRaw.find(s => s.kind === 'model');
   const prims = ms ? ms.getPrims() : [];
-  return prims.filter(p => p.t === 'acis' || p.t === 'face');
+  // face entities bring their visible edges (path prims with the same handle)
+  const faceHandles = new Set();
+  for (const p of prims) if (p.t === 'face' && p.handle != null) faceHandles.add(p.handle);
+  return prims.filter(p => p.t === 'acis' || p.t === 'face' || (p.t === 'path' && p.handle != null && faceHandles.has(p.handle)));
 }
 export async function exportGLB(doc) {
   const m = await import('./export/mesh3d.js');
-  return m.buildGLB(m.collectMeshes(all3DPrims(doc)));
+  const meshes = meshes3D(doc, m);
+  if (!meshes.length) throw new Error('This drawing has no 3D objects to export.');
+  return m.buildGLB(meshes, { unitScale: meshes.unitScale, name: doc.name });
 }
 export async function export3DPDF(doc, o = {}) {
   const m = await import('./export/mesh3d.js');
   const p = await import('./export/pdf3d.js');
-  const meshes = m.collectMeshes(all3DPrims(doc));
-  if (!meshes.length) throw new Error('This drawing has no 3D solids.');
-  const poster = await renderPoster(meshes, 1800, 1100);
-  return p.build3DPdf(meshes, { title: doc.name, posterRGBA: poster.rgba, posterW: poster.w, posterH: poster.h });
+  const meshes = meshes3D(doc, m);
+  if (!meshes.some(x => x.indices.length)) throw new Error('This drawing has no 3D objects to export.');
+  const poster = await renderPoster(meshes, 1800, 1100, meshes.viewDir);
+  return p.build3DPdf(meshes, { title: doc.name, posterRGBA: poster.rgba, posterW: poster.w, posterH: poster.h, viewDir: meshes.viewDir });
 }
 
-// Shaded isometric picture of the meshes (used as the 3D PDF poster).
-export async function renderPoster(meshes, W, H) {
+// Shaded picture of the meshes seen from `dir` (default: the meshes' view, or isometric). 3D PDF poster.
+export async function renderPoster(meshes, W, H, dir) {
   const { Raster, makeView } = await import('./render/raster.js');
   const ss = 2;
   const R = new Raster(W * ss, H * ss, [255, 255, 255, 255]);
-  const V = makeView([1, -1, 1]);
+  const V = makeView(dir || meshes.viewDir || [1, -1, 1]);
   let mn = [Infinity, Infinity], mx = [-Infinity, -Infinity], c3 = [0, 0, 0], n = 0;
   for (const me of meshes) for (let i = 0; i < me.positions.length; i += 3) {
     const x = me.positions[i], y = me.positions[i + 1], z = me.positions[i + 2];

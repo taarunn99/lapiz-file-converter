@@ -28,6 +28,10 @@ function viewTwist(ex, obj, fallback) {
   const t = m && obj && obj.handle != null ? m.get(String(obj.handle).toUpperCase()) : undefined;
   return typeof t === 'number' && isFinite(t) ? t : (typeof fallback === 'number' && isFinite(fallback) ? fallback : 0);
 }
+// Shade mode of drawings saved before visual styles (AutoCAD 2000 to 2006): VPORT / VIEWPORT render mode
+// (DXF 281). Used when no visual style is set. 0 = classic 2D.
+const RENDER_MODE_STYLE = [null, 'Wireframe', 'Hidden', 'Flat', 'Gouraud', 'FlatWithEdges', 'GouraudWithEdges'];
+const renderModeStyle = (m) => RENDER_MODE_STYLE[m | 0] || null;
 
 export function buildSheets(drawing, { modelPaper = 'auto', extentsOf, visualStyleName } = {}) {
   const { db, blocks, blocksByHandle, layersByHandle } = drawing;
@@ -55,7 +59,7 @@ export function buildSheets(drawing, { modelPaper = 'auto', extentsOf, visualSty
       name: 'Model', kind: 'model', layout: modelLayout,
       paperChoice: modelPaper,
       ctb: modelLayout && modelLayout.plotSettings ? modelLayout.plotSettings.currentStyleSheet : '',
-      getPrims: getModel, view: { dir, twist, target, visualStyle: vs || (isPlanView(dir) ? '2dWireframe' : null) },
+      getPrims: getModel, view: { dir, twist, target, visualStyle: vs || renderModeStyle(active && active.renderMode) || (isPlanView(dir) ? '2dWireframe' : null) },
       plot: modelPlot(modelLayout, active, H, dir, twist),
     });
   }
@@ -84,7 +88,7 @@ export function buildSheets(drawing, { modelPaper = 'auto', extentsOf, visualSty
         dir: vdir, twist: viewTwist(ex, v, v.viewTwistAngle), target: pt3(v.targetPoint),
         viewCenter: [v.displayCenter.x, v.displayCenter.y], viewHeight: v.viewHeight,
         frozen, clipHandle: (v.statusBitFlags & 0x10000) ? v.clippingBoundaryId : null,
-        visualStyle: v.visualStyleId && visualStyleName ? visualStyleName(v.visualStyleId) : null,
+        visualStyle: (v.visualStyleId && visualStyleName ? visualStyleName(v.visualStyleId) : null) || renderModeStyle(v.renderMode),
         renderMode: v.renderMode, shadePlotMode: v.shadePlotMode,
       };
     });

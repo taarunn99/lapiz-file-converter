@@ -53,7 +53,10 @@ export async function create3DViewer(container, meshes) {
     const c = box.getCenter(new THREE.Vector3());
     const r = Math.max(1e-6, box.getSize(new THREE.Vector3()).length() / 2);
     const dist = r / Math.sin((camera.fov * Math.PI / 180) / 2) * 1.08;
-    const dir = new THREE.Vector3(1, -1, 0.8).normalize();
+    // the drawing's saved 3D view direction, otherwise a south east isometric view
+    const vd = (meshes && meshes.viewDir) || [1, -1, 1];
+    const dir = new THREE.Vector3(vd[0], vd[1], vd[2]).normalize();
+    if (Math.hypot(dir.x, dir.y) < 1e-4) dir.set(1e-3, -1e-3, dir.z < 0 ? -1 : 1).normalize();
     camera.position.copy(c).addScaledVector(dir, dist);
     camera.near = Math.max(dist / 1000, 1e-4);
     camera.far = dist * 100;

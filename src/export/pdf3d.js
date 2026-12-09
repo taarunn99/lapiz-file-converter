@@ -6,39 +6,44 @@ import { meshBounds } from './mesh3d.js';
 import { encodePNG } from '../util/png.js';
 
 const norm = (a) => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };
-const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 
-// camera looking from `dir` (from target towards the eye) at the bbox centre
+// Camera looking from `dir` (from the target towards the eye) at the bbox centre, as a 3D view's C2W
+// matrix. Same formula as media9.sty / movie15.sty (\mix_calc_ciiw / C2W) and libharu
+// (HPDF_3DView_SetCamera), which are known to work in Acrobat: view = unit vector from the camera to the
+// centre of orbit; up = world Z made perpendicular to the view (top view: +Y, bottom view: -Y); left =
+// up x view (top and bottom views: -X); C2W = [left, up, view, centre - distance * view], CO = distance.
 export function cameraFor(meshes, dir = [1, -1, 1]) {
   const { min, max } = meshBounds(meshes);
   const c = [(min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2];
   const r = Math.max(1e-6, Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]) / 2);
-  const fwd = norm([-dir[0], -dir[1], -dir[2]]);
-  let up = [0, 0, 1];
-  if (Math.abs(fwd[2]) > 0.999) up = [0, 1, 0];
-  const right = norm(cross(fwd, up));
-  const up2 = norm(cross(right, fwd));
+  const view = norm([-dir[0], -dir[1], -dir[2]]);
+  let left = [-1, 0, 0], up = view[2] < 0 ? [0, 1, 0] : [0, -1, 0];
+  if (Math.abs(view[0]) + Math.abs(view[1]) > 1e-12) {
+    up = norm([-view[2] * view[0], -view[2] * view[1], -view[2] * view[2] + 1]);
+    left = norm([view[2] * up[1] - view[1] * up[2], view[0] * up[2] - view[2] * up[0], view[1] * up[0] - view[0] * up[1]]);
+  }
   const fov = 30;
   const dist = r / Math.sin((fov / 2) * Math.PI / 180) * 1.05;
-  const pos = [c[0] - fwd[0] * dist, c[1] - fwd[1] * dist, c[2] - fwd[2] * dist];
-  return { c2w: [...right, ...up2, ...fwd, ...pos], dist, fov, center: c, radius: r };
+  const pos = [c[0] - dist * view[0], c[1] - dist * view[1], c[2] - dist * view[2]];
+  return { c2w: [...left, ...up, ...view, ...pos], dist, fov, center: c, radius: r };
 }
 
-export async function build3DPdf(meshes, { posterRGBA = null, posterW = 0, posterH = 0, title = '3D model', pageW = 842, pageH = 595 } = {}) {
+export async function build3DPdf(meshes, { posterRGBA = null, posterW = 0, posterH = 0, title = '3D model', pageW = 842, pageH = 595, viewDir = [1, -1, 1] } = {}) {
   const doc = await PDFDocument.create();
   doc.setTitle(title);
+  doc.setCreator('Lapiz File Converter');
   doc.setProducer('Lapiz File Converter');
   const page = doc.addPage([pageW, pageH]);
   const ctx = doc.context;
   const margin = 24;
   const font = await doc.embedFont(StandardFonts.Helvetica);
   page.drawText(title.slice(0, 120), { x: margin, y: pageH - margin - 4, size: 11, font, color: rgb(0.1, 0.1, 0.1) });
-  page.drawText('Open in Adobe Acrobat or Reader and click the model to rotate it.', { x: margin, y: margin - 12 + 4, size: 8, font, color: rgb(0.4, 0.4, 0.4) });
+  page.drawText('Open in Adobe Acrobat or Reader and click the model to rotate it. If Reader says 3D content is disabled, use Options on the yellow bar to trust this document.', { x: margin, y: margin - 12 + 4, size: 8, font, color: rgb(0.4, 0.4, 0.4) });
   const rect = [margin, margin, pageW - margin, pageH - margin - 16];
   const rw = rect[2] - rect[0], rh = rect[3] - rect[1];
 
-  const u3d = buildU3D(meshes.map((m, i) => ({ ...m, name: 'm' + i })));
-  const cam = cameraFor(meshes);
+  const u3d = buildU3D(meshes.filter(m => m.indices.length).map((m, i) => ({ ...m, name: 'm' + i })));
+  const cam = cameraFor(meshes, viewDir);
   const bg = ctx.obj({ Type: '3DBG', Subtype: 'SC', C: [1, 1, 1] });
   const view = ctx.obj({
     Type: '3DView', XN: PDFString.of('Default'), IN: PDFString.of('Default'), MS: 'M',

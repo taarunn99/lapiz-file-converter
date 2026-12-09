@@ -4,7 +4,21 @@ import { tessellateFace, bodyExtent, sampleEdge, faceIsolines } from '../acis/te
 import { Raster } from './raster.js';
 import { apply } from '../core/math3.js';
 
-const ISOLINES = 4;
+const ISOLINES = 4; // AutoCAD's default; a drawing's own header ISOLINES value comes in opts.isolines
+
+// Tessellation detail. A detail level is a chord tolerance in drawing units (the largest gap between the
+// true surface and its triangles) plus an angle tolerance (the largest turn of a curved surface or edge
+// across one triangle or segment):
+//  - 2D sheets: chord = 0.05 mm on paper at the plotted scale, angle 15 degrees, so curves stay smooth on paper;
+//  - 3D outputs (viewer, GLB, 3D PDF): chord = 1/5000 of the whole model's size, angle 25 degrees, so nothing
+//    looks faceted at a full model view (0.2 px on a 1000 px view) while small parts get few triangles
+//    (T-34 tank assembly: 0.36 M triangles, GLB 13 MB, 3D PDF 5 MB).
+// Per body the chord is kept between 1/50000 (finest) and 1/100 (coarsest) of the body's own size, so tiny
+// parts keep their shape and no body is tessellated finer than it can show.
+const PAPER_CHORD_MM = 0.05, ANGLE_2D = 15 * Math.PI / 180;
+const MODEL_CHORD = 2e-4, ANGLE_3D = 25 * Math.PI / 180;
+const BODY_FINEST = 2e-5, BODY_COARSEST = 1e-2;
+const KEEP_LEVELS = 3; // tessellations kept per solid (2D sheets at different scales, 3D)
 
 function acisXf(m, p) {
   if (!m) return p;
@@ -32,55 +46,136 @@ function mDet(M) {
   return M[0] * (M[4] * M[8] - M[7] * M[5]) - M[3] * (M[1] * M[8] - M[7] * M[2]) + M[6] * (M[1] * M[5] - M[4] * M[2]);
 }
 
-// Parse + tessellate every ACIS prim once. tolHint: absolute chord tolerance in WCS units (optional).
-export function prepareSolids(prims, tolHint) {
-  for (const p of prims) {
-    if (p.t !== 'acis' || p._bodies) continue;
-    p._bodies = [];
-    let model;
-    try { model = parseAcis(p.data); } catch (e) { p._error = e.message; continue; }
-    const M = p.M;
-    const ms = M ? Math.cbrt(Math.abs(mDet(M))) || 1 : 1;
-    const flip = M ? mDet(M) < 0 : false;
-    for (const b of model.bodies) {
-      const bs = b.matrix ? Math.abs(b.matrix.s) || 1 : 1;
-      let tol = bodyExtent(b) * 4e-4;
-      if (tolHint > 0) tol = Math.min(tol, tolHint / (ms * bs));
-      tol = Math.max(tol, bodyExtent(b) * 2e-5);
-      const W = (q) => { const r = acisXf(b.matrix, q); return M ? apply(M, r[0], r[1], r[2]) : r; };
-      const WN = (n) => { const r = acisXfDir(b.matrix, n); return M ? mDir(M, r) : r; };
-      const out = { faces: [], edges: [], isolines: [] };
-      for (const f of b.faces) {
-        let t = null;
-        try { t = tessellateFace(f, tol); } catch (e) { t = null; }
-        if (t && t.tris.length) {
-          const tris = flip ? t.tris.map(x => [x[0], x[2], x[1]]) : t.tris;
-          out.faces.push({ pos: t.pos.map(W), nrm: t.nrm.map(WN), tris, color: f.color });
-          try { for (const l of faceIsolines(f, t, ISOLINES, tol)) out.isolines.push(l.map(W)); } catch (e) { /* ignore */ }
-        }
-      }
-      for (const e of b.edges) {
-        try { const s = sampleEdge(e, tol); if (s.length >= 2) out.edges.push(s.map(W)); } catch (err) { /* ignore */ }
-      }
-      p._bodies.push(out);
+// Parse + tessellate ACIS prims for one detail level. detail: { chord, angle, iso } with chord in drawing
+// units; a number is a chord (2D angle); omitted = the 3D level for the size of the whole set of prims.
+// Each prim keeps its last few levels (p._tess), p._bodies is the one asked for last.
+// Inserts of the same block share the parse and the tessellation (done once in block coordinates).
+export function prepareSolids(prims, detail) {
+  const solids = prims.filter(p => p.t === 'acis');
+  if (!solids.length) return;
+  let d = detail;
+  if (typeof d === 'number' || d == null) d = d > 0 ? { chord: d, angle: ANGLE_2D, iso: ISOLINES } : modelDetail(solids);
+  const angle = d.angle > 0 ? d.angle : ANGLE_2D, iso = d.iso >= 0 ? d.iso | 0 : ISOLINES;
+  const coarsest = d.coarsest > 0 ? d.coarsest : BODY_COARSEST;
+  // snap the chord to steps of 2^(1/2) so nearby scales share one tessellation
+  const chord = d.chord > 0 && isFinite(d.chord) ? Math.pow(2, Math.round(Math.log2(d.chord) * 2) / 2) : 0;
+  const key = chord + '|' + angle + '|' + iso + '|' + coarsest;
+  const shared = new Map(); // parsed model -> Map(local key -> tessellated body in block coordinates)
+  for (const p of solids) {
+    if (!p._tess) p._tess = new Map();
+    const hit = p._tess.get(key);
+    if (hit) { p._tess.delete(key); p._tess.set(key, hit); p._bodies = hit; continue; }
+    const model = parsedModel(p);
+    const bodies = [];
+    if (model) {
+      const M = p.M;
+      const ms = M ? Math.cbrt(Math.abs(mDet(M))) || 1 : 1;
+      const flip = M ? mDet(M) < 0 : false;
+      let local = shared.get(model);
+      if (!local) { local = new Map(); shared.set(model, local); }
+      model.bodies.forEach((b, bi) => {
+        const bs = b.matrix ? Math.abs(b.matrix.s) || 1 : 1;
+        const ext = b._ext || (b._ext = bodyExtent(b));
+        let tol = chord > 0 ? chord / (ms * bs) : ext * 4e-4;
+        tol = Math.min(Math.max(tol, ext * BODY_FINEST), ext * coarsest);
+        const lk = bi + '|' + tol + '|' + angle + '|' + iso;
+        let t = local.get(lk);
+        if (!t) { t = tessellateBody(b, tol, angle, iso); local.set(lk, t); }
+        const W = (q) => { const r = acisXf(b.matrix, q); return M ? apply(M, r[0], r[1], r[2]) : r; };
+        const WN = (n) => { const r = acisXfDir(b.matrix, n); return M ? mDir(M, r) : r; };
+        bodies.push({
+          faces: t.faces.map(f => ({ pos: f.pos.map(W), nrm: f.nrm.map(WN), tris: flip ? f.tris.map(x => [x[0], x[2], x[1]]) : f.tris, color: f.color })),
+          edges: t.edges.map(e => e.map(W)),
+          isolines: t.isolines.map(l => l.map(W)),
+        });
+      });
     }
+    p._tess.set(key, bodies);
+    while (p._tess.size > KEEP_LEVELS) p._tess.delete(p._tess.keys().next().value);
+    p._bodies = bodies;
   }
 }
 
+// Parsed ACIS model of a prim. Inserts of one block carry the same data (one string or byte array), so they
+// share one parsed model (weakly held: nothing is kept once the drawing is closed).
+const parsedBytes = new WeakMap();
+const parsedText = typeof WeakRef === 'function' ? new Map() : null;
+const textGone = parsedText && typeof FinalizationRegistry === 'function'
+  ? new FinalizationRegistry((k) => { const r = parsedText.get(k); if (r && !r.deref()) parsedText.delete(k); }) : null;
+function parsedModel(p) {
+  if (p._acis !== undefined) return p._acis;
+  const data = p.data;
+  let m = null;
+  if (data && typeof data === 'object') m = parsedBytes.get(data) || null;
+  else if (parsedText && textGone && typeof data === 'string') { const r = parsedText.get(data); m = (r && r.deref()) || null; }
+  if (!m) {
+    try { m = parseAcis(data); } catch (e) { p._error = e.message; p._acis = null; return null; }
+    if (data && typeof data === 'object') parsedBytes.set(data, m);
+    else if (parsedText && textGone && typeof data === 'string') { parsedText.set(data, new WeakRef(m)); textGone.register(m, data); }
+  }
+  p._acis = m;
+  return m;
+}
+
+function tessellateBody(b, tol, angle, iso) {
+  const out = { faces: [], edges: [], isolines: [] };
+  for (const f of b.faces) {
+    let t = null;
+    try { t = tessellateFace(f, tol, angle); } catch (e) { t = null; }
+    if (t && t.tris.length) {
+      out.faces.push({ pos: t.pos, nrm: t.nrm, tris: t.tris, color: f.color });
+      if (iso > 0) { try { for (const l of faceIsolines(f, t, iso, tol, angle)) out.isolines.push(l); } catch (e) { /* ignore */ } }
+    }
+  }
+  for (const e of b.edges) {
+    try { const s = sampleEdge(e, tol, angle); if (s.length >= 2) out.edges.push(s); } catch (err) { /* ignore */ }
+  }
+  return out;
+}
+
+// 3D detail level for a set of solids: chord from the size of all of them together.
+export function modelDetail(prims) {
+  const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+  for (const p of prims) {
+    if (p.t !== 'acis') continue;
+    const e = solidExtents(p);
+    if (!e || !isFinite(e[0]) || !isFinite(e[3])) continue;
+    for (let k = 0; k < 3; k++) { if (e[k] < mn[k]) mn[k] = e[k]; if (e[k + 3] > mx[k]) mx[k] = e[k + 3]; }
+  }
+  const D = isFinite(mn[0]) ? Math.hypot(mx[0] - mn[0], mx[1] - mn[1], mx[2] - mn[2]) : 0;
+  return { chord: D > 0 ? D * MODEL_CHORD : 0, angle: ANGLE_3D, iso: 0 };
+}
+
+// World box of a solid: from a coarse tessellation of its own (1/1000 of each body's size), computed once.
 export function solidExtents(prim) {
-  prepareSolids([prim]);
+  if (prim._ext) return prim._ext;
+  const model = parsedModel(prim);
   const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
   const add = (q) => { for (let k = 0; k < 3; k++) { if (q[k] < mn[k]) mn[k] = q[k]; if (q[k] > mx[k]) mx[k] = q[k]; } };
-  for (const b of prim._bodies || []) {
-    for (const e of b.edges) for (const q of e) add(q);
-    for (const f of b.faces) for (const q of f.pos) add(q);
+  if (prim._bodies) {
+    for (const b of prim._bodies) { for (const e of b.edges) for (const q of e) add(q); for (const f of b.faces) for (const q of f.pos) add(q); }
+  } else if (model) {
+    const M = prim.M;
+    for (const b of model.bodies) {
+      if (!b._extPts) {
+        // points of a coarse tessellation in block coordinates, shared by all inserts of the block
+        const ext = b._ext || (b._ext = bodyExtent(b));
+        const t = tessellateBody(b, ext * 1e-3, ANGLE_3D, 0);
+        b._extPts = [];
+        for (const e of t.edges) for (const q of e) b._extPts.push(q);
+        for (const f of t.faces) for (const q of f.pos) b._extPts.push(q);
+      }
+      for (const q of b._extPts) { const r = acisXf(b.matrix, q); add(M ? apply(M, r[0], r[1], r[2]) : r); }
+    }
   }
-  return [mn[0], mn[1], mn[2], mx[0], mx[1], mx[2]];
+  prim._ext = [mn[0], mn[1], mn[2], mx[0], mx[1], mx[2]];
+  return prim._ext;
 }
 
 const WIRE = /^(2dwireframe|wireframe|2d wireframe|)$/i;
 const HIDDEN = /hidden|sketchy/i;
-const EDGES_ON = /with edges|realistic|conceptual|shades of gray|x-ray|sketchy/i;
+const EDGES_ON = /with ?edges|realistic|conceptual|shades of gray|x-ray|sketchy/i; // FlatWithEdges, Shaded with edges
+const FLAT = /^flat/i; // Flat, FlatWithEdges: one shade per facet
 
 function polyOps(pts, P) {
   const ops = [];
@@ -91,7 +186,8 @@ function polyOps(pts, P) {
 export function drawSolids(prims, view, device, opts = {}) {
   const solids = prims.filter(p => p.t === 'acis');
   if (!solids.length) return;
-  prepareSolids(solids, opts.tolHint || (view.scale > 0 ? 0.05 / view.scale : 0));
+  const iso = opts.isolines >= 0 ? opts.isolines | 0 : ISOLINES;
+  prepareSolids(solids, { chord: opts.tolHint || (view.scale > 0 ? PAPER_CHORD_MM / view.scale : 0), angle: ANGLE_2D, iso });
   const A = view.A, t = view.t;
   const P = (p) => [A[0] * p[0] + A[1] * p[1] + A[2] * p[2] + t[0], A[3] * p[0] + A[4] * p[1] + A[5] * p[2] + t[1]];
   const V = view.V || { z: [0, 0, 1] };
@@ -128,6 +224,13 @@ export function drawSolids(prims, view, device, opts = {}) {
   const shaded = !HIDDEN.test(vs);
   const L = norm3(add3(add3(V.z, mul3(V.y, 0.6)), mul3(V.x, -0.5)));
   const gray = /gray|grey/i.test(vs);
+  const flat = shaded && FLAT.test(vs);
+  const shade = (n, fc) => {
+    const k = 0.3 + 0.7 * Math.abs(dot3(n, L));
+    let c = [fc[0] * k, fc[1] * k, fc[2] * k];
+    if (gray) { const g = 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]; c = [g, g, g]; }
+    return c;
+  };
   for (const p of solids) {
     const base = p.color && p.color.rgb ? p.color.rgb : [200, 200, 200];
     const c0 = (base[0] > 245 && base[1] > 245 && base[2] > 245) ? [200, 200, 200] : base;
@@ -135,15 +238,22 @@ export function drawSolids(prims, view, device, opts = {}) {
       for (const f of b.faces) {
         const Ps = f.pos.map(S);
         let C;
+        if (flat) {
+          // one colour per triangle, from the facet's own normal
+          const fc = f.color && f.color.rgb ? f.color.rgb : c0;
+          const P3 = [], C3 = [], T3 = [];
+          for (const [a, b2, c] of f.tris) {
+            const n = norm3(cross3(sub3(f.pos[b2], f.pos[a]), sub3(f.pos[c], f.pos[a])));
+            const col = shade(n, fc);
+            T3.push([P3.length, P3.length + 1, P3.length + 2]);
+            P3.push(Ps[a], Ps[b2], Ps[c]); C3.push(col, col, col);
+          }
+          R.fillTriangles(P3, C3, T3, true);
+          continue;
+        }
         if (shaded) {
           const fc = f.color && f.color.rgb ? f.color.rgb : c0;
-          C = f.nrm.map(n => {
-            let d = Math.abs(dot3(n, L));
-            const k = 0.3 + 0.7 * d;
-            let c = [fc[0] * k, fc[1] * k, fc[2] * k];
-            if (gray) { const g = 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]; c = [g, g, g]; }
-            return c;
-          });
+          C = f.nrm.map(n => shade(n, fc));
         } else C = f.pos.map(() => [255, 255, 255]);
         R.fillTriangles(Ps, C, f.tris, true);
       }
@@ -231,4 +341,6 @@ function bboxOf(solids, P) {
 const add3 = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
 const mul3 = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
 const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const sub3 = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+const cross3 = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
 const norm3 = (a) => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] / l, a[1] / l, a[2] / l]; };

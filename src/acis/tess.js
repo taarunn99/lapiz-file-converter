@@ -38,8 +38,9 @@ export function edgeRange(edge) {
   return { ta, tb };
 }
 
-export function sampleEdge(edge, tol) {
-  if (edge._samples && edge._tol === tol) return edge._samples;
+// maxAng (optional, radians): largest turn between two samples, so small curves stay round.
+export function sampleEdge(edge, tol, maxAng) {
+  if (edge._samples && edge._tol === tol && edge._ang === maxAng) return edge._samples;
   let pts;
   const c = edge.curve;
   const r = edgeRange(edge);
@@ -49,28 +50,63 @@ export function sampleEdge(edge, tol) {
     pts = [edge.p0, edge.p1];
   } else if (c.kind === 'ellipse') {
     const R = Math.max(c.R, len(c.m));
-    const dth = R > tol ? 2 * Math.acos(Math.max(-1, 1 - tol / R)) : Math.PI / 4;
+    let dth = R > tol ? 2 * Math.acos(Math.max(-1, 1 - tol / R)) : Math.PI / 4;
+    if (maxAng > 0 && dth > maxAng) dth = maxAng;
     const n = Math.max(2, Math.min(2048, Math.ceil(Math.abs(r.tb - r.ta) / Math.max(dth, 1e-4))));
     pts = [];
     for (let i = 0; i <= n; i++) pts.push(c.eval(r.ta + (r.tb - r.ta) * i / n));
   } else {
-    // spline: adaptive subdivision
-    pts = sampleCurveAdaptive((t) => c.eval(t), r.ta, r.tb, tol, Math.max(8, c.nc.P.length * 2));
+    // spline: adaptive subdivision from 2 samples per control point, then the samples the tolerances do
+    // not need are dropped (dense control nets would otherwise give the same count at any tolerance)
+    pts = sampleCurveAdaptive((t) => c.eval(t), r.ta, r.tb, tol, Math.max(8, c.nc.P.length * 2), maxAng);
+    pts = simplifyPolyline(pts, tol, maxAng);
   }
   if (pts.length >= 2 && edge.p0 && edge.p1) { pts[0] = edge.p0; pts[pts.length - 1] = edge.p1; }
-  edge._samples = pts; edge._tol = tol;
+  edge._samples = pts; edge._tol = tol; edge._ang = maxAng;
   return pts;
 }
 
-function sampleCurveAdaptive(f, a, b, tol, n0) {
+// Drop polyline points while every dropped point stays within tol of the new segment and the curve turns
+// by at most maxAng along it. The end points are kept.
+function simplifyPolyline(pts, tol, maxAng) {
+  const n = pts.length;
+  if (n <= 2) return pts;
+  const cosA = maxAng > 0 ? Math.cos(maxAng) : -2;
+  const fits = (i, k) => {
+    const a = pts[i], ab = sub(pts[k], a), L2 = dot(ab, ab);
+    for (let m = i + 1; m < k; m++) {
+      const am = sub(pts[m], a);
+      const t = L2 > 0 ? Math.max(0, Math.min(1, dot(am, ab) / L2)) : 0;
+      if (dist(pts[m], add(a, mul(ab, t))) > tol) return false;
+    }
+    const d0 = sub(pts[i + 1], pts[i]), d1 = sub(pts[k], pts[k - 1]);
+    return dot(d0, d1) >= cosA * len(d0) * len(d1);
+  };
+  const out = [pts[0]];
+  let i = 0;
+  while (i < n - 1) {
+    let j = i + 1;
+    while (j + 1 < n && fits(i, j + 1)) j++;
+    out.push(pts[j]); i = j;
+  }
+  return out;
+}
+
+function sampleCurveAdaptive(f, a, b, tol, n0, maxAng) {
   const out = [];
   const ts = []; for (let i = 0; i <= n0; i++) ts.push(a + (b - a) * i / n0);
   const P = ts.map(f);
   out.push(P[0]);
+  const cosMax = maxAng > 0 ? Math.cos(maxAng / 2) : -2;
+  const turns = (p0, pm, p1) => {
+    // the two half chords turn by more than maxAng / 2 (the chord p0-p1 spans more than maxAng)
+    const u = sub(pm, p0), v = sub(p1, pm), lu = len(u), lv = len(v);
+    return lu > tol * 1e-3 && lv > tol * 1e-3 && dot(u, v) < cosMax * lu * lv;
+  };
   const rec = (t0, p0, t1, p1, depth) => {
     const tm = (t0 + t1) / 2, pm = f(tm);
     const mid = mul(add(p0, p1), 0.5);
-    if (depth < 10 && dist(mid, pm) > tol) { rec(t0, p0, tm, pm, depth + 1); rec(tm, pm, t1, p1, depth + 1); }
+    if (depth < 10 && (dist(mid, pm) > tol || turns(p0, pm, p1))) { rec(t0, p0, tm, pm, depth + 1); rec(tm, pm, t1, p1, depth + 1); }
     else out.push(p1);
   };
   for (let i = 0; i < n0; i++) rec(ts[i], P[i], ts[i + 1], P[i + 1], 0);
@@ -79,10 +115,10 @@ function sampleCurveAdaptive(f, a, b, tol, n0) {
 
 // ---------- face tessellation ----------
 
-function loopPoints3D(loop, tol) {
+function loopPoints3D(loop, tol, maxAng) {
   const pts = [];
   for (const ce of loop) {
-    let s = sampleEdge(ce.edge, tol);
+    let s = sampleEdge(ce.edge, tol, maxAng);
     if (!s.length) continue;
     if (ce.reversed) s = s.slice().reverse();
     for (let i = 0; i < s.length; i++) {
@@ -325,22 +361,23 @@ function distToRings(rings, x, y, maxD) {
   return best;
 }
 
-export function tessellateFace(face, tol) {
+// maxAng (optional, radians): largest angle a curved surface turns across one triangle.
+export function tessellateFace(face, tol, maxAng) {
   const surf = face.surface;
-  const loops3d = face.loops.map(l => loopPoints3D(l, tol)).filter(p => p.length >= 2);
-  if (!surf) return fallbackFace(face, loops3d, tol);
+  const loops3d = face.loops.map(l => loopPoints3D(l, tol, maxAng)).filter(p => p.length >= 2);
+  if (!surf) return fallbackFace(face, loops3d, tol, maxAng);
   if (surf.kind === 'cone') surf.fitSlope(loops3d.flat());
   let loops;
-  try { loops = loops3d.filter(p => p.length >= 2).map(p => loopToUV(surf, p)); } catch (e) { return fallbackFace(face, loops3d, tol); }
+  try { loops = loops3d.filter(p => p.length >= 2).map(p => loopToUV(surf, p)); } catch (e) { return fallbackFace(face, loops3d, tol, maxAng); }
   let rings = null;
   try { rings = buildDomain(face, surf, loops); } catch (e) { rings = null; }
-  if (!rings) return fallbackFace(face, loops3d, tol);
+  if (!rings) return fallbackFace(face, loops3d, tol, maxAng);
   const su = surf.scaleU || 1, sv = surf.scaleV || 1;
   // metric rings
   const mr = rings.map(r => r.map(p => [p[0] * su, p[1] * sv]));
   if (globalThis.DEBUG) console.log("rings", rings.map(r => r.length + ":" + JSON.stringify(r.slice(0,2)) + ".." + JSON.stringify(r.slice(-2))));
-  const res = triangulateRings(mr, surf, tol, su, sv);
-  if (!res) return fallbackFace(face, loops3d, tol);
+  const res = triangulateRings(mr, surf, tol, su, sv, maxAng);
+  if (!res) return fallbackFace(face, loops3d, tol, maxAng);
   const { pts, tris } = res;
   const pos = [], nrm = [];
   for (const p of pts) {
@@ -349,21 +386,42 @@ export function tessellateFace(face, tol) {
     let n = faceNormalAt(face, surf, u, v);
     nrm.push(n);
   }
-  // orientation of triangles
-  if (tris.length) {
-    let flip = 0;
-    for (let k = 0; k < Math.min(tris.length, 8); k++) {
-      const [i0, i1, i2] = tris[k];
-      const g = cross(sub(pos[i1], pos[i0]), sub(pos[i2], pos[i0]));
-      const nn = add(add(nrm[i0], nrm[i1]), nrm[i2]);
-      flip += dot(g, nn) < 0 ? 1 : -1;
-    }
-    if (flip > 0) for (const t of tris) { const x = t[1]; t[1] = t[2]; t[2] = x; }
-  }
+  alignWinding(pos, nrm, tris);
   return { pos, nrm, tris, rings, surf };
 }
 
-function triangulateRings(mr, surf, tol, su, sv) {
+// Orientation of triangles: the winding of every triangle must agree with its normals (the outward side).
+// The face is turned as a whole by the area weighted vote of all its triangles, then any triangle that still
+// points against its own normals (folds near poles and seams) is turned on its own.
+function alignWinding(pos, nrm, tris) {
+  // drop zero area triangles (three points in a line, at cone apexes): they have no winding
+  let w = 0;
+  for (let k = 0; k < tris.length; k++) {
+    const [i0, i1, i2] = tris[k];
+    const u = sub(pos[i1], pos[i0]), v = sub(pos[i2], pos[i0]);
+    if (len(cross(u, v)) > 1e-12 * Math.max(dot(u, u), dot(v, v))) tris[w++] = tris[k];
+  }
+  tris.length = w;
+  if (!tris.length) return;
+  let vote = 0;
+  const cs = new Float64Array(tris.length);
+  for (let k = 0; k < tris.length; k++) {
+    const [i0, i1, i2] = tris[k];
+    const g = cross(sub(pos[i1], pos[i0]), sub(pos[i2], pos[i0]));
+    const nn = add(add(nrm[i0], nrm[i1]), nrm[i2]);
+    const ln = len(nn) || 1, d = dot(g, nn) / ln;
+    vote += d;
+    cs[k] = d / (len(g) || Infinity);
+  }
+  const all = vote < 0;
+  for (let k = 0; k < tris.length; k++) {
+    let f = all;
+    if ((all ? -cs[k] : cs[k]) < -0.05) f = !f;
+    if (f) { const t = tris[k]; const x = t[1]; t[1] = t[2]; t[2] = x; }
+  }
+}
+
+function triangulateRings(mr, surf, tol, su, sv, maxAng) {
   // clean rings
   const rings = [];
   let [lo, hi] = [[Infinity, Infinity], [-Infinity, -Infinity]];
@@ -394,7 +452,7 @@ function triangulateRings(mr, surf, tol, su, sv) {
   }
   // Steiner points
   const curvedU = surf.curvedU, curvedV = surf.curvedV;
-  const stepFor = (scale) => { const R = Math.max(scale, tol); const d = 2 * Math.acos(Math.max(-1, 1 - tol / R)); return Math.max(R * d, span / 200); };
+  const stepFor = (scale) => { const R = Math.max(scale, tol); let d = 2 * Math.acos(Math.max(-1, 1 - tol / R)); if (maxAng > 0 && d > maxAng) d = maxAng; return Math.max(R * d, span / 200); };
   let stU = curvedU ? stepFor(su) : Infinity, stV = curvedV ? stepFor(sv) : Infinity;
   if (surf.kind === 'spline') {
     stU = Math.min(stU, (hi[0] - lo[0]) / Math.max(4, surf.ns.nu * 2));
@@ -410,7 +468,17 @@ function triangulateRings(mr, surf, tol, su, sv) {
     const est = ((hi[0] - lo[0]) / stU) * ((hi[1] - lo[1]) / stV);
     if (est > maxPts) { const f = Math.sqrt(est / maxPts); stU *= f; stV *= f; }
     const minD = Math.min(stU, stV) * 0.3;
-    for (let x = lo[0] + stU / 2; x < hi[0]; x += stU) {
+    if (surf.kind === 'sphere') {
+      // parallels shrink towards the poles (radius r cos v): wider steps along them keep the points even
+      for (let y = lo[1] + stV / 2; y < hi[1]; y += stV) {
+        const sx = stU / Math.max(0.05, Math.cos(y / sv));
+        for (let x = lo[0] + sx / 2; x < hi[0]; x += sx) {
+          if (!pointInRings(rings, x, y)) continue;
+          if (distToRings(rings, x, y, minD) < minD) continue;
+          idx([x, y]);
+        }
+      }
+    } else for (let x = lo[0] + stU / 2; x < hi[0]; x += stU) {
       for (let y = lo[1] + stV / 2; y < hi[1]; y += stV) {
         if (!pointInRings(rings, x, y)) continue;
         if (distToRings(rings, x, y, minD) < minD) continue;
@@ -464,6 +532,10 @@ export function fastCDT(pts, edges) {
 }
 
 function newellNormal(pts) {
+  return norm(newellVector(pts));
+}
+// Newell vector of a closed loop: its length is twice the loop's area.
+function newellVector(pts) {
   let n = [0, 0, 0];
   for (let i = 0; i < pts.length; i++) {
     const a = pts[i], b = pts[(i + 1) % pts.length];
@@ -471,7 +543,7 @@ function newellNormal(pts) {
     n[1] += (a[2] - b[2]) * (a[0] + b[0]);
     n[2] += (a[0] - b[0]) * (a[1] + b[1]);
   }
-  return norm(n);
+  return n;
 }
 
 function resampleByLength(pts, n) {
@@ -488,10 +560,10 @@ function resampleByLength(pts, n) {
 }
 
 // Coons patch for faces bounded by one loop of 3 or 4 edges (blends / fillets without stored geometry)
-function coonsFace(face, tol) {
+function coonsFace(face, tol, maxAng) {
   if (face.loops.length !== 1) return null;
   const loop = face.loops[0];
-  const sides = loop.map(ce => { let s = sampleEdge(ce.edge, tol); if (ce.reversed) s = s.slice().reverse(); return s; }).filter(s => s.length >= 2);
+  const sides = loop.map(ce => { let s = sampleEdge(ce.edge, tol, maxAng); if (ce.reversed) s = s.slice().reverse(); return s; }).filter(s => s.length >= 2);
   if (sides.length === 3) sides.splice(2, 0, [sides[2][0], sides[2][0]]); // degenerate side
   if (sides.length !== 4) return null;
   const ns = Math.max(2, Math.min(200, Math.max(sides[0].length, sides[2].length) - 1));
@@ -518,15 +590,17 @@ function coonsFace(face, tol) {
     const a = pos[id(Math.min(ns, i + 1), j)], b = pos[id(Math.max(0, i - 1), j)], c = pos[id(i, Math.min(nt, j + 1))], d = pos[id(i, Math.max(0, j - 1))];
     return norm(cross(sub(a, b), sub(c, d)));
   });
+  alignWinding(pos, nrm, tris);
   return { pos, nrm, tris, rings: null, surf: null };
 }
 
-function fallbackFace(face, loops3d, tol) {
+function fallbackFace(face, loops3d, tol, maxAng) {
   if (!loops3d.length) return null;
   if (face.loops.length === 1 && (face.loops[0].length === 4 || face.loops[0].length === 3)) {
-    try { const c = coonsFace(face, tol); if (c) return c; } catch (e) { /* fall through */ }
+    try { const c = coonsFace(face, tol, maxAng); if (c) return c; } catch (e) { /* fall through */ }
   }
-  const outer = loops3d.reduce((a, b) => (b.length > a.length ? b : a));
+  // outer loop: the one enclosing the largest area (not the one with the most points, which can be a hole)
+  const outer = loops3d.reduce((a, b) => (len(newellVector(b)) > len(newellVector(a)) ? b : a));
   const n = newellNormal(outer);
   let ax = Math.abs(n[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0];
   const U = norm(cross(n, ax)), V = cross(n, U);
@@ -537,11 +611,12 @@ function fallbackFace(face, loops3d, tol) {
   if (!res) return null;
   const pos = res.pts.map(p => add(o, add(mul(U, p[0]), mul(V, p[1]))));
   const nrm = pos.map(() => n);
+  alignWinding(pos, nrm, res.tris);
   return { pos, nrm, tris: res.tris, rings: null, surf: null };
 }
 
 // ---------- isolines ----------
-export function faceIsolines(face, tess, count, tol) {
+export function faceIsolines(face, tess, count, tol, maxAng) {
   const surf = tess && tess.surf;
   if (!surf || !tess.rings || surf.kind === 'plane' || count <= 0) return [];
   const rings = tess.rings;
@@ -593,7 +668,7 @@ export function faceIsolines(face, tess, count, tol) {
       const b0 = hits[k], b1 = hits[k + 1];
       if (b1 - b0 < 1e-12) continue;
       const f = (t) => { const uv = [0, 0]; uv[a] = val; uv[b] = t; return surf.eval(uv[0], uv[1]); };
-      out.push(sampleCurveAdaptive(f, b0, b1, tol, 8));
+      out.push(sampleCurveAdaptive(f, b0, b1, tol, 8, maxAng));
     }
   }
   return out;

@@ -315,7 +315,7 @@ function drawPrims(prims, vt, device, styler, ctx) {
     for (const [c, list] of groups) {
       clips.set(c);
       try {
-        solidsMod.drawSolids(list, vt, device, { visualStyle: ctx.visualStyle, styleFor: (p) => styler(p, scale), clipRectMM: ctx.clipRect, tolMM: 0.05 });
+        solidsMod.drawSolids(list, vt, device, { visualStyle: ctx.visualStyle, styleFor: (p) => styler(p, scale), clipRectMM: ctx.clipRect, tolMM: 0.05, isolines: ctx.isolines });
       } catch (e) { if (ctx.warn) ctx.warn('3D: ' + e.message); }
     }
     clips.set(null);
@@ -493,7 +493,7 @@ export function renderSheet(drawing, sheet, device, opts = {}) {
       device.clip(clipOps || [0, r[0], r[1], 1, r[2], r[1], 1, r[2], r[3], 1, r[0], r[3], 3], false);
     }
     // PDF: a viewport that lies wholly off the sheet shows nothing, skip its model
-    if (!(it.model && device.isClipEmpty && device.isClipEmpty())) drawPrims(prims, it.vt, device, styler, { frozen: it.frozen, clipRect: it.clipRect, visualStyle: it.visualStyle, heightMM: g.heightMM, colorMode: opts.colorMode, warn });
+    if (!(it.model && device.isClipEmpty && device.isClipEmpty())) drawPrims(prims, it.vt, device, styler, { frozen: it.frozen, clipRect: it.clipRect, visualStyle: it.visualStyle, heightMM: g.heightMM, colorMode: opts.colorMode, warn, isolines: drawing.extra && drawing.extra.ISOLINES });
     device.restore();
     if (it.model) {
       // viewport frame (plotted unless its layer is off / not plottable)
