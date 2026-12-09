@@ -300,7 +300,11 @@ export function buildDrawing(db, fonts, extra = {}) {
           if (!wd) continue;
           const cand = cur + wd;
           const wc = textWidth(cand, font, h, wf);
-          if (curX + wc > lim + 1e-6 && (cur.trim() || line.items.length) && !/^\s+$/.test(wd)) {
+          // AutoCAD wraps on the ink of the line: the blank side bearings at the line ends do not count
+          // (R07 title: "DOORS & WINDOWS  SETTING OUT" stays on one line in a 108.2 mm box)
+          const sb = fonts.sideBearings(cand.trim(), font);
+          const inkEnd = curX + wc - (sb[1] + (curX <= line.x0 + 1e-9 && !line.items.length ? sb[0] : 0)) * h * wf;
+          if (inkEnd > lim + 1e-6 && (cur.trim() || line.items.length) && !/^\s+$/.test(wd)) {
             if (cur) { const w = textWidth(cur.replace(/\s+$/, ''), font, h, wf); line.items.push({ str: cur.replace(/\s+$/, ''), font, h, wf, color: it.color, x: curX, w, deco: it, oblique: it.oblique }); line.width = curX + w; line.h = Math.max(line.h, h); }
             pushLine();
             cur = wd; curX = line.width;
@@ -316,10 +320,12 @@ export function buildDrawing(db, fonts, extra = {}) {
     if (!lines.some(l => l.items.some(it => (it.str && it.str.trim()) || it.stack))) return;
     const fm = fonts.metrics(baseFont.key);
     const capF = 1;
-    // baselines
-    const lineGap = baseH * (5 / 3) * spacingF;
+    // baselines: 5/3 of the text height for SHX fonts; 1.7018 for TrueType (AutoCAD extents of 33 two and three line
+    // Arial / Arial Narrow MTEXT in R02 to R14; romans.shx gives exactly 5/3)
+    const lsK = baseFont.shx ? 5 / 3 : 1.7018;
+    const lineGap = baseH * lsK * spacingF;
     const ys = []; let y = 0;
-    lines.forEach((ln, i) => { if (i === 0) y = -ln.h * capF; else y -= Math.max(lineGap, ln.h * (5 / 3) * spacingF); ys.push(y); });
+    lines.forEach((ln, i) => { if (i === 0) y = -ln.h * capF; else y -= Math.max(lineGap, ln.h * lsK * spacingF); ys.push(y); });
     const maxW = Math.max(...lines.map(l => l.width), 0);
     const ap = e.attachmentPoint || 1;
     const col = (ap - 1) % 3, row = Math.floor((ap - 1) / 3);

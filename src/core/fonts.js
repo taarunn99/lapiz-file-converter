@@ -36,17 +36,17 @@ const TTF_FACES = [
   [/swiss(e|el|eb)|swis721.*ex/, 'sans', 1.2, 1469 / 2048], // Swiss 721 Extended
   [/swiss(b|k|bo)\b|swiss(b|k)\./, 'sansBold', 1, 1469 / 2048],
   [/swis|helv/, 'sans', 1, 1469 / 2048], // Swiss 721 = Helvetica metrics, same widths as Arial
-  [/calibrib|calibri.*bold/, 'sansBold', 0.915, 0.635],
-  [/calibri/, 'sans', 0.915, 0.635], // cap measured from AutoCAD extents in gh44-error.dwg (571 texts)
+  [/calibrib|calibri.*bold/, 'sansBold', 0.895, 0.635],
+  [/calibri/, 'sans', 0.895, 0.635], // cap and width from AutoCAD extents in gh44-error.dwg (571 texts)
   [/tahomabd|tahoma.*bold/, 'sansBold', 917 / 913, 1489 / 2048],
   [/tahoma/, 'sans', 917 / 913, 1489 / 2048],
   [/verdanab|verdana.*bold/, 'sansBold', 1049 / 913, 1489 / 2048],
   [/verdana/, 'sans', 1049 / 913, 1489 / 2048],
   [/segoe/, 'sans', 908 / 913, 1434 / 2048],
-  [/gothicb|century ?gothic.*bold/, 'sansBold', 1, 1466 / 2048],
-  [/gothic/, 'sans', 1, 1466 / 2048], // digits measured equal to Arial's in AutoCAD dimension text
+  [/gothicb|century ?gothic.*bold/, 'sansBold', 0.965, 1466 / 2048],
+  [/gothic/, 'sans', 0.965, 1466 / 2048], // from AutoCAD extents of Century Gothic dimension text (R02, R05)
   [/trebuc/, 'sans', 934 / 913, 1465 / 2048],
-  [/opensans.*cond|open sans cond/, 'sans', 0.63, 1462 / 2048], // from AutoCAD extents in dim_*_tutorial.dwg
+  [/opensans.*cond|open sans cond/, 'sans', 0.703, 1462 / 2048], // from AutoCAD extents in dim_*_tutorial.dwg
   [/opensans|open sans/, 'sans', 960 / 913, 1462 / 2048],
   [/angsana/, 'sans', 1.074, 1467 / 2048], // from AutoCAD extents ("AS BUILT" in R02 to R14)
   [/timesbd|times.*bold/, 'serif', 1, 1356 / 2048],
@@ -181,6 +181,15 @@ export class FontSet {
       x += a;
     }
     return mx > mn ? [mn / t.cap, mx / t.cap] : null;
+  }
+  // blank space before the first and after the last glyph's ink, per unit text height (real font proportions)
+  sideBearings(s, face) {
+    if (face.shx) {
+      const a = this.shxInk(s, face); if (!a) return [0, 0];
+      return [a[0], this.runWidth(s, face.key, face) - a[1]];
+    }
+    const b = this.inkSpan(s, face.key); if (!b) return [0, 0];
+    return [b[0] * face.kx, (this.width(s, face.key) - b[1]) * face.kx];
   }
   // ink edges of a string in em units of a substitute font (no kerning), or null
   inkSpan(s, key) {
