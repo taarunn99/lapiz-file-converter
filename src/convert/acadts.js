@@ -132,13 +132,35 @@ function patchAcadTs() {
       return d.decode(bytes);
     };
   }
-  // 4. createExtendedDictionary calls require(), which does not exist in ES modules (browser, worker, node ESM).
+  // 4. _writeLayout writes the layout's minimum limits twice, so the maximum limits are lost (the sheet size and
+  //    origin of every layout). Write maxLimits in the second place.
+  if (W && typeof W._writeLayout === 'function') {
+    const writeLayout = W._writeLayout;
+    W._writeLayout = function writeLayoutWithMaxLimits(layout) {
+      const w = this._writer;
+      const own = Object.prototype.hasOwnProperty.call(w, 'write2RawDouble');
+      const orig = w.write2RawDouble;
+      let minCalls = 0;
+      w.write2RawDouble = function (v) {
+        if (v === layout.minLimits && ++minCalls === 2) v = layout.maxLimits;
+        return orig.call(this, v);
+      };
+      try { return writeLayout.call(this, layout); } finally { if (own) w.write2RawDouble = orig; else delete w.write2RawDouble; }
+    };
+  }
+  // 5. createExtendedDictionary calls require(), which does not exist in ES modules (browser, worker, node ESM).
   if (CadObject && CadDictionary && CadObject.prototype.createExtendedDictionary) {
     CadObject.prototype.createExtendedDictionary = function createExtendedDictionary() {
       if (this.xDictionary == null) this.xDictionary = new CadDictionary();
       return this.xDictionary;
     };
   }
+}
+
+// Reads a DWG with the patched acad-ts (also used by the tests).
+export function readAcadTs(buffer, notify = null) {
+  patchAcadTs();
+  return DwgReader.readFromStream(buffer, notify || (() => {}));
 }
 
 const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
