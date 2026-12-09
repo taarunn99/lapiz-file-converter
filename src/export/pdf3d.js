@@ -11,8 +11,10 @@ const norm = (a) => { const l = Math.hypot(a[0], a[1], a[2]) || 1; return [a[0] 
 // matrix. Same formula as media9.sty / movie15.sty (\mix_calc_ciiw / C2W) and libharu
 // (HPDF_3DView_SetCamera), which are known to work in Acrobat: view = unit vector from the camera to the
 // centre of orbit; up = world Z made perpendicular to the view (top view: +Y, bottom view: -Y); left =
-// up x view (top and bottom views: -X); C2W = [left, up, view, centre - distance * view], CO = distance.
-export function cameraFor(meshes, dir = [1, -1, 1]) {
+// up x view (top and bottom views: -X); camera roll; C2W = [left, up, view, centre - distance * view],
+// CO = distance. The roll is the AutoCAD view twist (render/raster.js makeView), so the first view matches the
+// poster and the 2D view.
+export function cameraFor(meshes, dir = [1, -1, 1], twist = 0) {
   const { min, max } = meshBounds(meshes);
   const c = [(min[0] + max[0]) / 2, (min[1] + max[1]) / 2, (min[2] + max[2]) / 2];
   const r = Math.max(1e-6, Math.hypot(max[0] - min[0], max[1] - min[1], max[2] - min[2]) / 2);
@@ -22,13 +24,19 @@ export function cameraFor(meshes, dir = [1, -1, 1]) {
     up = norm([-view[2] * view[0], -view[2] * view[1], -view[2] * view[2] + 1]);
     left = norm([view[2] * up[1] - view[1] * up[2], view[0] * up[2] - view[2] * up[0], view[1] * up[0] - view[0] * up[1]]);
   }
+  if (twist) {
+    // media9 roll formula: left' = left cos(roll) + up sin(roll), up' = up cos(roll) - left sin(roll)
+    const cr = Math.cos(twist), sr = Math.sin(twist);
+    const l2 = [0, 1, 2].map(k => left[k] * cr + up[k] * sr), u2 = [0, 1, 2].map(k => up[k] * cr - left[k] * sr);
+    left = l2; up = u2;
+  }
   const fov = 30;
   const dist = r / Math.sin((fov / 2) * Math.PI / 180) * 1.05;
   const pos = [c[0] - dist * view[0], c[1] - dist * view[1], c[2] - dist * view[2]];
   return { c2w: [...left, ...up, ...view, ...pos], dist, fov, center: c, radius: r };
 }
 
-export async function build3DPdf(meshes, { posterRGBA = null, posterW = 0, posterH = 0, title = '3D model', pageW = 842, pageH = 595, viewDir = [1, -1, 1] } = {}) {
+export async function build3DPdf(meshes, { posterRGBA = null, posterW = 0, posterH = 0, title = '3D model', pageW = 842, pageH = 595, viewDir = [1, -1, 1], viewTwist = 0 } = {}) {
   const doc = await PDFDocument.create();
   doc.setTitle(title);
   doc.setCreator('Lapiz File Converter');
@@ -43,7 +51,7 @@ export async function build3DPdf(meshes, { posterRGBA = null, posterW = 0, poste
   const rw = rect[2] - rect[0], rh = rect[3] - rect[1];
 
   const u3d = buildU3D(meshes.filter(m => m.indices.length).map((m, i) => ({ ...m, name: 'm' + i })));
-  const cam = cameraFor(meshes, viewDir);
+  const cam = cameraFor(meshes, viewDir, viewTwist);
   const bg = ctx.obj({ Type: '3DBG', Subtype: 'SC', C: [1, 1, 1] });
   const view = ctx.obj({
     Type: '3DView', XN: PDFString.of('Default'), IN: PDFString.of('Default'), MS: 'M',

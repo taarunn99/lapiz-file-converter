@@ -785,19 +785,23 @@ function hasSolids(db, sheets) {
   for (const b of db.tables.BLOCK_RECORD.entries) if ((b.entities || []).some(is3d)) return true;
   // models made of faces (3DFACE, POLYFACE, polygon mesh, MESH) in model space
   const ms = sheets && sheets.find(s => s.kind === 'model');
-  return ms ? faceModelStats(ms.getPrims()).is3D : false;
+  return ms ? faceModelStats(ms.getPrims(), ms.view && ms.view.dir).is3D : false;
 }
 
 // Is the set of face prims a real 3D model? 2D plans also contain faces: single face polyfaces and 3DFACEs
-// used as fills, all lying flat (parallel to the XY plane). A model needs faces that stand out of the XY
-// plane (normal more than 1 degree from the Z axis) covering at least 1% of the face area, and a height
-// (Z extent of the faces) of at least 1% of their plan size.
-export function faceModelStats(prims) {
-  let faces = 0, tilted = 0, area = 0, tiltedArea = 0;
+// used as fills, all lying flat (parallel to the XY plane), and some carry 3D blocks (trees made of faces)
+// among thousands of 2D entities. A model needs faces that stand out of the XY plane (normal more than
+// 1 degree from the Z axis) covering at least 1% of the face area, a height (Z extent of the faces) of at
+// least 1% of their plan size, and either a saved 3D view (not looking straight down) or faces making at
+// least 3% of everything drawn in model space.
+export function faceModelStats(prims, viewDir) {
+  let faces = 0, tilted = 0, area = 0, tiltedArea = 0, facePrims = 0, drawn = 0;
   const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
   const cosTilt = Math.cos(Math.PI / 180);
   for (const p of prims) {
+    if (p.t !== 'xline') drawn++;
     if (p.t !== 'face') continue;
+    facePrims++;
     for (const poly of p.faces || [p.pts]) {
       if (!poly || poly.length < 3) continue;
       const n = [0, 0, 0];
@@ -813,8 +817,11 @@ export function faceModelStats(prims) {
     }
   }
   const size = faces ? Math.hypot(mx[0] - mn[0], mx[1] - mn[1]) : 0, height = faces ? mx[2] - mn[2] : 0;
-  const is3D = tilted > 0 && tiltedArea >= 0.01 * area && height > 0 && height >= 0.01 * size;
-  return { faces, tilted, area, tiltedArea, height, size, is3D };
+  const d = viewDir || [0, 0, 1];
+  const view3D = Math.hypot(d[0], d[1]) > 1e-6 * Math.abs(d[2]) || d[2] < 0;
+  const share = drawn ? facePrims / drawn : 0;
+  const is3D = tilted > 0 && tiltedArea >= 0.01 * area && height > 0 && height >= 0.01 * size && (view3D || share >= 0.03);
+  return { faces, tilted, area, tiltedArea, height, size, share, view3D, is3D };
 }
 
 // Page setup of a sheet: "Plot with plot styles" (flag 32) and "Plot object lineweights" (flag 128; always on with
@@ -1032,8 +1039,9 @@ function usedFontKeys(doc, list) {
 }
 
 // Meshes of the model's 3D objects (solids and face models), computed once per drawing. Positions are
-// relative to meshes.origin; meshes.viewDir is the direction to look from (the drawing's saved 3D view,
-// otherwise a standard south east isometric view); meshes.unitScale is metres per drawing unit.
+// relative to meshes.origin; meshes.viewDir is the direction to look from and meshes.viewTwist its twist
+// (the drawing's saved 3D view, otherwise a standard south east isometric view with no twist);
+// meshes.unitScale is metres per drawing unit.
 export async function get3DMeshes(doc) {
   if (!solids) return [];
   const m = await import('./export/mesh3d.js');
@@ -1043,6 +1051,8 @@ function meshes3D(doc, m) {
   if (!doc.meshes3D) {
     const meshes = m.collectMeshes(all3DPrims(doc));
     meshes.viewDir = viewDir3D(doc);
+    const ms = doc.sheetsRaw.find(s => s.kind === 'model');
+    meshes.viewTwist = meshes.viewDir.saved && ms && ms.view ? ms.view.twist || 0 : 0;
     const H = doc.drawing.header || {};
     meshes.unitScale = m.metresPerUnit(H.INSUNITS, H.MEASUREMENT);
     doc.meshes3D = meshes;
@@ -1052,7 +1062,7 @@ function meshes3D(doc, m) {
 function viewDir3D(doc) {
   const ms = doc.sheetsRaw.find(s => s.kind === 'model');
   const d = ms && ms.view && ms.view.dir;
-  if (d && Math.hypot(d[0], d[1], d[2]) > 0 && (Math.hypot(d[0], d[1]) > 1e-6 * Math.abs(d[2]) || d[2] < 0)) return d.slice(0, 3);
+  if (d && Math.hypot(d[0], d[1], d[2]) > 0 && (Math.hypot(d[0], d[1]) > 1e-6 * Math.abs(d[2]) || d[2] < 0)) { const v = d.slice(0, 3); v.saved = true; return v; }
   return [1, -1, 1];
 }
 function all3DPrims(doc) {
@@ -1074,16 +1084,17 @@ export async function export3DPDF(doc, o = {}) {
   const p = await import('./export/pdf3d.js');
   const meshes = meshes3D(doc, m);
   if (!meshes.some(x => x.indices.length)) throw new Error('This drawing has no 3D objects to export.');
-  const poster = await renderPoster(meshes, 1800, 1100, meshes.viewDir);
-  return p.build3DPdf(meshes, { title: doc.name, posterRGBA: poster.rgba, posterW: poster.w, posterH: poster.h, viewDir: meshes.viewDir });
+  const poster = await renderPoster(meshes, 1800, 1100, meshes.viewDir, meshes.viewTwist);
+  return p.build3DPdf(meshes, { title: doc.name, posterRGBA: poster.rgba, posterW: poster.w, posterH: poster.h, viewDir: meshes.viewDir, viewTwist: meshes.viewTwist });
 }
 
-// Shaded picture of the meshes seen from `dir` (default: the meshes' view, or isometric). 3D PDF poster.
-export async function renderPoster(meshes, W, H, dir) {
+// Shaded picture of the meshes seen from `dir` with view twist `twist` (radians, as AutoCAD's VIEWTWIST)
+// (default: the meshes' view, or isometric). 3D PDF poster.
+export async function renderPoster(meshes, W, H, dir, twist) {
   const { Raster, makeView } = await import('./render/raster.js');
   const ss = 2;
   const R = new Raster(W * ss, H * ss, [255, 255, 255, 255]);
-  const V = makeView(dir || meshes.viewDir || [1, -1, 1]);
+  const V = makeView(dir || meshes.viewDir || [1, -1, 1], dir ? twist || 0 : meshes.viewTwist || 0);
   let mn = [Infinity, Infinity], mx = [-Infinity, -Infinity], c3 = [0, 0, 0], n = 0;
   for (const me of meshes) for (let i = 0; i < me.positions.length; i += 3) {
     const x = me.positions[i], y = me.positions[i + 1], z = me.positions[i + 2];
