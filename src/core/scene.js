@@ -7,6 +7,7 @@ import {
 import { decodeTextCodes, parseMText, bidiRuns } from './text.js';
 import { evalSpline, interpolateFitSpline } from './spline.js';
 import { buildHatch } from './hatch.js';
+import { olePrimitive, decodeOle } from './ole.js';
 
 export const LW_TABLE = [0, 5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60, 70, 80, 90, 100, 106, 120, 140, 158, 200, 211];
 const LW_BYLAYER = 29, LW_BYBLOCK = 30, LW_DEFAULT = 31;
@@ -424,6 +425,7 @@ export function buildDrawing(db, fonts, extra = {}) {
         case 'MULTILEADER': return mleader(out, ctx, e);
         case 'WIPEOUT': return wipeout(out, ctx, e);
         case 'IMAGE': return image(out, ctx, e);
+        case 'OLE2FRAME': return ole2frame(out, ctx, e);
         case 'XLINE': case 'RAY': return xline(out, ctx, e);
         case 'MLINE': return mline(out, ctx, e);
         case 'TOLERANCE': return tolerance(out, ctx, e);
@@ -683,6 +685,19 @@ export function buildDrawing(db, fonts, extra = {}) {
     const p = new Path3(); c.forEach((q, i) => i ? p.lineTo(q) : p.moveTo(q)); p.close();
     emitPath(out, ctx, props, e, p, { nodash: true });
     if (extra.onMissingImage) extra.onMissingImage(e);
+  }
+  // embedded OLE object (Excel table, picture): its presentation picture, mapped into the frame
+  function ole2frame(out, ctx, e) {
+    const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
+    const prim = olePrimitive(e, fonts, (x, y, z) => apply(ctx.M, x, y, z));
+    if (prim) { for (const s of prim.strings) textStrings.push(s); delete prim.strings; out.push({ ...mkBase(ctx, props, e), ...prim }); return; }
+    // no readable picture: mark its place with the frame (the engine adds a warning)
+    const a = e.leftUpPoint, b = e.rightDownPoint;
+    if (!a || !b) return;
+    const p = new Path3();
+    [[a.x, a.y], [b.x, a.y], [b.x, b.y], [a.x, b.y]].forEach(([x, y], i) => { const w = apply(ctx.M, x, y, a.z || 0); if (i) p.lineTo(w); else p.moveTo(w); });
+    p.close();
+    emitPath(out, ctx, props, e, p, { nodash: true });
   }
   function mline(out, ctx, e) {
     const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
@@ -1049,6 +1064,8 @@ export function buildDrawing(db, fonts, extra = {}) {
   return {
     db, layers, layersByHandle, ltypes, blocks, blocksByHandle, styles, LTSCALE, lwDefault, noPlot,
     compileBlockRecord, textStrings,
+    // OLE2FRAME objects with a readable picture are drawn (see ole2frame); notes.js counts only the others
+    canDrawOle: (e) => e.type === 'OLE2FRAME' && !decodeOle(e).error,
     header: H, extra,
   };
 }

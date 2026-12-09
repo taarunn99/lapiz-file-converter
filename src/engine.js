@@ -4,6 +4,7 @@ import { FontSet, FONT_FILES } from './core/fonts.js';
 import { buildDrawing } from './core/scene.js';
 import { buildSheets } from './core/sheets.js';
 import { scanDxfFixes, applyDxfFixes } from './core/dxffix.js';
+import { prepareOleFrames } from './core/ole.js';
 import { renderSheet, sheetGeometry, setSolidsModule } from './render/render.js';
 import { CanvasDevice, fontFamily } from './render/canvasDevice.js';
 import { plotColorFallback } from './render/colorfallback.js';
@@ -573,6 +574,7 @@ export async function openDrawing(buffer, fileName = 'drawing.dwg', opts = {}) {
   // fonts for every string in the drawing
   const strings = [];
   collectStrings(db, strings);
+  try { strings.push(...prepareOleFrames(db).strings); } catch (e) { /* not drawn, counted in the notes */ }
   await fonts.ensureFor(strings);
   if (!isNode) await registerBrowserFonts(); else await registerNodeFonts();
   const drawing = buildDrawing(db, fonts, extra);

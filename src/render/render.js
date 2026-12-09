@@ -1,6 +1,7 @@
 // Renders a sheet (model or layout) to a 2D device (canvas or PDF).
 import { viewTransform, isPlanView, PAPERS, placePlot, PLOT_EDGE_MM } from '../core/sheets.js';
 import { plotColorFallback } from './colorfallback.js';
+import { drawOle, olePoints } from './oleDraw.js';
 
 let solidsMod = null;
 export function setSolidsModule(m) { solidsMod = m; }
@@ -35,6 +36,7 @@ function primPoints(p, cb) {
     const L = Math.max(1, p.s.length * 0.6);
     cb(o[0] + p.ax[0] * L + p.ay[0], o[1] + p.ax[1] * L + p.ay[1], o[2] + p.ax[2] * L + p.ay[2]);
   } else if (p.t === 'point') cb(p.at[0], p.at[1], p.at[2]);
+  else if (p.t === 'ole') olePoints(p, cb);
   else if (p.t === 'face') for (const q of p.pts) cb(q[0], q[1], q[2]);
   else if (p.t === 'acis' && solidsMod) {
     const e = solidsMod.solidExtents(p);
@@ -218,6 +220,7 @@ function drawPrims(prims, vt, device, styler, ctx) {
         if (seg) device.path([0, seg[0], seg[1], 1, seg[2], seg[3]], st);
         break;
       }
+      case 'ole': drawOle(p, P, device, ctx.colorMode); break;
       case 'acis': solids.push(p); break;
       case 'face': break;
       default: break;
