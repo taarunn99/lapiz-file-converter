@@ -252,23 +252,85 @@ img { display: block; max-width: 100%; height: auto; }
 
 .panel { padding: var(--s5); }
 
-/* opening a drawing */
+/* opening a drawing: the loader is drawn as a drawing sheet. The game area is the drawing, with a title block
+   below it (file, what is happening now, leaks sealed) and the progress bar along the top of the title block. */
+.panel-inner { position: relative; }
 .status {
-  min-height: clamp(320px, 58vh, 560px); display: grid; place-items: center; padding: var(--s5);
-  border-radius: var(--r-md); background-color: var(--blue-50);
+  padding: var(--s5); border-radius: var(--r-md); background-color: var(--blue-50);
   background-image: linear-gradient(rgba(19, 67, 192, .05) 1px, transparent 1px), linear-gradient(90deg, rgba(19, 67, 192, .05) 1px, transparent 1px);
   background-size: 24px 24px;
 }
-.status-card {
-  display: flex; flex-direction: column; align-items: center; text-align: center; gap: var(--s2);
-  background: var(--surface); border-radius: var(--r-md); box-shadow: var(--shadow-2);
-  padding: var(--s5) var(--s6); max-width: 420px;
+.ld-sheet {
+  max-width: 980px; margin: 0 auto; background: var(--surface);
+  border: 1px solid var(--blue-200); border-radius: var(--r-md); box-shadow: var(--shadow-2);
+  padding: 8px; /* the gap between the sheet edge and its drawing frame */
 }
-.status-card .spinner { margin-bottom: var(--s2); }
-.status-text { font-weight: 600; font-size: 16px; overflow-wrap: anywhere; }
-.status-progress { font-size: 14px; color: var(--blue); min-height: 0; }
-.status-progress:empty { display: none; }
-.status-sub { font-size: 13px; color: var(--ink-2); }
+.ld-play { position: relative; border: 1.5px solid rgba(19, 67, 192, .55); border-bottom: 0; border-radius: 6px 6px 0 0; overflow: hidden; }
+.ld-game {
+  display: block; width: 100%; height: clamp(230px, 40vh, 380px);
+  touch-action: manipulation; -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none;
+}
+.ld-game:focus-visible { outline: 2.5px solid var(--blue); outline-offset: -3px; }
+.ld-hint {
+  position: absolute; left: 10px; top: 10px; pointer-events: none; max-width: calc(100% - 20px);
+  display: flex; align-items: center; gap: 6px; padding: 4px 11px 4px 8px;
+  font-size: 13px; color: var(--ink-2); background: rgba(255, 255, 255, .9); white-space: nowrap;
+  border: 1px solid var(--line); border-radius: 999px;
+  transition: opacity .3s ease;
+}
+.ld-hint .ico { width: 15px; height: 15px; color: #2f9be3; }
+.status.played .ld-hint { opacity: .55; }
+.ld-cheer {
+  position: absolute; left: 50%; top: 50%; pointer-events: none;
+  font-family: var(--display); font-weight: 600; font-size: 17px; color: var(--gold-ink);
+  background: var(--gold-50); border: 1px solid var(--gold-100); border-radius: 999px; padding: 8px 18px;
+  opacity: 0; transform: translate(-50%, -40%) scale(.96); transition: opacity .25s ease, transform .25s ease;
+  white-space: nowrap;
+}
+.sealed-all .ld-cheer { opacity: 1; transform: translate(-50%, -50%); }
+
+/* progress bar: moved by the Web Animations API (transform only), plus a moving shine, so it keeps going
+   even while the page is busy */
+.ld-bar { position: relative; height: 6px; background: var(--blue-100); overflow: hidden; }
+.ld-play + .ld-bar { margin: 0; border-left: 1.5px solid rgba(19, 67, 192, .55); border-right: 1.5px solid rgba(19, 67, 192, .55); }
+.ld-fill {
+  position: absolute; inset: 0; background: var(--blue); transform-origin: 0 50%; transform: scaleX(0);
+  overflow: hidden; will-change: transform;
+}
+.ld-shine {
+  position: absolute; top: 0; bottom: 0; left: 0; width: 45%;
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0), rgba(255, 255, 255, .45), rgba(255, 255, 255, 0));
+  animation: ld-shine 1.5s linear infinite; will-change: transform;
+}
+@keyframes ld-shine { from { transform: translateX(-110%); } to { transform: translateX(240%); } }
+
+/* title block */
+.ld-block {
+  margin: 0; display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1.5fr) auto;
+  border: 1.5px solid rgba(19, 67, 192, .55); border-top: 0; border-radius: 0 0 6px 6px;
+}
+.ld-cell { padding: 8px 14px 10px; min-width: 0; }
+.ld-cell + .ld-cell { border-left: 1px solid var(--blue-200); }
+.ld-cell dt { font-size: 12px; color: var(--ink-2); }
+.ld-cell dd { margin: 2px 0 0; font-weight: 600; font-size: 15px; line-height: 1.35; overflow-wrap: anywhere; }
+.ld-file dd { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ld-stage dd { color: var(--blue); }
+.ld-score { background: var(--gold-50); border-radius: 0 0 5px 0; text-align: center; min-width: 112px; }
+.ld-score dt { color: var(--gold-ink); }
+.ld-count {
+  display: inline-block; font-family: var(--display); font-weight: 700; font-size: 24px !important; line-height: 1.05 !important;
+  color: var(--gold-ink); font-variant-numeric: tabular-nums;
+}
+.ld-count.bump { animation: ld-bump .32s ease-out; }
+@keyframes ld-bump { 30% { transform: scale(1.28); } }
+.status-sub { max-width: 980px; margin: 10px auto 0; font-size: 13px; color: var(--ink-2); padding: 0 4px; }
+.status-text { overflow-wrap: anywhere; }
+
+/* when the drawing is ready the loader lies over the laid out viewer, then lifts off it */
+.status.overlay { position: absolute; inset: 0; z-index: 6; }
+.status.done { pointer-events: none; opacity: 0; transition: opacity .38s ease .1s; }
+.status.done .ld-sheet { transform: translateY(-8px) scale(1.01); transition: transform .48s cubic-bezier(.2, .7, .3, 1); }
+.status.done .ld-stage dd { color: var(--mint-ink); }
 
 /* drawing opened but nothing could be read */
 .empty-note {
@@ -381,13 +443,55 @@ select:disabled { opacity: .55; cursor: not-allowed; }
   .stage:has(.view3d:not(.hidden)) .stage-hint .h3d.h-touch { display: inline; }
 }
 
-.busy { position: absolute; inset: 0; display: grid; place-items: center; padding: var(--s4); background: rgba(238, 243, 254, .72); }
+.busy { position: absolute; inset: 0; z-index: 3; display: grid; place-items: center; padding: var(--s4); background: rgba(238, 243, 254, .72); }
+.busy.done { opacity: 0; pointer-events: none; transition: opacity .22s ease; }
 .busy-card {
-  display: flex; align-items: center; gap: 14px; max-width: 340px;
-  background: var(--surface); border-radius: var(--r-md); box-shadow: var(--shadow-2); padding: 16px 20px;
+  display: flex; flex-direction: column; gap: 10px; width: min(360px, 100%);
+  background: var(--surface); border-radius: var(--r-md); box-shadow: var(--shadow-2); padding: 16px 18px 14px;
 }
 .busy-text { font-weight: 600; font-size: 15px; }
 .busy-sub { font-size: 13px; color: var(--ink-2); }
+.busy .ld-bar { height: 5px; border-radius: 3px; }
+/* the game only shows for longer waits: quick files never flash it (a delayed opacity animation) */
+.busy-play { opacity: 0; animation: ld-appear .3s ease .9s forwards; }
+.busy-play .ld-game { height: 124px; border: 1px solid var(--blue-200); border-radius: 8px; }
+.busy-score { margin-top: 6px; font-size: 13px; color: var(--ink-2); }
+.busy-score .ld-count { font-size: 15px !important; line-height: 1 !important; }
+@keyframes ld-appear { to { opacity: 1; } }
+
+/* buttons on the sheet itself: fit (phones and tablets) and full screen */
+.stage-ctl {
+  position: absolute; z-index: 4; right: 12px; bottom: 12px;
+  display: flex; gap: 8px; align-items: center;
+}
+.btn.ctl {
+  min-height: 40px; min-width: 40px; padding: 0 12px; border-radius: 12px;
+  background: rgba(255, 255, 255, .95); border-color: var(--line-2); box-shadow: 0 6px 18px -10px rgba(23, 32, 54, .45);
+}
+.btn.ctl.full { padding: 0; width: 40px; }
+.btn.ctl .ico { width: 20px; height: 20px; }
+.stage-ctl .fit2 { display: none; }
+.stage-sheet { display: none; }
+
+/* full screen: real full screen where the browser allows it, otherwise the sheet covers the page */
+.stage:fullscreen { height: 100%; border: 0; border-radius: 0; }
+.stage:-webkit-full-screen { width: 100%; height: 100%; border: 0; border-radius: 0; }
+.stage.is-full:not(:fullscreen) {
+  position: fixed; inset: 0; z-index: 70; height: 100vh; height: 100dvh; border: 0; border-radius: 0;
+}
+html.lfc-full, html.lfc-full body { overflow: hidden; }
+.stage.is-full .stage-ctl { right: calc(12px + env(safe-area-inset-right)); bottom: calc(12px + env(safe-area-inset-bottom)); }
+.stage.is-full .stage-ctl .fit2 { display: inline-flex; }
+.stage.is-full .stage-sheet {
+  display: block; position: absolute; z-index: 4; pointer-events: none;
+  left: calc(12px + env(safe-area-inset-left)); top: calc(12px + env(safe-area-inset-top));
+  max-width: calc(100% - 24px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 14px; font-weight: 600; color: var(--ink); background: rgba(255, 255, 255, .92);
+  border: 1px solid var(--line); border-radius: 999px; padding: 6px 14px;
+}
+.stage.is-full .stage-hint { left: calc(12px + env(safe-area-inset-left)); bottom: calc(14px + env(safe-area-inset-bottom)); }
+.stage-hint { transition: opacity .3s ease; }
+.stage.touched .stage-hint { opacity: 0; }
 
 .warnings { border: 1px solid var(--gold-100); background: var(--gold-50); border-radius: var(--r-md); font-size: 14px; color: var(--ink); }
 .warnings summary {
@@ -500,6 +604,47 @@ select:disabled { opacity: .55; cursor: not-allowed; }
 .toast.err .ico { color: var(--rose-ink); }
 @keyframes toast-in { from { opacity: 0; transform: translateY(8px); } }
 
+/* ---------- file ready on a phone: share or download (bottom sheet) ---------- */
+.sheet-back { position: fixed; inset: 0; z-index: 80; background: rgba(23, 32, 54, .38); animation: fade-in .18s ease-out; }
+.ready-sheet {
+  position: fixed; z-index: 81; left: 0; right: 0; bottom: 0; margin: 0 auto; max-width: 520px;
+  background: var(--surface); border-radius: 20px 20px 0 0; box-shadow: 0 -12px 40px -16px rgba(23, 32, 54, .45);
+  padding: 18px max(18px, env(safe-area-inset-right)) calc(18px + env(safe-area-inset-bottom)) max(18px, env(safe-area-inset-left));
+  display: flex; flex-direction: column; gap: 12px; animation: sheet-up .24s cubic-bezier(.2, .7, .3, 1);
+}
+.ready-sheet::before { content: ""; align-self: center; width: 40px; height: 4px; border-radius: 2px; background: var(--line-2); margin: -6px 0 2px; }
+.rs-head { display: flex; align-items: center; gap: 12px; }
+.rs-head .dl-ico { flex: none; }
+.rs-title { flex: 1; min-width: 0; }
+.rs-title p:first-child { font-family: var(--display); font-weight: 600; font-size: 17px; }
+.rs-file { font-size: 13px; color: var(--ink-2); overflow-wrap: anywhere; }
+.rs-help { font-size: 14px; color: var(--ink-2); }
+.rs-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.rs-actions .btn { min-height: 48px; font-weight: 600; font-size: 15px; }
+.rs-share { background: var(--blue); border-color: var(--blue); color: #fff; }
+.rs-share:hover { background: var(--blue-hover); border-color: var(--blue-hover); }
+@keyframes sheet-up { from { transform: translateY(100%); } }
+@keyframes fade-in { from { opacity: 0; } }
+
+/* ---------- touch screens: every control at least 44 px ---------- */
+@media (pointer: coarse) {
+  .btn, .btn.small { min-height: 44px; }
+  .btn.icon, .btn.small.icon { width: 44px; }
+  select { min-height: 44px; }
+  .sheet-tab { min-height: 44px; padding: 8px 16px 8px 12px; }
+  .doc-tab-btn { min-height: 44px; }
+  .doc-tab .x { width: 44px; height: 44px; }
+  .recent-head .btn { min-width: 44px; }
+  .btn.ctl { min-height: 48px; min-width: 48px; border-radius: 14px; }
+  .btn.ctl.full { width: 48px; }
+  .stage-ctl .fit2 { display: inline-flex; }
+  /* the hint stays clear of the buttons on the sheet */
+  .stage-hint { max-width: calc(100% - 170px); align-items: flex-start; border-radius: 12px; }
+  .stage-hint .ico { margin-top: 1px; }
+  .warnings summary { min-height: 44px; }
+  .credit-text .oss a { display: inline-block; padding: 10px 2px; margin: -10px 0; }
+}
+
 /* ---------- responsive ---------- */
 @media (max-width: 1100px) {
   .work { grid-template-columns: minmax(0, 1fr); }
@@ -514,6 +659,10 @@ select:disabled { opacity: .55; cursor: not-allowed; }
   .steps { flex-direction: row; gap: var(--s4); }
   .steps li { flex: 1; gap: 10px; }
   .drop { min-height: 320px; }
+}
+/* tablets: a taller sheet */
+@media (max-width: 1100px) and (pointer: coarse) {
+  .stage { height: clamp(360px, calc(100vh - 250px), 1000px); height: clamp(360px, calc(100svh - 250px), 1000px); }
 }
 @media (max-width: 640px) {
   .topbar-in { padding: 12px var(--s4); }
@@ -542,12 +691,28 @@ select:disabled { opacity: .55; cursor: not-allowed; }
   .settings-group .lbl { flex-direction: column; align-items: stretch; gap: 4px; }
   .settings-group .lbl .ico { display: none; }
   .settings-group select { width: 100%; }
-  .stage { height: clamp(320px, 100vw, 60vh); }
+  /* the drawing gets most of the screen; the view settings move below it */
+  .stage { height: clamp(340px, calc(100vh - 210px), 720px); height: clamp(340px, calc(100svh - 210px), 720px); }
+  .view-col > .toolbar { order: 3; }
+  .toolbar .fit { display: none; } /* the Fit button sits on the sheet, within thumb reach */
+  .view-col > .warnings { order: 4; }
+  .sheet-tabs { scroll-snap-type: x proximity; }
+  .sheet-tab { scroll-snap-align: start; }
+  .status { padding: var(--s2); }
+  .ld-sheet { padding: 5px; }
+  .ld-game { height: clamp(250px, 46vh, 400px); height: clamp(250px, 46svh, 400px); }
+  .ld-block { grid-template-columns: minmax(0, 1fr) auto; }
+  .ld-file { grid-column: 1; }
+  .ld-score { grid-column: 2; grid-row: 1 / span 2; border-radius: 0 0 5px 0; display: flex; flex-direction: column; justify-content: center; min-width: 96px; }
+  .ld-stage { grid-column: 1; grid-row: 2; border-left: 0 !important; border-top: 1px solid var(--blue-200); }
+  .ld-cell { padding: 7px 12px 8px; }
+  .ld-cheer { font-size: 15px; }
   .dl-col .dl-group { display: flex; }
   .dpi-row { padding-left: 14px; }
   .recent { padding: var(--s4); }
   .recent-head .btn span { display: none; }
   .recent-head .btn { width: 36px; padding: 0; }
+  @media (pointer: coarse) { .recent-head .btn { width: 44px; } }
   .recent-list li { flex-wrap: wrap; }
   .recent-list .actions { width: 100%; padding-left: 50px; }
   .recent-list .actions .btn { flex: 1; }
@@ -557,8 +722,30 @@ select:disabled { opacity: .55; cursor: not-allowed; }
   .toast { max-width: none; }
 }
 
+/* phones held sideways: the sheet fills the screen height */
+@media (orientation: landscape) and (max-height: 500px) {
+  .stage { height: max(260px, calc(100vh - 24px)); height: max(260px, calc(100svh - 24px)); }
+  .ld-game { height: max(150px, calc(100vh - 160px)); height: max(150px, calc(100svh - 160px)); }
+  .status-sub { display: none; }
+}
+
+/* safe areas (notch, rounded corners, home bar) and no sideways page scrolling */
+body { overflow-x: clip; }
+.topbar-in { padding-left: max(var(--s5), env(safe-area-inset-left)); padding-right: max(var(--s5), env(safe-area-inset-right)); }
+.wrap { padding-left: max(var(--s5), env(safe-area-inset-left)); padding-right: max(var(--s5), env(safe-area-inset-right)); }
+.foot-in { padding-bottom: calc(var(--s5) + env(safe-area-inset-bottom)); }
+.toasts { bottom: calc(20px + env(safe-area-inset-bottom)); }
+@media (max-width: 640px) {
+  .topbar-in { padding-left: max(var(--s4), env(safe-area-inset-left)); padding-right: max(var(--s4), env(safe-area-inset-right)); }
+  .wrap { padding-left: max(var(--s4), env(safe-area-inset-left)); padding-right: max(var(--s4), env(safe-area-inset-right)); }
+  .toasts { bottom: calc(16px + env(safe-area-inset-bottom)); }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: .01ms !important; }
   .toast { animation: none; }
   .spinner { animation-duration: 1.6s; }
+  .ld-shine, .ld-count.bump, .ready-sheet, .sheet-back { animation: none; }
+  .busy-play { animation-duration: .01ms; }
+  .status.done .ld-sheet { transform: none; }
 }

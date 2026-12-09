@@ -1,6 +1,7 @@
 import { loadEngine } from './engine-loader.js';
 import { SheetViewer } from './viewer.js';
 import { saveFile, listFiles, getFile, removeFile, clearFiles } from './history.js';
+import { createLoader, estimateOpenMs, learnOpenMs, estimateTaskMs, learnTaskMs } from './loader.js';
 
 const $ = (s, r = document) => r.querySelector(s);
 const drop = $('#drop'), fileInput = $('#file');
@@ -49,6 +50,61 @@ const fmtDate = (t) => new Date(t).toLocaleString(undefined, { dateStyle: 'mediu
 function safeName(s) {
   return String(s).replace(/\.(dwg|dxf)$/i, '').replace(/[^\p{L}\p{N} ._-]+/gu, '_').replace(/\s+/g, ' ').trim().slice(0, 120) || 'drawing';
 }
+// Hand a finished file to the user. Phones and tablets that can share files get a choice: share it (WhatsApp,
+// email, Save to Files) or download it. A fresh tap is needed for both on iPhone, which is why they are buttons.
+// Computers download straight away, as before.
+function deliver(data, name, type, note = '') {
+  const blob = data instanceof Blob ? data : new Blob([data], { type });
+  let file = null;
+  try {
+    if (matchMedia('(pointer: coarse)').matches && navigator.canShare && typeof File === 'function') {
+      const f = new File([blob], name, { type });
+      if (navigator.canShare({ files: [f] })) file = f;
+    }
+  } catch (e) { file = null; }
+  if (!file) {
+    download(blob, name, type);
+    toast('Downloaded ' + name + '. Look in your Downloads folder.' + note, false, 'ok');
+    return;
+  }
+  readySheet(file, blob, note);
+}
+let sheetOpen = null;
+function readySheet(file, blob, note) {
+  if (sheetOpen) sheetOpen.close();
+  const back = document.createElement('div');
+  back.className = 'sheet-back';
+  const dlg = document.createElement('div');
+  dlg.className = 'ready-sheet'; dlg.setAttribute('role', 'dialog'); dlg.setAttribute('aria-modal', 'true'); dlg.setAttribute('aria-labelledby', 'readyTitle');
+  const what = /\.pdf$/i.test(file.name) ? 'PDF' : /\.png$/i.test(file.name) ? 'picture' : '3D file';
+  dlg.innerHTML = `<div class="rs-head"><span class="dl-ico">${icon(what === 'picture' ? 'image' : what === 'PDF' ? 'pdf' : 'cube')}</span>
+    <div class="rs-title"><p id="readyTitle"></p><p class="rs-file"></p></div>
+    <button class="btn ghost icon rs-x" type="button" aria-label="Close">${icon('x')}</button></div>
+    <p class="rs-help"></p>
+    <div class="rs-actions"><button class="btn rs-share" type="button">${icon('share')}<span>Share or save</span></button>
+    <button class="btn rs-dl" type="button">${icon('download')}<span>Download</span></button></div>`;
+  $('#readyTitle', dlg).textContent = 'Your ' + what + ' is ready';
+  $('.rs-file', dlg).textContent = file.name + ', ' + fmtSize(blob.size);
+  $('.rs-help', dlg).textContent = 'Share it to WhatsApp or email, or save it to your files.' + note;
+  const prev = document.activeElement;
+  const close = () => { back.remove(); dlg.remove(); document.removeEventListener('keydown', onKey); sheetOpen = null; if (prev && prev.focus) prev.focus({ preventScroll: true }); };
+  const onKey = (e) => { if (e.key === 'Escape') close(); };
+  document.addEventListener('keydown', onKey);
+  back.onclick = close;
+  $('.rs-x', dlg).onclick = close;
+  $('.rs-share', dlg).onclick = async () => {
+    try { await navigator.share({ files: [file], title: file.name }); close(); }
+    catch (e) {
+      if (e && e.name === 'AbortError') return; // closed the share menu: keep the choice open
+      download(blob, file.name, file.type); close();
+      toast('Downloaded ' + file.name + '. Look in your Downloads folder.', false, 'ok');
+    }
+  };
+  $('.rs-dl', dlg).onclick = () => { download(blob, file.name, file.type); close(); toast('Downloaded ' + file.name + '. Look in your Downloads folder.', false, 'ok'); };
+  document.body.append(back, dlg);
+  sheetOpen = { close };
+  $('.rs-share', dlg).focus({ preventScroll: true });
+}
 function download(data, name, type) {
   const blob = data instanceof Blob ? data : new Blob([data], { type });
   const url = URL.createObjectURL(blob);
@@ -59,6 +115,16 @@ function download(data, name, type) {
   setTimeout(() => URL.revokeObjectURL(url), 5 * 60 * 1000);
 }
 const isCad = (name) => /\.(dwg|dxf)$/i.test(name);
+// A drawing whose name lost its .dwg or .dxf ending (some phone apps do that): recognised by its first bytes.
+async function sniffCad(f) {
+  try {
+    const head = new Uint8Array(await f.slice(0, 64).arrayBuffer());
+    const txt = String.fromCharCode(...head);
+    if (/^AC(1\.|2\.|10\d\d)/.test(txt)) return 'dwg';
+    if (/^\s*0\s*\r?\n\s*SECTION/.test(txt) || txt.startsWith('AutoCAD Binary DXF')) return 'dxf';
+  } catch (e) { /* unreadable: not a drawing */ }
+  return '';
+}
 // A part of the app loaded on first use could not be fetched: usually a new version of the site was published
 // while this page was open (its old files are gone).
 const UPDATED_MESSAGE = 'The site was updated. Please reload the page.';
@@ -76,6 +142,12 @@ function paint() {
 const sheetLabel = (s, i) => s.name || ('Sheet ' + (i + 1));
 
 // ---------- drop zone ----------
+// File picker: iPhone and iPad grey out .dwg files for an accept list they do not know, so show every file there;
+// Android lists drawings under several MIME types. Files that are not drawings get the friendly message below.
+const UA = navigator.userAgent || '';
+const isIOS = /iPad|iPhone|iPod/.test(UA) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+if (isIOS) fileInput.removeAttribute('accept');
+else if (/Android/i.test(UA)) fileInput.accept = '.dwg,.dxf,application/acad,application/x-acad,application/autocad_dwg,application/dwg,application/x-dwg,image/vnd.dwg,image/x-dwg,application/dxf,application/x-dxf,image/vnd.dxf,image/x-dxf,application/octet-stream';
 drop.addEventListener('click', () => fileInput.click());
 drop.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fileInput.click(); } });
 fileInput.addEventListener('change', () => { handleFiles([...fileInput.files]); fileInput.value = ''; });
@@ -87,8 +159,13 @@ window.addEventListener('dragover', (e) => e.preventDefault());
 window.addEventListener('drop', (e) => { e.preventDefault(); if (e.target.closest && !e.target.closest('#drop')) handleFiles([...(e.dataTransfer?.files || [])]); });
 
 async function handleFiles(files) {
-  const ok = files.filter(f => isCad(f.name));
-  const bad = files.filter(f => !isCad(f.name));
+  const ok = [], bad = [];
+  for (const f of files) {
+    if (isCad(f.name)) { ok.push(f); continue; }
+    const kind = /\.[a-z0-9]{2,4}$/i.test(f.name) ? '' : await sniffCad(f);
+    if (kind) ok.push({ name: f.name + '.' + kind, arrayBuffer: () => f.arrayBuffer() });
+    else bad.push(f);
+  }
   if (bad.length) {
     const names = bad.map(f => f.name).join(', ');
     toast((bad.length === 1 ? names + ' is not an AutoCAD drawing' : names + ' are not AutoCAD drawings') +
@@ -130,6 +207,8 @@ function openDoc(name, bytes, save) {
   docsEl.classList.remove('hidden');
   drop.classList.add('compact');
   activate(rec);
+  // short screens (a phone held sideways): bring the opening drawing into view
+  if (window.innerHeight < 560) requestAnimationFrame(() => docsEl.scrollIntoView({ block: 'start', behavior: 'smooth' }));
   if (save) saveFile(name, bytes.slice(0)).then(renderRecent).catch((e) => { console.warn(e); renderRecent(); storageToast(e); });
   load(rec);
 }
@@ -161,6 +240,9 @@ function activate(rec) {
 function closeDoc(rec) {
   const i = docs.indexOf(rec);
   if (i < 0) return;
+  if (fullRec === rec) exitFull();
+  if (rec.loader) { rec.loader.destroy(); rec.loader = null; }
+  if (rec.busyLoader) { rec.busyLoader.destroy(); rec.busyLoader = null; }
   if (rec.viewer) rec.viewer.destroy();
   if (rec.v3d) rec.v3d.dispose();
   rec.tab.remove();
@@ -171,37 +253,56 @@ function closeDoc(rec) {
   }
 }
 
+// Opening a drawing: the loader (progress bar, plain words, leak game) shows until the first sheet is drawn.
 async function load(rec) {
   const el = rec.el;
   const status = $('.status', el), err = $('.error', el);
-  const statusText = $('.status-text', status), progress = $('.status-progress', status);
-  status.classList.remove('hidden');
-  statusText.textContent = engineStarted ? 'Opening ' + rec.name : 'Starting the converter';
-  progress.textContent = '';
+  $('.status-name', status).textContent = rec.name;
+  status.classList.remove('hidden', 'overlay', 'done');
+  const size = rec.bytes.byteLength || 0;
+  const ld = rec.loader = createLoader(status, { estimate: estimateOpenMs(size) });
+  if (!engineStarted) ld.starting('Starting the converter');
   try {
     await engineReady;
   } catch (e) {
-    status.classList.add('hidden');
+    ld.destroy(); status.classList.add('hidden');
     showStartError(err, e);
     return;
   }
+  let t0 = 0;
   try {
-    statusText.textContent = 'Opening ' + rec.name;
+    ld.begin('Reading the file', estimateOpenMs(size));
     await paint();
-    const t0 = performance.now();
+    t0 = performance.now();
     const siblings = docs.filter(d => d !== rec && d.bytes).map(d => ({ name: d.name, bytes: d.bytes }));
     rec.siblingKeys = new Set(siblings.map(d => fileKey(d.name)));
-    const onProgress = (msg) => { if (msg) progress.textContent = String(msg); };
+    // the engine sends a plain message (string) or { phase, fraction, message }
+    const onProgress = (p) => ld.progress(p);
     rec.doc = await engine.openDrawing(rec.bytes.slice(0), rec.name, { siblings, onProgress });
-    console.info('opened', rec.name, Math.round(performance.now() - t0) + ' ms');
+    rec.openMs = performance.now() - t0;
+    learnOpenMs(size, rec.openMs);
+    console.info('opened', rec.name, Math.round(rec.openMs) + ' ms');
   } catch (e) {
     console.error(e);
-    status.classList.add('hidden');
+    ld.destroy(); status.classList.add('hidden');
     showOpenError(err, rec.name, e);
     return;
   }
-  status.classList.add('hidden');
+  // Lay the viewer out under the loader, draw the first sheet, then lift the loader off it.
+  ld.drawing();
+  status.classList.add('overlay');
+  let firstFrame;
+  const ready = new Promise(res => { firstFrame = res; });
+  rec.onFirstFrame = firstFrame;
   setupViewer(rec);
+  if (rec.el.isConnected) await Promise.race([ready, new Promise(res => setTimeout(res, 20000))]);
+  rec.onFirstFrame = null;
+  const score = ld.score;
+  ld.finish();
+  const gone = () => { if (rec.loader === ld) { ld.destroy(); rec.loader = null; } status.classList.add('hidden'); status.classList.remove('overlay', 'done'); };
+  if (!rec.el.isConnected || matchMedia('(prefers-reduced-motion: reduce)').matches) setTimeout(gone, rec.el.isConnected ? 160 : 0);
+  else setTimeout(gone, 520);
+  if (score > 0) toast(score + (score === 1 ? ' leak' : ' leaks') + ' sealed while we opened your drawing.', false, 'ok');
 }
 
 function showStartError(box, e) {
@@ -301,7 +402,10 @@ function setupViewer(rec) {
     getSheetSize: () => { const s = currentSheet(rec); return { w: s ? s.widthMM : 420, h: s ? s.heightMM : 297 }; },
     render: (cv, v) => engine.renderSheetToCanvas(rec.doc, rec.sheetIdx, cv, { ...v, colorMode: rec.colorMode, modelPaper: rec.modelPaper }),
     onZoom: (p) => { $('.zoom', el).textContent = p + '%'; },
+    onFrame: () => { if (rec.onFirstFrame) rec.onFirstFrame(); },
   });
+  // the move and zoom hint steps aside once the sheet has been touched
+  $('.stage', el).addEventListener('pointerdown', () => $('.stage', el).classList.add('touched'), { once: true });
   // keyboard: arrows move, + and - zoom, F or 0 fits
   canvas.addEventListener('keydown', (e) => {
     const step = 60 * (window.devicePixelRatio || 1);
@@ -317,6 +421,8 @@ function setupViewer(rec) {
     e.preventDefault();
   });
   $('.fit', el).onclick = () => rec.show3d ? rec.v3d && rec.v3d.fit() : rec.viewer.fit();
+  $('.fit2', el).onclick = () => $('.fit', el).onclick();
+  $('.full', el).onclick = () => toggleFull(rec);
   $('.zin', el).onclick = () => rec.viewer.zoomBy(1.25);
   $('.zout', el).onclick = () => rec.viewer.zoomBy(0.8);
   const cm = $('.colorMode', el), mp = $('.modelPaper', el);
@@ -363,9 +469,11 @@ function selectSheet(rec, i) {
   const el = rec.el;
   rec.sheetIdx = i; rec.show3d = false;
   [...$('.sheet-tabs', el).children].forEach((b, k) => { b.classList.toggle('active', k === i); b.setAttribute('aria-selected', String(k === i)); });
+  showActiveTab(el);
   $('.view2d', el).classList.remove('hidden');
   $('.view3d', el).classList.add('hidden');
   const s = currentSheet(rec);
+  $('.stage-sheet', el).textContent = s ? sheetLabel(s, i) : '';
   $('.paperLbl', el).classList.toggle('hidden', !s || s.kind !== 'model');
   $('.dl2d', el).classList.remove('hidden');
   for (const k of ['.zin', '.zout', '.zoom']) $(k, el).classList.remove('hidden');
@@ -377,70 +485,130 @@ async function show3D(rec) {
   rec.show3d = true;
   const tabs = [...$('.sheet-tabs', el).children];
   tabs.forEach(b => { const on = b.classList.contains('t3d'); b.classList.toggle('active', on); b.setAttribute('aria-selected', String(on)); });
+  showActiveTab(el);
+  $('.stage-sheet', el).textContent = '3D viewer';
   $('.view2d', el).classList.add('hidden');
   const box = $('.view3d', el);
   box.classList.remove('hidden');
   for (const k of ['.zin', '.zout', '.zoom', '.paperLbl']) $(k, el).classList.add('hidden');
   if (rec.v3d) { rec.v3d.fit(); return; }
-  busy(rec, 'Building the 3D view');
+  busy(rec, 'Building the 3D view', 'view3d');
   await paint();
   try {
+    const t0 = performance.now();
     const meshes = await engine.get3DMeshes(rec.doc);
     const { create3DViewer } = await import('./viewer3d.js');
     rec.v3d = await create3DViewer(box, meshes);
+    learnTaskMs('view3d', rec.openMs, performance.now() - t0);
     if (rec.v3d.empty) toast('No 3D objects were found in this drawing.');
   } catch (e) {
     console.error(e); toast(isChunkError(e) ? UPDATED_MESSAGE : 'The 3D view could not be built. ' + (e && e.message ? e.message : ''), true);
   } finally { busy(rec, null); }
 }
 
-// Busy overlay on the sheet area. Every button and list in the panel is disabled meanwhile.
-function busy(rec, text) {
+// Busy overlay on the sheet area (a smaller loader: words, progress bar and the leak game for longer waits).
+// Every button and list in the panel is disabled meanwhile, except full screen.
+function busy(rec, text, kind = '') {
   const b = $('.busy', rec.el);
-  const controls = rec.el.querySelectorAll('.viewer-wrap button, .viewer-wrap select');
+  const controls = rec.el.querySelectorAll('.viewer-wrap button:not(.full), .viewer-wrap select');
+  clearTimeout(rec.busyT);
   if (!text) {
-    b.classList.add('hidden');
     controls.forEach(x => (x.disabled = false));
     if (rec.empty) setDownloads(rec);
     rec.el.removeAttribute('aria-busy');
+    const ld = rec.busyLoader;
+    rec.busyLoader = null;
+    if (ld) ld.finish();
+    rec.busyT = setTimeout(() => { if (ld) ld.destroy(); b.classList.add('hidden'); b.classList.remove('done'); }, matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 260);
     return;
   }
-  $('.busy-text', b).textContent = text;
-  b.classList.remove('hidden');
+  if (rec.busyLoader) rec.busyLoader.destroy();
+  b.classList.remove('hidden', 'done');
+  rec.busyLoader = createLoader(b, { mini: true });
+  rec.busyLoader.begin(text, estimateTaskMs(kind, rec.openMs));
   controls.forEach(x => (x.disabled = true));
   rec.el.setAttribute('aria-busy', 'true');
 }
+
+// The active sheet tab scrolls into view in the sideways tab strip on phones.
+function showActiveTab(el) {
+  const a = $('.sheet-tab.active', el), strip = $('.sheet-tabs', el);
+  if (!a || !strip || strip.scrollWidth <= strip.clientWidth) return;
+  const l = a.offsetLeft - strip.offsetLeft, r = l + a.offsetWidth;
+  if (l < strip.scrollLeft + 8) strip.scrollTo({ left: Math.max(0, l - 24), behavior: 'smooth' });
+  else if (r > strip.scrollLeft + strip.clientWidth - 8) strip.scrollTo({ left: r - strip.clientWidth + 24, behavior: 'smooth' });
+}
+
+// ---------- full screen ----------
+// The sheet fills the screen. Real full screen where the browser allows it (Android, computers, iPad);
+// on iPhone, which only allows it for videos, the sheet covers the page instead and the back swipe closes it.
+let fullRec = null;
+const fsElement = () => document.fullscreenElement || document.webkitFullscreenElement || null;
+function setFullUI(rec, on) {
+  const stage = $('.stage', rec.el), btn = $('.full', rec.el);
+  stage.classList.toggle('is-full', on);
+  document.documentElement.classList.toggle('lfc-full', on && !fsElement());
+  btn.setAttribute('aria-pressed', String(on));
+  btn.setAttribute('aria-label', on ? 'Leave full screen' : 'Full screen');
+  btn.title = on ? 'Leave full screen' : 'Full screen';
+  $('use', btn).setAttribute('href', on ? '#i-shrink' : '#i-expand');
+  fullRec = on ? rec : null;
+  requestAnimationFrame(() => { if (rec.viewer) rec.viewer.resize(); });
+}
+async function toggleFull(rec) {
+  const stage = $('.stage', rec.el);
+  if (fullRec) { exitFull(); return; }
+  const req = stage.requestFullscreen || stage.webkitRequestFullscreen;
+  if (req && (document.fullscreenEnabled || document.webkitFullscreenEnabled)) {
+    try { await req.call(stage, { navigationUI: 'hide' }); setFullUI(rec, true); return; } catch (e) { /* fall back below */ }
+  }
+  setFullUI(rec, true);
+  history.pushState({ lfcFull: 1 }, '');
+}
+function exitFull(fromHistory = false) {
+  const rec = fullRec;
+  if (!rec) return;
+  if (fsElement()) { const r = (document.exitFullscreen || document.webkitExitFullscreen).call(document); if (r && r.catch) r.catch(() => {}); }
+  else if (!fromHistory && history.state && history.state.lfcFull) { history.back(); return; } // popstate finishes it
+  setFullUI(rec, false);
+}
+for (const ev of ['fullscreenchange', 'webkitfullscreenchange']) document.addEventListener(ev, () => { if (!fsElement() && fullRec && !document.documentElement.classList.contains('lfc-full')) setFullUI(fullRec, false); });
+window.addEventListener('popstate', () => { if (fullRec && !fsElement()) setFullUI(fullRec, false); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && fullRec && !fsElement()) exitFull(); });
 
 async function runExport(rec, kind) {
   const base = safeName(rec.name);
   const s = currentSheet(rec);
   const opts = { colorMode: rec.colorMode, modelPaper: rec.modelPaper };
   const labels = { pdfAll: 'Making the PDF', pdfOne: 'Making the PDF', png: 'Making the PNG picture', glb: 'Making the 3D model', pdf3d: 'Making the 3D PDF' };
-  busy(rec, labels[kind]);
+  const dpi = parseInt($('.dpi', rec.el).value, 10) || 300;
+  const taskKind = kind === 'png' ? 'png' + dpi : kind;
+  busy(rec, labels[kind], taskKind);
   await paint();
-  let fileName = '', note = '';
+  let fileName = '', note = '', data = null, type = '';
+  const t0 = performance.now();
   try {
     if (kind === 'pdfAll') {
       const sheets = rec.pdfAllSheets && rec.pdfAllSheets.length ? rec.pdfAllSheets : rec.doc.sheets.map((_, i) => i);
-      const data = await engine.exportPDF(rec.doc, { ...opts, sheets });
-      download(data, fileName = base + '.pdf', 'application/pdf');
+      data = await engine.exportPDF(rec.doc, { ...opts, sheets });
+      fileName = base + '.pdf'; type = 'application/pdf';
     } else if (kind === 'pdfOne') {
-      const data = await engine.exportPDF(rec.doc, { ...opts, sheets: [rec.sheetIdx] });
-      download(data, fileName = base + '_' + safeName(s ? s.name : 'sheet') + '.pdf', 'application/pdf');
+      data = await engine.exportPDF(rec.doc, { ...opts, sheets: [rec.sheetIdx] });
+      fileName = base + '_' + safeName(s ? s.name : 'sheet') + '.pdf'; type = 'application/pdf';
     } else if (kind === 'png') {
-      const dpi = parseInt($('.dpi', rec.el).value, 10) || 300;
-      const data = await engine.exportPNG(rec.doc, rec.sheetIdx, { ...opts, dpi });
+      data = await engine.exportPNG(rec.doc, rec.sheetIdx, { ...opts, dpi });
       const real = data && data.dpi ? data.dpi : dpi; // lower than asked when the sheet is too big for that DPI
-      download(data, fileName = base + '_' + safeName(s ? s.name : 'sheet') + '_' + real + 'dpi.png', 'image/png');
+      fileName = base + '_' + safeName(s ? s.name : 'sheet') + '_' + real + 'dpi.png'; type = 'image/png';
       if (real < dpi) note = ` It was made at ${real} DPI, the most this browser can make for a sheet this size.`;
     } else if (kind === 'glb') {
-      const data = await engine.exportGLB(rec.doc);
-      download(data, fileName = base + '.glb', 'model/gltf-binary');
+      data = await engine.exportGLB(rec.doc);
+      fileName = base + '.glb'; type = 'model/gltf-binary';
     } else if (kind === 'pdf3d') {
-      const data = await engine.export3DPDF(rec.doc, opts);
-      download(data, fileName = base + '_3D.pdf', 'application/pdf');
+      data = await engine.export3DPDF(rec.doc, opts);
+      fileName = base + '_3D.pdf'; type = 'application/pdf';
     }
-    toast('Downloaded ' + fileName + '. Look in your Downloads folder.' + note, false, 'ok');
+    learnTaskMs(taskKind, rec.openMs, performance.now() - t0);
+    deliver(data, fileName, type, note);
   } catch (e) {
     console.error(e);
     if (isChunkError(e)) toast(UPDATED_MESSAGE, true);
@@ -509,4 +677,4 @@ clearAllBtn.onclick = async () => {
 renderRecent();
 
 // expose for debugging
-window.__lapiz = { docs, get engine() { return engine; } };
+window.__lapiz = { docs, get engine() { return engine; }, set engine(e) { engine = e; } };
