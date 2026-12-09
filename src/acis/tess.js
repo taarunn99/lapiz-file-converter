@@ -239,7 +239,11 @@ function buildDomain(face, surf, loops) {
     const ub = pu ? [0, pu] : surf.uRange;
     const vb = pv ? [0, pv] : (isFinite(surf.vBounds[0]) && isFinite(surf.vBounds[1]) ? surf.vBounds : surf.vRange);
     if (!ub || !vb) return null;
-    return [[[ub[0], vb[0]], [ub[1], vb[0]], [ub[1], vb[1]], [ub[0], vb[1]]]];
+    // sides split in 16, so triangles at a pole (a side that is one point in 3D) fan out evenly
+    const ring = [];
+    const side = (p, q) => { for (let i = 0; i < 16; i++) ring.push([p[0] + (q[0] - p[0]) * i / 16, p[1] + (q[1] - p[1]) * i / 16]); };
+    side([ub[0], vb[0]], [ub[1], vb[0]]); side([ub[1], vb[0]], [ub[1], vb[1]]); side([ub[1], vb[1]], [ub[0], vb[1]]); side([ub[0], vb[1]], [ub[0], vb[0]]);
+    return [ring];
   }
   const wrapU = loops.filter(l => l.wu !== 0), wrapV = loops.filter(l => l.wv !== 0);
   if (!wrapU.length && !wrapV.length) {
@@ -310,7 +314,9 @@ function buildDomain(face, surf, loops) {
       } else {
         const p0 = [0, 0], p1 = [0, 0];
         p0[a] = ac; p0[b] = lim; p1[a] = ac + Pa; p1[b] = lim;
-        other = [p0, p1];
+        // the bound (a pole on spheres and cones) split in 16 so its triangles fan out evenly
+        other = [];
+        for (let i = 0; i <= 16; i++) { const q = [0, 0]; q[a] = ac + Pa * i / 16; q[b] = lim; other.push(q); }
       }
     }
     // ring: clipA (a increasing) then other reversed (a decreasing)
@@ -392,7 +398,7 @@ export function tessellateFace(face, tol, maxAng) {
 
 // Orientation of triangles: the winding of every triangle must agree with its normals (the outward side).
 // The face is turned as a whole by the area weighted vote of all its triangles, then any triangle that still
-// points against its own normals (folds near poles and seams) is turned on its own.
+// points clearly against its own normals (a fold) is turned on its own.
 function alignWinding(pos, nrm, tris) {
   // drop zero area triangles (three points in a line, at cone apexes): they have no winding
   let w = 0;
@@ -416,7 +422,7 @@ function alignWinding(pos, nrm, tris) {
   const all = vote < 0;
   for (let k = 0; k < tris.length; k++) {
     let f = all;
-    if ((all ? -cs[k] : cs[k]) < -0.05) f = !f;
+    if ((all ? -cs[k] : cs[k]) < -0.3) f = !f;
     if (f) { const t = tris[k]; const x = t[1]; t[1] = t[2]; t[2] = x; }
   }
 }
@@ -452,8 +458,10 @@ function triangulateRings(mr, surf, tol, su, sv, maxAng) {
   }
   // Steiner points
   const curvedU = surf.curvedU, curvedV = surf.curvedV;
-  const stepFor = (scale) => { const R = Math.max(scale, tol); let d = 2 * Math.acos(Math.max(-1, 1 - tol / R)); if (maxAng > 0 && d > maxAng) d = maxAng; return Math.max(R * d, span / 200); };
-  let stU = curvedU ? stepFor(su) : Infinity, stV = curvedV ? stepFor(sv) : Infinity;
+  // step along a curved direction; the 1/200 floor is taken from the face's own width in that direction (a
+  // long thin cylinder needs its points around, whatever its length)
+  const stepFor = (scale, width) => { const R = Math.max(scale, tol); let d = 2 * Math.acos(Math.max(-1, 1 - tol / R)); if (maxAng > 0 && d > maxAng) d = maxAng; return Math.max(R * d, width / 200); };
+  let stU = curvedU ? stepFor(su, hi[0] - lo[0]) : Infinity, stV = curvedV ? stepFor(sv, hi[1] - lo[1]) : Infinity;
   if (surf.kind === 'spline') {
     stU = Math.min(stU, (hi[0] - lo[0]) / Math.max(4, surf.ns.nu * 2));
     stV = Math.min(stV, (hi[1] - lo[1]) / Math.max(4, surf.ns.nv * 2));
@@ -471,7 +479,7 @@ function triangulateRings(mr, surf, tol, su, sv, maxAng) {
     if (surf.kind === 'sphere') {
       // parallels shrink towards the poles (radius r cos v): wider steps along them keep the points even
       for (let y = lo[1] + stV / 2; y < hi[1]; y += stV) {
-        const sx = stU / Math.max(0.05, Math.cos(y / sv));
+        const sx = Math.min(stU / Math.max(0.05, Math.cos(y / sv)), (hi[0] - lo[0]) / 8); // 8 or more per row: no folds
         for (let x = lo[0] + sx / 2; x < hi[0]; x += sx) {
           if (!pointInRings(rings, x, y)) continue;
           if (distToRings(rings, x, y, minD) < minD) continue;
