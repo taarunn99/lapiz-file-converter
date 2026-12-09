@@ -355,6 +355,13 @@ select:disabled { opacity: .55; cursor: not-allowed; }
 }
 .view2d { width: 100%; height: 100%; display: block; cursor: grab; }
 .view2d:focus-visible { outline: 2.5px solid var(--blue); outline-offset: -3px; }
+/* a sheet that could not be drawn (viewer.js) */
+.sheet-error {
+  position: absolute; left: 12px; right: 12px; top: 12px; margin: 0; pointer-events: none;
+  font-size: 14px; color: var(--rose-ink); background: var(--rose-50); border: 1px solid var(--rose-200);
+  border-radius: var(--r-md); padding: 8px 12px;
+}
+.view2d.hidden + .sheet-error { display: none; }
 .view2d.dragging { cursor: grabbing; }
 .view3d { position: absolute; inset: 0; background: #f3f6fb; }
 .view3d canvas { display: block; width: 100%; height: 100%; }
@@ -463,6 +470,8 @@ select:disabled { opacity: .55; cursor: not-allowed; }
 .sn-chip img { width: 136px; height: 78px; }
 .credit-title { font-family: var(--display); font-weight: 600; font-size: 16px; }
 .credit-text .small { color: var(--ink-2); margin-top: 4px; max-width: 60ch; }
+.credit-text .oss { font-size: 12px; }
+.credit-text .oss a { color: inherit; }
 
 /* ---------- spinner (transform only, so it keeps turning while the page is busy) ---------- */
 .spinner {

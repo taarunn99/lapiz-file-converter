@@ -89,6 +89,8 @@ export class FontSet {
     this.loadBytes = loadBytes; // async (fileName) => Uint8Array
     this.fonts = {}; // key -> { bytes, fk, upm, cap, xh, asc, desc }
     this.widthCache = new Map();
+    this.failed = new Set();  // keys whose file could not be loaded (offline): text falls back to sans
+    this.missing = new Set(); // keys asked for while not loaded (see ensureKeys)
   }
   async load(key) {
     if (this.fonts[key]) return this.fonts[key];
@@ -106,7 +108,19 @@ export class FontSet {
     this.fonts[key] = f;
     return f;
   }
-  async init() { await Promise.all(['sans', 'serif', 'mono'].map(k => this.load(k))); }
+  // Only the main font is loaded up front; bold, serif and mono are loaded by ensureKeys when a drawing uses them.
+  async init() { await this.load('sans'); }
+  // Load base fonts a drawing needs (keys from pick), plus any key asked for earlier while not loaded.
+  async ensureKeys(keys) {
+    let added = false;
+    for (const k of new Set([...keys, ...this.missing])) {
+      if (this.fonts[k] || this.failed.has(k) || !FONT_FILES[k]) continue;
+      try { await this.load(k); added = true; } catch (e) { this.failed.add(k); }
+    }
+    this.missing.clear();
+    if (added) this.widthCache.clear();
+    return added;
+  }
   // load fallbacks needed for the given strings
   async ensureFor(strings) {
     const need = new Set();
@@ -127,7 +141,7 @@ export class FontSet {
     const f = String(fontName || '').toLowerCase();
     if (/times|tinos|romant|romanc|romand|serif|georgia|garamond|cambria|book/.test(f)) return 'serif';
     if (/cour|cousine|mono|consol|monotxt/.test(f)) return 'mono';
-    if (bold && this.fonts.sansBold) return 'sansBold';
+    if (bold && !this.failed.has('sansBold')) return 'sansBold';
     return 'sans';
   }
   // Face for a text style font (file name like "arialn.ttf", "romans.shx", "txt", or an MTEXT \F family name):
@@ -242,5 +256,8 @@ export class FontSet {
     this.widthCache.set(ck, w);
     return w;
   }
-  metrics(key) { return this.fonts[key] || this.fonts.sans; }
+  metrics(key) {
+    if (!this.fonts[key] && FONT_FILES[key] && !this.failed.has(key)) this.missing.add(key);
+    return this.fonts[key] || this.fonts.sans;
+  }
 }

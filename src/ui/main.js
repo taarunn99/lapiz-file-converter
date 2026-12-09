@@ -55,9 +55,14 @@ function download(data, name, type) {
   const a = document.createElement('a');
   a.href = url; a.download = name;
   document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 30000);
+  // iPhone and iPad Safari fetch the file only after the user taps Download in its prompt: keep the link for 5 minutes
+  setTimeout(() => URL.revokeObjectURL(url), 5 * 60 * 1000);
 }
 const isCad = (name) => /\.(dwg|dxf)$/i.test(name);
+// A part of the app loaded on first use could not be fetched: usually a new version of the site was published
+// while this page was open (its old files are gone).
+const UPDATED_MESSAGE = 'The site was updated. Please reload the page.';
+const isChunkError = (e) => /dynamically imported module|Importing a module script failed|module script|Unable to preload|ChunkLoadError/i.test(String((e && e.message) || e));
 // Let the browser paint (spinner, disabled buttons) before heavy work blocks the page.
 // Two animation frames, with a timer as a fallback for background tabs.
 function paint() {
@@ -125,7 +130,7 @@ function openDoc(name, bytes, save) {
   docsEl.classList.remove('hidden');
   drop.classList.add('compact');
   activate(rec);
-  if (save) saveFile(name, bytes.slice(0)).then(renderRecent).catch(() => {});
+  if (save) saveFile(name, bytes.slice(0)).then(renderRecent).catch((e) => { console.warn(e); renderRecent(); storageToast(e); });
   load(rec);
 }
 
@@ -215,6 +220,19 @@ function showStartError(box, e) {
 
 function showOpenError(box, name, e) {
   const detail = e && e.message ? e.message : '';
+  if (e && (e.kind === 'memory' || /needs more memory|out of (wasm )?memory|Aborted\(OOM\)/i.test(detail))) {
+    box.innerHTML = icon('alert') + `<div>
+    <p class="error-title">${esc(name)} is too big for this browser</p>
+    <p>This drawing needs more memory than this browser can give it. Your file is not damaged.</p>
+    <ul>
+      <li>Close other tabs and apps, then open the file again.</li>
+      <li>If it still does not open, open it on a computer in Google Chrome or Microsoft Edge.</li>
+    </ul>
+    <p>Other drawings can still be opened on this page.</p>
+  </div>`;
+    box.classList.remove('hidden');
+    return;
+  }
   box.innerHTML = icon('alert') + `<div>
     <p class="error-title">${esc(name)} could not be opened</p>
     <p>The converter could not read this file. It may be damaged, not a real AutoCAD drawing, or saved in a format this tool cannot read yet.</p>
@@ -263,7 +281,9 @@ function setupViewer(rec) {
     $('.dl-title', pa).textContent = 'PDF, drawing';
     $('.dl-help', pa).textContent = 'The whole drawing in one file. Opens in any PDF app, ready to print or email.';
   }
-  if (looksEmpty(doc)) $('.empty-note', el).classList.remove('hidden');
+  rec.empty = looksEmpty(doc);
+  if (rec.empty) $('.empty-note', el).classList.remove('hidden');
+  setDownloads(rec);
   // warnings
   const w = doc.warnings || [];
   if (w.length) {
@@ -329,6 +349,14 @@ function looksEmpty(doc) {
   } catch (e) { return false; }
 }
 
+// Nothing to download from a drawing with nothing in it (the files would be blank).
+function setDownloads(rec) {
+  rec.el.querySelectorAll('.downloads button, .downloads select').forEach(b => {
+    b.disabled = !!rec.empty;
+    if (rec.empty) b.title = 'Nothing to download: nothing could be read from this drawing.'; else if (b.title.startsWith('Nothing to download')) b.removeAttribute('title');
+  });
+}
+
 function currentSheet(rec) { return rec.doc && rec.doc.sheets ? rec.doc.sheets[rec.sheetIdx] : null; }
 
 function selectSheet(rec, i) {
@@ -362,7 +390,7 @@ async function show3D(rec) {
     rec.v3d = await create3DViewer(box, meshes);
     if (rec.v3d.empty) toast('No 3D objects were found in this drawing.');
   } catch (e) {
-    console.error(e); toast('The 3D view could not be built. ' + (e && e.message ? e.message : ''), true);
+    console.error(e); toast(isChunkError(e) ? UPDATED_MESSAGE : 'The 3D view could not be built. ' + (e && e.message ? e.message : ''), true);
   } finally { busy(rec, null); }
 }
 
@@ -373,6 +401,7 @@ function busy(rec, text) {
   if (!text) {
     b.classList.add('hidden');
     controls.forEach(x => (x.disabled = false));
+    if (rec.empty) setDownloads(rec);
     rec.el.removeAttribute('aria-busy');
     return;
   }
@@ -389,7 +418,7 @@ async function runExport(rec, kind) {
   const labels = { pdfAll: 'Making the PDF', pdfOne: 'Making the PDF', png: 'Making the PNG picture', glb: 'Making the 3D model', pdf3d: 'Making the 3D PDF' };
   busy(rec, labels[kind]);
   await paint();
-  let fileName = '';
+  let fileName = '', note = '';
   try {
     if (kind === 'pdfAll') {
       const sheets = rec.pdfAllSheets && rec.pdfAllSheets.length ? rec.pdfAllSheets : rec.doc.sheets.map((_, i) => i);
@@ -401,7 +430,9 @@ async function runExport(rec, kind) {
     } else if (kind === 'png') {
       const dpi = parseInt($('.dpi', rec.el).value, 10) || 300;
       const data = await engine.exportPNG(rec.doc, rec.sheetIdx, { ...opts, dpi });
-      download(data, fileName = base + '_' + safeName(s ? s.name : 'sheet') + '_' + dpi + 'dpi.png', 'image/png');
+      const real = data && data.dpi ? data.dpi : dpi; // lower than asked when the sheet is too big for that DPI
+      download(data, fileName = base + '_' + safeName(s ? s.name : 'sheet') + '_' + real + 'dpi.png', 'image/png');
+      if (real < dpi) note = ` It was made at ${real} DPI, the most this browser can make for a sheet this size.`;
     } else if (kind === 'glb') {
       const data = await engine.exportGLB(rec.doc);
       download(data, fileName = base + '.glb', 'model/gltf-binary');
@@ -409,15 +440,25 @@ async function runExport(rec, kind) {
       const data = await engine.export3DPDF(rec.doc, opts);
       download(data, fileName = base + '_3D.pdf', 'application/pdf');
     }
-    toast('Downloaded ' + fileName + '. Look in your Downloads folder.', false, 'ok');
+    toast('Downloaded ' + fileName + '. Look in your Downloads folder.' + note, false, 'ok');
   } catch (e) {
     console.error(e);
-    toast('The download could not be made. ' + (e && e.message ? e.message : 'Unknown error.') + ' Try another option or reload the page.', true);
+    if (isChunkError(e)) toast(UPDATED_MESSAGE, true);
+    else if (e && e.kind === 'memory') toast(e.message, true);
+    else toast('The download could not be made. ' + (e && e.message ? e.message : 'Unknown error.') + ' Try another option or reload the page.', true);
   } finally { busy(rec, null); }
 }
 
 // ---------- recent files ----------
 const clearAllBtn = $('#clearAll');
+let storageWarned = false;
+// A drawing could not be kept in Recent files (storage full, or the browser does not allow it).
+function storageToast(e) {
+  if (e && e.kind === 'storage-full') { toast(e.message, true); return; }
+  if (storageWarned || (e && /IndexedDB not available/.test(e.message))) return; // the list already says it is not available
+  storageWarned = true;
+  toast('This file could not be kept in Recent files. The drawing itself is fine.', true);
+}
 async function renderRecent() {
   let items = [];
   try { items = await listFiles(); } catch (e) {
@@ -446,18 +487,23 @@ async function renderRecent() {
     $('.open', li).setAttribute('aria-label', 'Open ' + it.name + ' again');
     $('.del', li).setAttribute('aria-label', 'Delete ' + it.name + ' from recent files');
     $('.open', li).onclick = async () => {
-      const r = await getFile(it.id);
+      let r;
+      try { r = await getFile(it.id); } catch (e) { console.warn(e); toast('This file could not be read from Recent files. Open it again from your computer.', true); return; }
       if (!r) { toast('That file is no longer stored in this browser.', true); renderRecent(); return; }
       openDoc(r.name, r.bytes, false);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     };
-    $('.del', li).onclick = async () => { await removeFile(it.id); renderRecent(); toast('Removed ' + it.name + ' from recent files.'); };
+    $('.del', li).onclick = async () => {
+      try { await removeFile(it.id); } catch (e) { console.warn(e); toast('This file could not be removed from Recent files. Reload the page and try again.', true); return; }
+      renderRecent(); toast('Removed ' + it.name + ' from recent files.');
+    };
     recentList.appendChild(li);
   }
 }
 clearAllBtn.onclick = async () => {
   if (!confirm('Remove all recent files from this browser?')) return;
-  await clearFiles(); renderRecent();
+  try { await clearFiles(); } catch (e) { console.warn(e); toast('Recent files could not be cleared. Reload the page and try again.', true); return; }
+  renderRecent();
   toast('Recent files cleared.', false, 'ok');
 };
 renderRecent();

@@ -99,6 +99,7 @@ function edgeSegment(ed) {
     case 2: {
       let s = ed.startAngle, t = ed.endAngle;
       if (!ccw) { const s2 = TAU - t, t2 = TAU - s; s = s2; t = t2; }
+      if (!(Math.abs(s) <= 1e3 && Math.abs(t) <= 1e3)) { s %= TAU; t %= TAU; if (!(isFinite(s) && isFinite(t))) return null; } // damaged angle
       while (t <= s) t += TAU;
       const n = Math.max(4, Math.ceil((t - s) / (Math.PI / 90)));
       const out = []; for (let i = 0; i <= n; i++) { const a = s + (t - s) * i / n; out.push([ed.center.x + ed.radius * Math.cos(a), ed.center.y + ed.radius * Math.sin(a)]); }
@@ -108,6 +109,7 @@ function edgeSegment(ed) {
     case 3: {
       let s = ed.startAngle, t = ed.endAngle;
       if (!ccw) { const s2 = TAU - t, t2 = TAU - s; s = s2; t = t2; }
+      if (!(Math.abs(s) <= 1e3 && Math.abs(t) <= 1e3)) { s %= TAU; t %= TAU; if (!(isFinite(s) && isFinite(t))) return null; } // damaged angle
       while (t <= s) t += TAU;
       const mx = ed.end.x, my = ed.end.y, ratio = ed.lengthOfMinorAxis;
       const R = Math.hypot(mx, my); const ux = mx, uy = my, vx = -my * ratio, vy = mx * ratio;

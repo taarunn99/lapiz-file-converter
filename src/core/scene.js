@@ -586,6 +586,7 @@ export function buildDrawing(db, fonts, extra = {}) {
     const c = apply(M, e.center.x, e.center.y, e.center.z || 0);
     const r = e.radius; const u = applyDir(M, r, 0, 0), v = applyDir(M, 0, r, 0);
     let a0 = e.startAngle, a1 = e.endAngle;
+    if (!(Math.abs(a0) <= 1e3 && Math.abs(a1) <= 1e3)) { a0 %= Math.PI * 2; a1 %= Math.PI * 2; if (!(isFinite(a0) && isFinite(a1))) return; } // damaged angle: adding 2 pi to 1e17 never ends
     while (a1 <= a0) a1 += Math.PI * 2;
     const p = new Path3(); arcToPath(p, c, u, v, a0, a1, true);
     emitPath(out, ctx, props, e, p);
@@ -598,6 +599,7 @@ export function buildDrawing(db, fonts, extra = {}) {
     const m = vcross(N, M).map(x => x * e.axisRatio);
     const cw = apply(ctx.M, ...c), uw = applyDir(ctx.M, ...M), vw = applyDir(ctx.M, ...m);
     let a0 = e.startAngle || 0, a1 = e.endAngle; if (a1 == null) a1 = Math.PI * 2;
+    if (!(Math.abs(a0) <= 1e3 && Math.abs(a1) <= 1e3)) { a0 %= Math.PI * 2; a1 %= Math.PI * 2; if (!(isFinite(a0) && isFinite(a1))) return; } // damaged angle
     while (a1 <= a0 + 1e-12) a1 += Math.PI * 2;
     const full = Math.abs(a1 - a0 - Math.PI * 2) < 1e-9;
     const p = new Path3(); arcToPath(p, cw, uw, vw, a0, a1, true); if (full) p.close();
@@ -969,8 +971,15 @@ export function buildDrawing(db, fonts, extra = {}) {
     for (const ent of drawOrder(block.entities, block.handle)) drawEntity(out, ctx, ent);
   }
   let expansions = 0;
+  // Nesting deeper than this is dropped with a note. Block cycles are stopped separately (ctx.stack), so this only
+  // limits real chains of different blocks; 100 levels is far beyond real drawings and safe for the call stack.
+  const MAX_DEPTH = 100;
+  let deepWarned = false, arrayWarned = false;
   function insert(out, ctx, e) {
-    if (ctx.depth > 24) return;
+    if (ctx.depth > MAX_DEPTH) {
+      if (!deepWarned && extra.onWarn) { deepWarned = true; extra.onWarn(`Some blocks are nested more than ${MAX_DEPTH} levels deep; the deeper levels are not shown.`); }
+      return;
+    }
     if (!e.name || (ctx.stack && ctx.stack.includes(e.name))) return; // unnamed or self referencing block
     if (++expansions > 400000 || out.length > 4000000) { if (expansions === 400001 && extra.onWarn) extra.onWarn('Drawing is extremely large; some nested blocks were skipped.'); return; }
     const block = blocks.get(e.name);
@@ -982,7 +991,16 @@ export function buildDrawing(db, fonts, extra = {}) {
       const bp = block ? (block.basePoint || { x: 0, y: 0, z: 0 }) : { x: 0, y: 0, z: 0 };
       const Mo = mmul(ctx.M, ocsMatrix(e.extrusionDirection));
       const rows = Math.max(1, e.rowCount || 1), cols = Math.max(1, e.columnCount || 1);
-      for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+      // every copy of a block array (MINSERT) counts against the expansion budget
+      let copies = rows * cols;
+      const arrayCut = (shown) => { if (!arrayWarned && extra.onWarn) { arrayWarned = true; extra.onWarn(`A block array (MINSERT ${e.name}) has ${rows} x ${cols} copies; only the first ${shown} are shown.`); } };
+      if (copies > 1) {
+        const room = Math.max(1, 400000 - expansions);
+        if (copies > room) { arrayCut(room); copies = room; }
+        expansions += copies - 1;
+      }
+      for (let r = 0, k = 0; r < rows && k < copies; r++) for (let c = 0; c < cols && k < copies; c++, k++) {
+        if (k && out.length > 4000000) { arrayCut(k); k = copies; break; }
         let M = mmul(Mo, translate(e.insertionPoint.x, e.insertionPoint.y, e.insertionPoint.z || 0));
         M = mmul(M, rotZ(e.rotation || 0));
         if (rows > 1 || cols > 1) M = mmul(M, translate(c * (e.columnSpacing || 0), r * (e.rowSpacing || 0), 0));

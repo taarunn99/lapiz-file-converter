@@ -13,11 +13,53 @@ export class SheetViewer {
     this.pending = null;
     this.pointers = new Map();
     this.off = document.createElement('canvas');
+    this.keep = document.createElement('canvas'); // copy of the last full render, for quick previews
     this._bind();
     this.ro = new ResizeObserver(() => this.resize());
     this.ro.observe(canvas);
+    this._watchDpr();
   }
-  destroy() { this.ro.disconnect(); this._unbind(); this.token++; }
+  destroy() {
+    this.ro.disconnect(); this._unbind(); this.token++;
+    if (this.rafId) cancelAnimationFrame(this.rafId);
+    clearTimeout(this.idleT);
+    if (this._dpr) this._dpr.mq.removeEventListener('change', this._dpr.on);
+    if (this.errEl) this.errEl.remove();
+    // give the canvas memory back now (Safari counts canvas memory per page)
+    for (const c of [this.off, this.keep, this.canvas]) { c.width = 0; c.height = 0; }
+    this.snap = null;
+  }
+  // Browser zoom or moving the window to another screen changes devicePixelRatio: keep the view and stay sharp.
+  _watchDpr() {
+    if (typeof matchMedia !== 'function') return;
+    const mq = matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+    const on = () => {
+      mq.removeEventListener('change', on);
+      const nd = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+      if (nd !== this.dpr) {
+        const f = nd / this.dpr;
+        this.dpr = nd;
+        if (this.state) this.state = { s: this.state.s * f, x: this.state.x * f, y: this.state.y * f };
+        this.snap = null;
+        this.resize();
+      }
+      this._watchDpr();
+    };
+    mq.addEventListener('change', on);
+    this._dpr = { mq, on };
+  }
+  // A plain note on the sheet when it could not be drawn (instead of a blank sheet).
+  _showError(on) {
+    if (!on) { if (this.errEl) this.errEl.classList.add('hidden'); return; }
+    if (!this.errEl) {
+      const el = document.createElement('p');
+      el.className = 'sheet-error'; el.setAttribute('role', 'alert');
+      el.textContent = 'Part of this sheet could not be drawn, so it may look incomplete here and in downloads. Try another sheet, or open the file again.';
+      this.canvas.insertAdjacentElement('afterend', el);
+      this.errEl = el;
+    }
+    this.errEl.classList.remove('hidden');
+  }
   resize() {
     const r = this.canvas.getBoundingClientRect();
     if (!r.width || !r.height) return;
@@ -100,18 +142,22 @@ export class SheetViewer {
     this.paintBackground(octx);
     this.paintPaper(octx, st);
     const t0 = performance.now();
+    let failed = false;
     try {
       await this.render(off, { pxPerMM: st.s, offsetX: st.x, offsetY: st.y });
-    } catch (e) { console.error(e); }
+    } catch (e) { console.error(e); failed = true; }
     if (tok !== this.token) return;
+    this._showError(failed);
     this.lastRenderMs = performance.now() - t0;
     const ctx = this.canvas.getContext('2d');
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.drawImage(off, 0, 0);
-    // keep a copy for previews
-    const keep = document.createElement('canvas');
-    keep.width = off.width; keep.height = off.height;
-    keep.getContext('2d').drawImage(off, 0, 0);
+    // keep a copy for previews (one canvas, reused)
+    const keep = this.keep;
+    if (keep.width !== off.width || keep.height !== off.height) { keep.width = off.width; keep.height = off.height; }
+    const kctx = keep.getContext('2d');
+    kctx.setTransform(1, 0, 0, 1, 0, 0); kctx.clearRect(0, 0, keep.width, keep.height);
+    kctx.drawImage(off, 0, 0);
     this.snap = { canvas: keep, state: st };
     // if the view moved while rendering, render again
     if (this.state.s !== st.s || this.state.x !== st.x || this.state.y !== st.y) this.schedule();

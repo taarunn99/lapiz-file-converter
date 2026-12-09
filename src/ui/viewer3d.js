@@ -69,19 +69,30 @@ export async function create3DViewer(container, meshes) {
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
   }
-  const ro = new ResizeObserver(resize);
+  // Draw only when something changed (turning, zooming, resizing), not 60 times a second; nothing is drawn while
+  // the 3D view is hidden. controls.update() keeps asking for frames while the turn slows down (damping).
+  let alive = true, frame = 0;
+  function requestRender() { if (alive && !frame) frame = requestAnimationFrame(draw); }
+  function draw() {
+    frame = 0;
+    if (!alive || !container.clientWidth || !container.clientHeight) return; // hidden
+    controls.update();
+    renderer.render(scene, camera);
+  }
+  controls.addEventListener('change', requestRender);
+  const ro = new ResizeObserver(() => { resize(); requestRender(); });
   ro.observe(container);
-  resize(); fit();
-  let alive = true;
-  (function loop() { if (!alive) return; controls.update(); renderer.render(scene, camera); requestAnimationFrame(loop); })();
+  resize(); fit(); requestRender();
   return {
-    fit,
+    fit() { fit(); requestRender(); },
     empty: box.isEmpty(),
-    snapshot: () => renderer.domElement.toDataURL('image/png'),
+    snapshot: () => { renderer.render(scene, camera); return renderer.domElement.toDataURL('image/png'); },
     dispose() {
-      alive = false; ro.disconnect(); controls.dispose();
+      alive = false; if (frame) cancelAnimationFrame(frame);
+      ro.disconnect(); controls.removeEventListener('change', requestRender); controls.dispose();
       group.traverse(o => { if (o.geometry) o.geometry.dispose(); if (o.material) o.material.dispose(); });
-      renderer.dispose(); container.innerHTML = '';
+      renderer.dispose(); renderer.forceContextLoss(); // give the WebGL context back now: browsers allow only about 16 at once
+      container.innerHTML = '';
     },
   };
 }

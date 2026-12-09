@@ -1,13 +1,16 @@
 // Engine facade used by the UI (browser) and by node tests.
-import { Dwg_File_Type, LibreDwg } from '@mlightcad/libredwg-web';
+import { Dwg_File_Type, Dwg_Error, LibreDwg } from '@mlightcad/libredwg-web';
+import { createLibreDwg } from './core/wasmlib.js';
 import { FontSet, FONT_FILES } from './core/fonts.js';
 import { buildDrawing } from './core/scene.js';
+import { parseMText } from './core/text.js';
 import { buildSheets } from './core/sheets.js';
 import { scanDxfFixes, applyDxfFixes } from './core/dxffix.js';
 import { prepareOleFrames } from './core/ole.js';
 import { renderSheet, sheetGeometry, setSolidsModule } from './render/render.js';
 import { CanvasDevice, fontFamily } from './render/canvasDevice.js';
 import { plotColorFallback } from './render/colorfallback.js';
+import { PNGEncoder, pngWithDpi } from './util/png.js';
 import { repairConvertedDb } from './convert/repair.js';
 import { readRawInfo } from './core/rawinfo.js';
 import { countSkipped, skippedNotes, plotStyleNote } from './core/notes.js';
@@ -25,7 +28,9 @@ async function loadAsset(rel) {
     const root = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), '../public');
     return new Uint8Array(fs.readFileSync(path.join(root, rel)));
   }
-  const r = await fetch(assetBase + rel);
+  // fonts carry a version from the build (vite.config.js), so a changed font never comes from an old cache
+  const ver = typeof __LAPIZ_FONT_VERSIONS__ !== 'undefined' && /^fonts\//.test(rel) ? __LAPIZ_FONT_VERSIONS__[rel.slice(6)] : null;
+  const r = await fetch(assetBase + rel + (ver ? '?v=' + ver : ''));
   if (!r.ok) throw new Error('Could not load ' + rel);
   return new Uint8Array(await r.arrayBuffer());
 }
@@ -38,13 +43,12 @@ export async function initEngine(opts = {}) {
       const dir = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), '../node_modules/@mlightcad/libredwg-web/wasm/') + '/';
       lib = await LibreDwg.create(dir);
     } else {
-      lib = await LibreDwg.create(assetBase + 'wasm/');
+      lib = await createLibreDwg(assetBase);
     }
   }
   if (!fonts) {
     fonts = new FontSet((file) => loadAsset('fonts/' + file));
-    await fonts.init();
-    try { await fonts.load('sansBold'); } catch (e) { /* optional */ }
+    await fonts.init(); // only the main font: bold, serif and mono load when a drawing uses them
     if (!isNode) await registerBrowserFonts();
     else await registerNodeFonts();
   }
@@ -431,15 +435,71 @@ function readSortents(dwgPtr) {
   }
   return out;
 }
+// ---------- running out of memory ----------
+// Very large drawings, or phones and tablets (which give a page much less memory), can make LibreDWG run out of
+// WebAssembly memory. Its state cannot be trusted after that, so the instance is dropped and the next file gets a
+// new one. The user is told the drawing is too big for this browser, not that the file is damaged.
+export const MEMORY_MESSAGE = 'This drawing needs more memory than this browser can give it.';
+// When the browser refuses to give LibreDWG more memory, its allocations fail and it usually crashes with a plain
+// "memory access out of bounds", the same error a damaged file can cause. Counting refused memory growth tells the
+// two apart.
+let growRefused = 0;
+if (typeof WebAssembly !== 'undefined' && WebAssembly.Memory && !WebAssembly.Memory.prototype.__lapizGrow) {
+  const grow = WebAssembly.Memory.prototype.grow;
+  WebAssembly.Memory.prototype.grow = function (n) { try { return grow.call(this, n); } catch (e) { growRefused++; throw e; } };
+  WebAssembly.Memory.prototype.__lapizGrow = true;
+}
+const isRuntimeError = (e) => typeof WebAssembly !== 'undefined' && WebAssembly.RuntimeError && e instanceof WebAssembly.RuntimeError;
+// out of memory: the library said so, or memory growth was refused during this read (refused0: count before)
+function isMemoryFailure(e, refused0 = growRefused) {
+  if (!e) return false;
+  if (e.kind === 'memory') return true;
+  if (growRefused > refused0) return true;
+  return /out of (wasm )?memory|Cannot enlarge memory|Aborted\(OOM\)|Array buffer allocation failed|Maximum memory size exceeded|Out of memory/i.test(String(e.message || e));
+}
+function memoryError(cause) {
+  const err = new Error(MEMORY_MESSAGE);
+  err.kind = 'memory';
+  if (cause) err.cause = cause;
+  return err;
+}
+// LibreDWG read that also returns LibreDWG's error code (lib.dwg_read_data only logs it).
+function readRaw(bytes, isDxf) {
+  const W = lib.wasmInstance;
+  if (!W || !W.FS || typeof W.dwg_read_file !== 'function') return { dwg: lib.dwg_read_data(bytes, isDxf ? Dwg_File_Type.DXF : Dwg_File_Type.DWG), code: 0 };
+  const name = isDxf ? 'tmp.dxf' : 'tmp.dwg';
+  try {
+    W.FS.writeFile(name, bytes);
+    const r = isDxf ? W.dxf_read_file(name) : W.dwg_read_file(name);
+    if (r.error & Dwg_Error.OUTOFMEM) { try { W.dwg_abandon(r.data); } catch (e) { /* ignore */ } throw memoryError(); }
+    return { dwg: r.data || 0, code: r.error | 0 };
+  } finally {
+    try { if (W.FS.analyzePath(name, false).exists) W.FS.unlink(name); } catch (e) { /* ignore */ }
+  }
+}
 
 function readDb(bytes, fileName) {
+  const refused0 = growRefused;
+  try { return readDbOnce(bytes, fileName); } catch (e) {
+    const mem = isMemoryFailure(e, refused0);
+    // After running out of memory, or any WebAssembly crash (a damaged file can cause one too), LibreDWG's state
+    // cannot be trusted: a new instance is made for the next file (initEngine).
+    if (mem || isRuntimeError(e)) lib = null;
+    if (!mem) throw e;
+    throw e.kind === 'memory' ? e : memoryError(e);
+  }
+}
+function readDbOnce(bytes, fileName) {
+  // a DXF saved with a UTF-8 byte order mark reads as empty in LibreDWG: drop the mark
+  if (bytes.length > 3 && bytes[0] === 0xEF && bytes[1] === 0xBB && bytes[2] === 0xBF) bytes = bytes.subarray(3);
   const isDxf = /\.dxf$/i.test(fileName) || isDxfText(bytes);
   if (isDxf && !isBinaryDxf(bytes)) { try { bytes = stripMTextEmbeddedObjects(bytes); } catch (e) { /* read as is */ } }
-  const dwg = lib.dwg_read_data(bytes, isDxf ? Dwg_File_Type.DXF : Dwg_File_Type.DWG);
+  const { dwg, code } = readRaw(bytes, isDxf);
   if (!dwg) throw new Error('This file could not be read. It may be damaged or not an AutoCAD drawing.');
-  let db, extra, counts = null;
+  let db, extra, counts = null, owned = null;
   try {
     if (!isDxf) try { counts = rawCounts(dwg); } catch (e) { counts = null; }
+    if (!isDxf) try { owned = ownedCounts(dwg); } catch (e) { owned = null; }
     db = lib.convert(dwg);
     extra = readExtra(dwg);
     try { extra.raw = readRawInfo(lib, dwg, db, isDxf); } catch (e) { /* ignore */ }
@@ -450,7 +510,26 @@ function readDb(bytes, fileName) {
   } finally {
     try { lib.dwg_free(dwg); } catch (e) { /* ignore */ }
   }
-  return { db, extra, isDxf, counts };
+  return { db, extra, isDxf, counts, code, owned };
+}
+
+// Entities the file's blocks list (num_owned, AutoCAD 2004 and later) and how many of them LibreDWG could read.
+// In 231 good files the two are equal (or nothing is listed, older versions); a damaged file reads far fewer.
+function ownedCounts(dwgPtr) {
+  const W = lib.wasmInstance;
+  let listed = 0, found = 0;
+  const n = W.dwg_get_num_objects(dwgPtr);
+  for (let i = 0; i < n; i++) {
+    const obj = W.dwg_get_object(dwgPtr, i);
+    if (W.dwg_object_get_dxfname(obj) !== 'BLOCK_HEADER') continue;
+    let no = 0;
+    try { no = lib.dwg_dynapi_entity_value(W.dwg_object_to_object_tio(obj), 'num_owned').data | 0; } catch (e) { no = 0; }
+    if (no <= 0) continue;
+    let k = 0, o = W.get_first_owned_entity(obj);
+    while (o && k < no) { k++; o = W.get_next_owned_entity(obj, o); }
+    listed += no; found += k;
+  }
+  return { listed, found };
 }
 
 // ---------- fallback for DWG files LibreDWG cannot read (some AutoCAD 2007 files read as 0 objects) ----------
@@ -467,6 +546,15 @@ function dwgVersion(bytes) {
   if (!bytes || bytes.length < 6) return null;
   const v = String.fromCharCode(...bytes.subarray(0, 6));
   return DWG_VERSION_NAMES[v] ? v : null;
+}
+// A drawing that opens but is likely incomplete: LibreDWG error codes of 128 and above (classes, sections or pages not
+// found, internal error, invalid file, read error), or fewer than 90% of the entities its blocks list could be read
+// (only measurable for AutoCAD 2004 and later; found 0 means the walk does not work for this file).
+function looksDamaged(read) {
+  if (!read) return false;
+  if ((read.code | 0) >= 128) return true;
+  const o = read.owned;
+  return !!o && o.listed > 0 && o.found > 0 && o.found < o.listed * 0.9;
 }
 function needsConversion(direct, version) {
   if (!version) return false;
@@ -506,6 +594,7 @@ async function runAcadTs(bytes) {
 async function readWithFallback(bytes, fileName, opts) {
   let direct = null, directError = null;
   try { direct = readDb(bytes, fileName); } catch (e) { directError = e; }
+  if (directError && directError.kind === 'memory') throw directError; // converting would need even more memory
   const version = direct && direct.isDxf ? null : dwgVersion(bytes);
   // opts.forceConversion (tests only): convert even a file LibreDWG reads, to measure what the round trip loses
   const force = !!opts.forceConversion && !!version;
@@ -522,7 +611,7 @@ async function readWithFallback(bytes, fileName, opts) {
   let conv = null;
   if (res && res.bytes) {
     say('Opening the converted drawing.');
-    try { conv = readDb(res.bytes, 'converted.dwg'); } catch (e) { convError = e; }
+    try { if (!lib) await initEngine(); conv = readDb(res.bytes, 'converted.dwg'); } catch (e) { convError = e; } // initEngine: LibreDWG was dropped after a crash
   }
   const before = direct && direct.counts && !force ? direct.counts.drawable : 0;
   if (!conv || !conv.counts || conv.counts.drawable <= before) {
@@ -608,6 +697,7 @@ export async function openDrawing(buffer, fileName = 'drawing.dwg', opts = {}) {
   collectStrings(db, strings);
   try { strings.push(...prepareOleFrames(db).strings); } catch (e) { /* not drawn, counted in the notes */ }
   await fonts.ensureFor(strings);
+  await fonts.ensureKeys(baseFontKeys(db, strings));
   if (!isNode) await registerBrowserFonts(); else await registerNodeFonts();
   const drawing = buildDrawing(db, fonts, extra);
   const vsName = (h) => extra.visualStyles.get(String(h).toUpperCase()) || null;
@@ -646,6 +736,9 @@ export async function openDrawing(buffer, fileName = 'drawing.dwg', opts = {}) {
   if (read.converted) {
     doc.converted = read.converted;
     warnings.unshift(`This ${read.convertedLabel} file was converted inside your browser so it could be shown. Nothing was uploaded.`);
+  } else if (looksDamaged(read)) {
+    doc.damaged = true;
+    warnings.unshift('This file looks damaged, part of the drawing may be missing.');
   }
   return doc;
 }
@@ -657,6 +750,17 @@ function isPreR13(b) {
 }
 function isBinaryDxf(b) {
   return String.fromCharCode(...b.subarray(0, Math.min(22, b.length))).startsWith('AutoCAD Binary DXF');
+}
+// Base fonts (bold, serif, mono) the drawing's text uses, chosen exactly as scene.js does (fonts.pick for every text
+// style and every MTEXT inline font change), so only fonts a drawing needs are downloaded.
+function baseFontKeys(db, strings) {
+  const keys = new Set(['sans', fonts.pick('txt', false)]);
+  for (const st of (db.tables.STYLE && db.tables.STYLE.entries) || []) keys.add(fonts.pick(st.font || st.extendedFont, false));
+  for (const s of strings) {
+    if (typeof s !== 'string' || !/\\[fF]/.test(s)) continue;
+    try { for (const para of parseMText(s)) for (const it of para.items) if (it.font) keys.add(fonts.pick(it.font, it.bold)); } catch (e) { /* ignore */ }
+  }
+  return [...keys];
 }
 function isDxfText(b) {
   const head = String.fromCharCode(...b.subarray(0, Math.min(64, b.length)));
@@ -755,26 +859,113 @@ export function renderSheetToCanvas(doc, idx, canvas, o = {}) {
   finally { ctx.restore(); }
 }
 
+// ---------- PNG ----------
+// One canvas can only be so big: iPhone and iPad Safari allow 4096 x 4096 pixels (16.7 million, WebKit bug 234321,
+// raised only in 2024), desktop browsers more. A picture that does not fit is drawn in strips and tiles and written
+// row by row with the project's own PNG encoder (src/util/png.js), so the whole picture is never in memory at once.
+// out: largest picture made (bigger sheets are made at a lower DPI); canvas: largest single canvas;
+// strip: bytes of one strip assembled from several tiles.
+const IOS = !isNode && typeof navigator !== 'undefined' &&
+  (/iPad|iPhone|iPod/.test(navigator.userAgent || '') || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
+const PNG_LIMITS = isNode ? { outSide: 32000, outArea: 300e6, side: 16384, area: 140e6, strip: 256e6 }
+  : IOS ? { outSide: 32000, outArea: 120e6, side: 4096, area: 4096 * 4096, strip: 48e6 }
+    : { outSide: 32000, outArea: 300e6, side: 16384, area: 100e6, strip: 128e6 };
+export const PNG_MEMORY_MESSAGE = 'There is not enough memory in this browser to make a picture this large. Choose a lower sharpness (DPI) and try again.';
+
+function newCanvas(w, h) {
+  if (isNode) return nodeCanvas.createCanvas(w, h);
+  if (typeof OffscreenCanvas !== 'undefined') return new OffscreenCanvas(w, h);
+  const c = document.createElement('canvas'); c.width = w; c.height = h; return c;
+}
+function freeCanvas(c) { try { c.width = 0; c.height = 0; } catch (e) { /* ignore */ } }
+function context2d(c) {
+  const ctx = c && c.getContext('2d');
+  if (!ctx) throw Object.assign(new Error(PNG_MEMORY_MESSAGE), { kind: 'memory' });
+  return ctx;
+}
+
+// o.dpi (default 300). Returns the real DPI used (lower than asked when the sheet is too big for that DPI):
+// node { bytes, dpi, width, height }; browser a Blob with .dpi, .width, .height. The file has a pHYs chunk.
 export async function exportPNG(doc, idx, o = {}) {
   const dpi = o.dpi || 300;
   const [w, h] = sheetSize(doc, idx, o.modelPaper || doc.modelPaper || 'auto');
+  const L = { ...PNG_LIMITS, ...(o.limits || {}) }; // o.limits: tests only
   let k = dpi / 25.4;
-  // canvas limits (browser safe area)
-  const maxSide = 16000, maxArea = 140e6;
-  if (w * k > maxSide) k = maxSide / w; if (h * k > maxSide) k = maxSide / h;
-  if (w * h * k * k > maxArea) k = Math.sqrt(maxArea / (w * h));
+  if (w * k > L.outSide) k = L.outSide / w; if (h * k > L.outSide) k = L.outSide / h;
+  if (w * h * k * k > L.outArea) k = Math.sqrt(L.outArea / (w * h));
   const W = Math.max(1, Math.round(w * k)), Hh = Math.max(1, Math.round(h * k));
-  let canvas;
-  if (isNode) canvas = nodeCanvas.createCanvas(W, Hh);
-  else if (typeof OffscreenCanvas !== 'undefined') canvas = new OffscreenCanvas(W, Hh);
-  else { canvas = document.createElement('canvas'); canvas.width = W; canvas.height = Hh; }
-  { const c2 = canvas.getContext('2d'); c2.fillStyle = '#fff'; c2.fillRect(0, 0, W, Hh); }
-  renderSheetToCanvas(doc, idx, canvas, { ...o, pxPerMM: k, offsetX: 0, offsetY: 0 });
   const realDpi = Math.round(k * 25.4);
-  if (isNode) return { bytes: new Uint8Array(canvas.toBuffer('image/png')), dpi: realDpi, width: W, height: Hh };
-  const blob = canvas.convertToBlob ? await canvas.convertToBlob({ type: 'image/png' }) : await new Promise(r => canvas.toBlob(r, 'image/png'));
-  try { blob.dpi = realDpi; } catch (e) { /* ignore */ }
+  let bytes = null, parts = null;
+  if (W <= L.side && Hh <= L.side && W * Hh <= L.area) {
+    try { bytes = await pngOneCanvas(doc, idx, o, k, W, Hh); } catch (e) {
+      // the browser refused one canvas this big: draw it in small tiles instead
+      if (isNode) throw e;
+      console.warn('PNG: one canvas failed, drawing in tiles', e);
+      L.side = Math.min(L.side, 4096); L.area = Math.min(L.area, 4096 * 4096); L.strip = Math.min(L.strip, 48e6);
+    }
+  }
+  if (!bytes) parts = await pngTiles(doc, idx, o, k, W, Hh, L);
+  if (isNode) return { bytes: bytes || concatBytes(parts), dpi: realDpi, width: W, height: Hh };
+  const blob = new Blob(parts || [bytes], { type: 'image/png' });
+  try { blob.dpi = realDpi; blob.width = W; blob.height = Hh; } catch (e) { /* ignore */ }
   return blob;
+}
+async function pngOneCanvas(doc, idx, o, k, W, H) {
+  const canvas = newCanvas(W, H);
+  try {
+    const c2 = context2d(canvas); c2.fillStyle = '#fff'; c2.fillRect(0, 0, W, H);
+    renderSheetToCanvas(doc, idx, canvas, { ...o, pxPerMM: k, offsetX: 0, offsetY: 0 });
+    let png;
+    if (isNode) png = canvas.toBuffer('image/png');
+    else {
+      const blob = canvas.convertToBlob ? await canvas.convertToBlob({ type: 'image/png' }) : await new Promise(r => canvas.toBlob(r, 'image/png'));
+      if (!blob || !blob.size) throw new Error('canvas gave no picture');
+      png = await blob.arrayBuffer();
+    }
+    return pngWithDpi(new Uint8Array(png), k * 25.4);
+  } finally { if (!isNode) freeCanvas(canvas); }
+}
+async function pngTiles(doc, idx, o, k, W, H, L) {
+  for (let attempt = 0; ; attempt++) {
+    try { return await pngTilesOnce(doc, idx, o, k, W, H, L); } catch (e) {
+      const mem = e && (e.kind === 'memory' || e instanceof RangeError);
+      if (!mem) throw e;
+      if (attempt >= 2) throw Object.assign(new Error(PNG_MEMORY_MESSAGE), { kind: 'memory', cause: e });
+      // smaller pieces use less memory at once
+      L = { ...L, side: Math.max(1024, L.side >> 1), area: Math.max(1 << 20, L.area / 4), strip: Math.max(8e6, L.strip / 4) };
+    }
+  }
+}
+async function pngTilesOnce(doc, idx, o, k, W, H, L) {
+  const cols = Math.ceil(W / L.side), tw = Math.ceil(W / cols);
+  let sh = Math.min(H, L.side, Math.floor(L.area / tw));
+  if (cols > 1) sh = Math.min(sh, Math.floor(L.strip / (W * 4)));
+  sh = Math.max(1, sh);
+  const enc = new PNGEncoder(W, H, { alpha: false, dpi: k * 25.4 });
+  const tile = newCanvas(tw, sh);
+  try {
+    const ctx = context2d(tile);
+    const strip = cols > 1 ? new Uint8Array(W * sh * 4) : null;
+    for (let y0 = 0; y0 < H; y0 += sh) {
+      const hh = Math.min(sh, H - y0);
+      for (let c = 0; c < cols; c++) {
+        const x0 = c * tw, ww = Math.min(tw, W - x0);
+        ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, tw, sh);
+        renderSheetToCanvas(doc, idx, tile, { ...o, pxPerMM: k, offsetX: -x0, offsetY: -y0 });
+        const px = ctx.getImageData(0, 0, ww, hh).data;
+        if (!strip) enc.addRows(px, hh, ww * 4);
+        else for (let r = 0; r < hh; r++) strip.set(px.subarray(r * ww * 4, (r + 1) * ww * 4), (r * W + x0) * 4);
+      }
+      if (strip) enc.addRows(strip, hh, W * 4);
+      await new Promise(r => setTimeout(r, 0)); // let the page update between strips
+    }
+    return enc.finish();
+  } finally { freeCanvas(tile); }
+}
+function concatBytes(parts) {
+  const out = new Uint8Array(parts.reduce((s, p) => s + p.length, 0));
+  let p = 0; for (const a of parts) { out.set(a, p); p += a.length; }
+  return out;
 }
 
 export async function exportPDF(doc, o = {}) {
