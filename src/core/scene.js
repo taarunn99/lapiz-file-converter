@@ -6,7 +6,7 @@ import {
 } from './math3.js';
 import { decodeTextCodes, parseMText, bidiRuns } from './text.js';
 import { evalSpline, interpolateFitSpline } from './spline.js';
-import { buildHatch } from './hatch.js';
+import { buildHatch, hatchGradient } from './hatch.js';
 import { olePrimitive, decodeOle } from './ole.js';
 
 export const LW_TABLE = [0, 5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60, 70, 80, 90, 100, 106, 120, 140, 158, 200, 211];
@@ -1133,14 +1133,13 @@ export function buildDrawing(db, fonts, extra = {}) {
     if (e.solidFill === 1 || h.solid) {
       let color = props.color;
       if (e.gradientFlag === 1 && e.gradientColors && e.gradientColors.length) {
-        const g = e.gradientColors.map(gc => gc.rgb != null ? rgbInt(gc.rgb) : (ACI[gc.colorIndex] || props.color.rgb));
-        out.push({ ...base, t: 'path', d: h.boundary, fill: true, stroke: false, evenodd: true, gradient: { colors: g, angle: e.gradientRotation || 0, oneColor: e.gradientColorFlag === 1, tint: e.colorTint } });
-        return;
+        const gradient = hatchGradient(e, h.loops2d, M, (e.elevation || 0), props.color);
+        if (gradient) { out.push({ ...base, t: 'path', d: h.boundary, holes: h.holes, fill: true, stroke: false, evenodd: true, gradient }); return; }
       }
-      out.push({ ...base, t: 'path', d: h.boundary, fill: true, stroke: false, evenodd: true, color });
+      out.push({ ...base, t: 'path', d: h.boundary, holes: h.holes, fill: true, stroke: false, evenodd: true, color });
       return;
     }
-    out.push({ ...base, t: 'hatch', d: h.boundary, lines: h.lines });
+    out.push({ ...base, t: 'hatch', d: h.boundary, holes: h.holes, lines: h.lines });
   }
 
   // ---------- ACIS ----------

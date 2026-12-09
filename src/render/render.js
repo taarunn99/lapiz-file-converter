@@ -2,6 +2,7 @@
 import { viewTransform, isPlanView, PAPERS, placePlot, PLOT_EDGE_MM } from '../core/sheets.js';
 import { plotColorFallback } from './colorfallback.js';
 import { drawOle, olePoints } from './oleDraw.js';
+import { gradientShading } from './gradient.js';
 
 let solidsMod = null;
 export function setSolidsModule(m) { solidsMod = m; }
@@ -214,14 +215,19 @@ function drawPrims(prims, vt, device, styler, ctx) {
       case 'path': {
         const st = styler(p, scale);
         const ops = opsTo2D(p.d, P);
+        let shading = null;
         if (p.gradient) {
-          const c = p.gradient.colors[0];
-          st.fill = ctx.colorMode === 'mono' ? [0, 0, 0] : ctx.colorMode === 'gray' ? gray(c) : c;
+          const gc = (c) => ctx.colorMode === 'mono' ? [0, 0, 0] : ctx.colorMode === 'gray' ? gray(c) : c;
+          shading = device.gradientFill ? gradientShading(p.gradient, P, gc) : null;
+          st.fill = gc(p.gradient.colors[0]);
         }
         if (p.fill && !p.stroke) st.stroke = null;
         if (!p.fill && !st.stroke) break;
-        if (st.fillStyle && st.fill && !p.gradient) { fillStyled(device, ops, st); if (st.stroke) device.path(ops, { ...st, fill: null }); break; }
-        device.path(ops, st);
+        if (p.holes && p.holes.length) { device.save(); clipHoles(device, p.holes, ops, P); }
+        if (shading) device.gradientFill(ops, st.evenodd, shading, st.alpha);
+        else if (st.fillStyle && st.fill && !p.gradient) { fillStyled(device, ops, st); if (st.stroke) device.path(ops, { ...st, fill: null }); }
+        else device.path(ops, st);
+        if (p.holes && p.holes.length) device.restore();
         break;
       }
       case 'hatch': {
@@ -230,6 +236,7 @@ function drawPrims(prims, vt, device, styler, ctx) {
         if (device.isOutside && device.isOutside(clip)) break; // PDF: boundary outside the viewport, nothing shows
         device.save();
         device.clip(clip, true);
+        clipHoles(device, p.holes, clip, P);
         // group by dash pattern
         const groups = new Map();
         for (const ln of p.lines) {
@@ -255,7 +262,7 @@ function drawPrims(prims, vt, device, styler, ctx) {
           g.ops.push(0, sx, sy, 1, b[0], b[1]);
         }
         for (const g of groups.values()) {
-          device.path(g.ops, { ...st, fill: null, dash: g.dash, phase: 0, cap: g.dash && g.dash.some(v => v === 0) ? 'round' : 'butt', lw: Math.min(st.lw, 0.25), hatch: true });
+          device.path(g.ops, { ...st, fill: null, dash: g.dash, phase: 0, cap: g.dash && g.dash.some(v => v === 0) ? 'round' : 'butt', hatch: true });
         }
         device.restore();
         break;
@@ -355,6 +362,24 @@ function fillStyled(device, ops, st) {
   if (lines.length) device.path(lines, { stroke: st.fill, lw: 0.1, dash: null, fill: null, cap: 'butt', join: 'miter', alpha: st.alpha });
   if (dots.length) device.path(dots, { stroke: null, fill: st.fill, lw: 0, dash: null, cap: 'butt', join: 'miter', alpha: st.alpha, evenodd: false });
   device.restore();
+}
+// Hatch text box loops stay unfilled: clip to the outside of each one (even-odd of a rectangle around both paths).
+function clipHoles(device, holes, ops, P) {
+  if (!holes || !holes.length) return;
+  for (const h of holes) {
+    const ho = opsTo2D(h, P);
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const o of [ops, ho]) {
+      for (let i = 0; i < o.length;) {
+        const n = o[i] === 0 || o[i] === 1 ? 1 : o[i] === 2 ? 3 : 0;
+        for (let k = 0; k < n; k++) { const x = o[i + 1 + 2 * k], y = o[i + 2 + 2 * k]; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+        i += 1 + 2 * n;
+      }
+    }
+    if (!isFinite(x0) || !ho.length) continue;
+    x0 -= 1; y0 -= 1; x1 += 1; y1 += 1;
+    device.clip([0, x0, y0, 1, x1, y0, 1, x1, y1, 1, x0, y1, 3, ...ho], true);
+  }
 }
 function circleOps(c, r) {
   const k = 0.5522847498 * r, [x, y] = c;

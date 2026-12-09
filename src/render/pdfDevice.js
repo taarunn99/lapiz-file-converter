@@ -447,6 +447,59 @@ export class PdfDevice {
     }));
   }
 
+  // Gradient fill of a path (hatch gradients), same arguments as CanvasDevice.gradientFill: a PDF axial (type 2) or
+  // radial (type 3) shading with Extend, or a lattice mesh (type 5) when g.mesh is given, painted with `sh` inside the
+  // path clip, in the gradient's local frame (cm g.m).
+  // Shadings are shared per document; the page gets a /Shading resource name. The tracked graphics state is not changed.
+  gradientFill(ops, evenodd, g, alpha) {
+    if (!ops || !ops.length || !g || !g.stops || !g.stops.length) return;
+    if (this.isOutside && this.isOutside(ops)) return; // nothing of it can show
+    const ctx = this.doc.context;
+    const st = g.stops.slice();
+    if (st[0][0] > 0) st.unshift([0, st[0][1]]);
+    if (st[st.length - 1][0] < 1) st.push([1, st[st.length - 1][1]]);
+    if (st.length < 2) st.push([1, st[0][1]]);
+    const col = (c) => c.map(v => Math.round(Math.max(0, Math.min(255, v))) / 255);
+    const msh = g.mesh;
+    const key = msh ? 'mesh|' + msh.pts.map(n).join(' ') + '|' + msh.rgb.map(c => c.map(v => Math.round(v)).join(',')).join(';')
+      : g.type + '|' + g.coords.map(n).join(' ') + '|' + st.map(s => n(s[0]) + ':' + col(s[1]).map(n).join(',')).join(';');
+    if (!this.shadingCache) this.shadingCache = new Map();
+    let ref = this.shadingCache.get(key);
+    if (!ref && msh) { // lattice-form Gouraud mesh (type 5): 16-bit coordinates over the lattice box, 8-bit RGB
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (let i = 0; i < msh.pts.length; i += 2) { x0 = Math.min(x0, msh.pts[i]); x1 = Math.max(x1, msh.pts[i]); y0 = Math.min(y0, msh.pts[i + 1]); y1 = Math.max(y1, msh.pts[i + 1]); }
+      const nv = msh.pts.length / 2, data = new Uint8Array(nv * 7);
+      const q16 = (v, a, b) => Math.round(Math.max(0, Math.min(1, b > a ? (v - a) / (b - a) : 0)) * 65535);
+      for (let i = 0; i < nv; i++) {
+        const x = q16(msh.pts[2 * i], x0, x1), y = q16(msh.pts[2 * i + 1], y0, y1), c = msh.rgb[i];
+        data.set([x >> 8, x & 255, y >> 8, y & 255, ...c.map(v => Math.round(Math.max(0, Math.min(255, v))))], i * 7);
+      }
+      ref = ctx.register(ctx.flateStream(data, { ShadingType: 5, ColorSpace: 'DeviceRGB', BitsPerCoordinate: 16, BitsPerComponent: 8, VerticesPerRow: msh.cols, Decode: [x0, x1, y0, y1, 0, 1, 0, 1, 0, 1].map(v => +n(v)) }));
+      this.shadingCache.set(key, ref);
+    }
+    if (!ref) {
+      const fns = [];
+      for (let i = 0; i + 1 < st.length; i++) fns.push(ctx.obj({ FunctionType: 2, Domain: [0, 1], C0: col(st[i][1]), C1: col(st[i + 1][1]), N: 1 }));
+      const fn = fns.length === 1 ? fns[0] : ctx.obj({ FunctionType: 3, Domain: [0, 1], Functions: fns, Bounds: st.slice(1, -1).map(s => +n(s[0])), Encode: fns.flatMap(() => [0, 1]) });
+      ref = ctx.register(ctx.obj({ ShadingType: g.type === 'radial' ? 3 : 2, ColorSpace: 'DeviceRGB', Coords: g.coords.map(v => +n(v)), Function: fn, Extend: [true, true] }));
+      this.shadingCache.set(key, ref);
+    }
+    if (this.shPage !== this.page) { this.shPage = this.page; this.shNames = new Map(); }
+    let name = this.shNames.get(ref);
+    if (!name) {
+      const res = this.page.node.normalizedEntries().Resources;
+      let shd = res.lookup(PDFName.of('Shading'));
+      if (!shd) { shd = ctx.obj({}); res.set(PDFName.of('Shading'), shd); }
+      name = shd.uniqueKey('Sh');
+      shd.set(name, ref);
+      this.shNames.set(ref, name);
+    }
+    const parts = ['q', this._ops(ops) + (evenodd ? ' W* n' : ' W n')];
+    if (alpha != null && alpha < 1) parts.push(this._gsName(alpha).toString() + ' gs');
+    parts.push(`${g.m.map(n).join(' ')} cm ${name.toString()} sh Q`);
+    this.buf.push(parts.join('\n'));
+  }
+
   async end() {
     if (this.pending.length) { await Promise.all(this.pending); this.pending = []; }
     const content = this.buf.join('\n');

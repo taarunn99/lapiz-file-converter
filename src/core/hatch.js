@@ -1,16 +1,48 @@
 // HATCH boundary + pattern line generation.
 import { apply, applyDir, Path3, arcToPath } from './math3.js';
 import { nurbsFrom } from './spline.js';
+import { ACI } from './colors.js';
 
 const TAU = Math.PI * 2;
 
-// returns list of loops, each a list of 2D points (OCS), approximated finely for bbox; plus exact Path3 in WCS
+// Boundary path type flags (DXF 92) and hatch styles (DXF 75), as AutoCAD defines them.
+const LOOP_EXTERNAL = 1, LOOP_TEXTBOX = 8, LOOP_OUTERMOST = 16;
+// Which loops take part in the fill for each hatch style: 0 Normal (odd parity, all loops), 1 Outer (external and
+// outermost loops only), 2 Ignore (external loops only). Text box loops are never filled (see buildHatch).
+function fillLoopsFor(paths, style) {
+  const own = paths.filter(bp => !(bp.boundaryPathTypeFlag & LOOP_TEXTBOX));
+  const mask = style === 1 ? (LOOP_EXTERNAL | LOOP_OUTERMOST) : style === 2 ? LOOP_EXTERNAL : 0;
+  if (!mask) return own;
+  const sel = own.filter(bp => bp.boundaryPathTypeFlag & mask);
+  return sel.length ? sel : own; // loops without these flags (other writers): keep all, as before
+}
+
+// returns list of loops, each a list of 2D points (OCS), approximated finely for bbox; plus exact Path3 in WCS.
+// holes: one WCS path per text box loop; the renderer keeps those areas unfilled whatever the island nesting.
 export function buildHatch(e, M, z) {
+  const paths = e.boundaryPaths || [];
+  const fillSet = new Set(fillLoopsFor(paths, e.hatchStyle | 0));
+  const holes = [];
   const loops2d = [];
-  const path = new Path3();
-  for (const bp of e.boundaryPaths || []) {
+  let path = new Path3();
+  for (const bp of paths) {
+    const isText = (bp.boundaryPathTypeFlag & LOOP_TEXTBOX) !== 0;
+    if (!isText && !fillSet.has(bp)) continue;
+    const main = path, mainLoops = loops2d.length;
+    if (isText) path = new Path3();
+    loopTo(bp, path, loops2d, M, z);
+    if (isText) { if (path.d.length) holes.push(path.d); path = main; loops2d.length = mainLoops; }
+  }
+  if (!loops2d.length) return null;
+  const solid = e.solidFill === 1 || /^solid$/i.test(e.patternName || '');
+  const lines = solid ? [] : patternLines(e, loops2d, M, z);
+  return { boundary: path.d, lines, solid, loops2d, holes };
+}
+
+function loopTo(bp, path, loops2d, M, z) {
+  {
     if (bp.vertices) {
-      const vs = bp.vertices; if (vs.length < 2) continue;
+      const vs = bp.vertices; if (vs.length < 2) return;
       const pts = [];
       path.moveTo(apply(M, vs[0].x, vs[0].y, z));
       const n = vs.length;
@@ -31,7 +63,7 @@ export function buildHatch(e, M, z) {
         const s = edgeSegment(ed);
         if (s && s.length >= 2) segs.push(s);
       }
-      if (!segs.length) continue;
+      if (!segs.length) return;
       const chain = chainSegments(segs);
       for (const loop of chain) {
         loop.forEach((p, i) => { const w = apply(M, p[0], p[1], z); if (i === 0) path.moveTo(w); else path.lineTo(w); });
@@ -40,10 +72,6 @@ export function buildHatch(e, M, z) {
       }
     }
   }
-  if (!loops2d.length) return null;
-  const solid = e.solidFill === 1 || /^solid$/i.test(e.patternName || '');
-  const lines = solid ? [] : patternLines(e, loops2d, M, z);
-  return { boundary: path.d, lines, solid, loops2d };
 }
 
 function segTo(path, M, z, a, b, bulge, pts) {
@@ -61,23 +89,25 @@ function segTo(path, M, z, a, b, bulge, pts) {
   for (let i = 1; i < n; i++) { const t = a0 + th * i / n; pts.push([cx + R * Math.cos(t), cy + R * Math.sin(t)]); }
 }
 
+// Arc and ellipse edge angles: LibreDWG gives radians for both sources (DWG stores radians; its DXF reader converts
+// groups 50/51 from degrees). Clockwise edges (isCCW 0, libredwg-web gives a number 0/1) are stored as 2*PI - angle,
+// so values up to 4*PI are normal. Ellipse edge angles are real angles, turned into ellipse parameters below.
 function edgeSegment(ed) {
+  const ccw = !(ed.isCCW === false || ed.isCCW === 0);
   switch (ed.type) {
     case 1: return [[ed.start.x, ed.start.y], [ed.end.x, ed.end.y]];
     case 2: {
       let s = ed.startAngle, t = ed.endAngle;
-      if (Math.abs(s) > TAU * 1.01 || Math.abs(t) > TAU * 1.01) { s = s * Math.PI / 180; t = t * Math.PI / 180; }
-      if (ed.isCCW === false) { const s2 = TAU - t, t2 = TAU - s; s = s2; t = t2; }
+      if (!ccw) { const s2 = TAU - t, t2 = TAU - s; s = s2; t = t2; }
       while (t <= s) t += TAU;
       const n = Math.max(4, Math.ceil((t - s) / (Math.PI / 90)));
       const out = []; for (let i = 0; i <= n; i++) { const a = s + (t - s) * i / n; out.push([ed.center.x + ed.radius * Math.cos(a), ed.center.y + ed.radius * Math.sin(a)]); }
-      if (ed.isCCW === false) out.reverse();
+      if (!ccw) out.reverse();
       return out;
     }
     case 3: {
       let s = ed.startAngle, t = ed.endAngle;
-      if (Math.abs(s) > TAU * 1.01 || Math.abs(t) > TAU * 1.01) { s = s * Math.PI / 180; t = t * Math.PI / 180; }
-      if (ed.isCCW === false) { const s2 = TAU - t, t2 = TAU - s; s = s2; t = t2; }
+      if (!ccw) { const s2 = TAU - t, t2 = TAU - s; s = s2; t = t2; }
       while (t <= s) t += TAU;
       const mx = ed.end.x, my = ed.end.y, ratio = ed.lengthOfMinorAxis;
       const R = Math.hypot(mx, my); const ux = mx, uy = my, vx = -my * ratio, vy = mx * ratio;
@@ -88,7 +118,7 @@ function edgeSegment(ed) {
       if (Math.abs((t - s) - TAU) < 1e-9) pt = ps + TAU;
       const n = Math.max(8, Math.ceil((pt - ps) / (Math.PI / 90)));
       const out = []; for (let i = 0; i <= n; i++) { const a = ps + (pt - ps) * i / n; out.push([ed.center.x + ux * Math.cos(a) + vx * Math.sin(a), ed.center.y + uy * Math.cos(a) + vy * Math.sin(a)]); }
-      if (ed.isCCW === false) out.reverse();
+      if (!ccw) out.reverse();
       return out;
     }
     case 4: {
@@ -150,8 +180,7 @@ function patternLines(e, loops, M, z) {
   const out = [];
   let budget = 200000;
   for (const d of defs) {
-    let ang = d.angle || 0;
-    if (Math.abs(ang) > TAU * 1.01) ang = ang * Math.PI / 180;
+    const ang = d.angle || 0; // radians for DWG and DXF input (LibreDWG converts DXF group 53)
     const dir = [Math.cos(ang), Math.sin(ang)], nrm = [-dir[1], dir[0]];
     const base = [d.base.x, d.base.y], off = [d.offset.x, d.offset.y];
     const spacing = off[0] * nrm[0] + off[1] * nrm[1];
@@ -205,4 +234,60 @@ function intersectLine(loops, q, dir) {
   }
   ts.sort((x, y) => x - y);
   return ts;
+}
+
+// ---- gradient fill ----
+// Returns { name, colors:[c1,c2], shift, o, u, w, a, b, d } or null. The gradient is shaded in a frame made of the
+// fill loops' extent along the gradient angle (u) and across it (w, to the left of u), about the middle of that
+// extent, in OCS (a, b = half extents along u and w; d = half diagonal of the OCS bounding box). o is the frame
+// centre and u, w the WCS images of one OCS unit along each axis. One colour gradients blend colour 1 with the same
+// colour at the hatch's luminance (tint) value: 0 black, 1 white.
+export function hatchGradient(e, loops2d, M, z, fallback) {
+  const cols = (e.gradientColors || []).map(gc => gradColor(gc, fallback));
+  if (!cols.length) return null;
+  const c1 = cols[0];
+  const c2 = e.gradientColorFlag === 1 || !cols[1] ? withLuminance(c1, e.colorTint) : cols[1];
+  const th = e.gradientRotation || 0, cs = Math.cos(th), sn = Math.sin(th);
+  let u0 = Infinity, u1 = -Infinity, w0 = Infinity, w1 = -Infinity, x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (const l of loops2d) for (const p of l) {
+    const u = p[0] * cs + p[1] * sn, w = -p[0] * sn + p[1] * cs;
+    if (u < u0) u0 = u; if (u > u1) u1 = u; if (w < w0) w0 = w; if (w > w1) w1 = w;
+    if (p[0] < x0) x0 = p[0]; if (p[0] > x1) x1 = p[0]; if (p[1] < y0) y0 = p[1]; if (p[1] > y1) y1 = p[1];
+  }
+  const a = (u1 - u0) / 2, b = (w1 - w0) / 2;
+  const base = { name: 'LINEAR', colors: [c1, c2] };
+  if (!(a > 1e-9 && b > 1e-9 && isFinite(a) && isFinite(b))) return base;
+  const mu = (u0 + u1) / 2, mw = (w0 + w1) / 2;
+  return {
+    ...base, name: String(e.gradientName || 'LINEAR').trim().toUpperCase(),
+    shift: Math.max(0, Math.min(1, e.gradientDefinition || 0)),
+    o: apply(M, mu * cs - mw * sn, mu * sn + mw * cs, z), u: applyDir(M, cs, sn, 0), w: applyDir(M, -sn, cs, 0),
+    a, b, d: Math.hypot((x1 - x0) / 2, (y1 - y0) / 2),
+  };
+}
+
+// DWG gradient colours carry the CMC method byte (0xC2 true colour, 0xC3 ACI, 0xC0/0xC1 by layer/block); DXF gives the
+// plain 24-bit value of group 421. ACI 7 plots black on paper.
+function gradColor(gc, fallback) {
+  const fb = () => (fallback && fallback.aci === 7 ? [0, 0, 0] : (fallback && fallback.rgb) || [0, 0, 0]);
+  const aci = (i) => (i === 7 ? [0, 0, 0] : ACI[i] || fb());
+  const v = gc && gc.rgb;
+  if (typeof v === 'number') {
+    const m = (v >>> 24) & 255;
+    if (m === 0xC3) return aci(v & 255);
+    if (m === 0xC0 || m === 0xC1) return fb();
+    return [(v >> 16) & 255, (v >> 8) & 255, v & 255];
+  }
+  if (gc && gc.colorIndex > 0 && gc.colorIndex < 256) return aci(gc.colorIndex);
+  return fb();
+}
+
+// same hue and saturation (HSL), lightness = L
+function withLuminance(c, L) {
+  L = Math.max(0, Math.min(1, L == null ? 1 : L));
+  const r = c[0] / 255, g = c[1] / 255, b = c[2] / 255;
+  const mx = Math.max(r, g, b), mn = Math.min(r, g, b), dd = mx - mn, l0 = (mx + mn) / 2;
+  const S = dd === 0 ? 0 : dd / (1 - Math.abs(2 * l0 - 1));
+  const C = (1 - Math.abs(2 * L - 1)) * S, m = L - C / 2;
+  return [r, g, b].map(v => Math.round((m + C * (dd > 0 ? (v - mn) / dd : 0)) * 255));
 }

@@ -72,5 +72,23 @@ export class CanvasDevice {
     ctx.drawImage(c, 0, -img.h);
     ctx.restore();
   }
+  // Gradient fill of a path (hatch gradients). g (see render/gradient.js): m = [a,b,c,d,e,f] maps the gradient's local
+  // frame to paper mm; type 'axial' (coords x0,y0,x1,y1) or 'radial' (x0,y0,r0,x1,y1,r1) in local units; stops =
+  // [[offset 0..1, [r,g,b]], ...]; ext = local rectangle [x0,y0,x1,y1] covering the path. Colours extend past the ends.
+  gradientFill(ops, evenodd, g, alpha) {
+    const ctx = this.ctx;
+    ctx.save();
+    this._path(ops);
+    ctx.clip(evenodd ? 'evenodd' : 'nonzero');
+    ctx.transform(g.m[0], g.m[1], g.m[2], g.m[3], g.m[4], g.m[5]);
+    const c = g.coords;
+    const gr = g.type === 'radial' ? ctx.createRadialGradient(c[0], c[1], c[2], c[3], c[4], c[5]) : ctx.createLinearGradient(c[0], c[1], c[2], c[3]);
+    for (const [o, rgb] of g.stops) gr.addColorStop(Math.max(0, Math.min(1, o)), `rgb(${Math.round(rgb[0])},${Math.round(rgb[1])},${Math.round(rgb[2])})`);
+    ctx.fillStyle = gr;
+    if (alpha != null && alpha < 1) ctx.globalAlpha = alpha;
+    const e = g.ext;
+    ctx.fillRect(e[0], e[1], e[2] - e[0], e[3] - e[1]);
+    ctx.restore();
+  }
   end() { this.ctx.setTransform(1, 0, 0, 1, 0, 0); }
 }
