@@ -64,7 +64,7 @@ export function buildDrawing(db, fonts, extra = {}) {
     let color;
     if (e.color != null && e.color !== undefined && typeof e.color === 'number' && (e.colorIndex == null || e.colorIndex === 256 || e.colorIndex === 257 || e.colorIndex < 0 || e.colorIndex > 0)) {
       // true color set on entity
-      color = e.colorIndex === 0 ? ctx.byBlock.color : { rgb: rgbInt(e.color), aci: (e.colorIndex > 0 && e.colorIndex < 256) ? e.colorIndex : null };
+      color = e.colorIndex === 0 ? ctx.byBlock.color : { rgb: rgbInt(e.color), aci: (e.colorIndex > 0 && e.colorIndex < 256) ? e.colorIndex : null, tc: true };
     } else if (e.colorIndex === 0) color = ctx.byBlock.color;
     else if (e.colorIndex == null || e.colorIndex === 256 || e.colorIndex === 257) color = layerColor(L);
     else color = { rgb: ACI[e.colorIndex] || ACI[7], aci: e.colorIndex };

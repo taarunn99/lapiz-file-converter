@@ -77,9 +77,10 @@ function makeStyler(drawing, opts, dashScaleMM) {
   const LT = drawing.LTSCALE || 1;
   const pc = opts.plotColor || plotColorFallback;
   return (p, scaleMM) => {
-    const col = pc(p.color, opts.colorMode, opts.ctb);
+    const col = pc(p.color, opts.colorMode, opts.ctb, p);
     let lw = p.lw == null ? lwDefault : p.lw;
-    if (opts.ctb && opts.plotLineweight) { const l = opts.plotLineweight(p.color, opts.colorMode, opts.ctb); if (l != null) lw = l; }
+    if (opts.ctb && opts.plotLineweight) { const l = opts.plotLineweight(p.color, opts.colorMode, opts.ctb, p); if (l != null) lw = l; }
+    if (opts.plotLineweights === false) lw = 0; // page setup does not plot lineweights: thinnest line
     let dash = null;
     if (p.dash && opts.linetypes !== false) {
       const f = LT * dashScaleMM;
@@ -101,6 +102,7 @@ function makeStyler(drawing, opts, dashScaleMM) {
     const style = { stroke: p.stroke === false ? null : col, lw, dash, phase: 0, cap: dash && dash.some(v => v === 0) ? 'round' : 'butt', join: 'round', fill: null, evenodd: p.evenodd !== false, alpha: p.tr ? 1 - p.tr : 1 };
     if (p.widthW) { style.lw = Math.max(p.widthW * scaleMM, lw); style.cap = 'butt'; style.join = 'miter'; }
     if (p.fill) style.fill = col;
+    if (p.fill && opts.ctb && opts.plotFillStyle) { const f = opts.plotFillStyle(p.color, opts.ctb, p); if (f && f !== 'solid') style.fillStyle = f; }
     return style;
   };
 }
@@ -122,6 +124,7 @@ function drawPrims(prims, vt, device, styler, ctx) {
         }
         if (p.fill && !p.stroke) st.stroke = null;
         if (!p.fill && !st.stroke) break;
+        if (st.fillStyle && st.fill && !p.gradient) { fillStyled(device, ops, st); if (st.stroke) device.path(ops, { ...st, fill: null }); break; }
         device.path(ops, st);
         break;
       }
@@ -208,6 +211,46 @@ function drawPrims(prims, vt, device, styler, ctx) {
 }
 
 function gray(c) { const l = Math.round(0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]); return [l, l, l]; }
+// Plot style fill styles (fillPatterns.ctb): solids, solid hatches and other filled areas plot with a line or
+// dot pattern (1 mm on paper) instead of solid ink.
+function fillStyled(device, ops, st) {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (let i = 0; i < ops.length;) {
+    const op = ops[i], n = op === 0 || op === 1 ? 1 : op === 2 ? 3 : 0;
+    for (let k = 0; k < n; k++) { const x = ops[i + 1 + 2 * k], y = ops[i + 2 + 2 * k]; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+    i += 1 + 2 * n;
+  }
+  if (!(x1 > x0) && !(y1 > y0)) return;
+  const f = st.fillStyle;
+  let s = 1;
+  while (((x1 - x0) / s + 1) * ((y1 - y0) / s + 1) > 200000) s *= 2;
+  const lines = [], dots = [];
+  const family = (deg) => {
+    const a = deg * Math.PI / 180, dx = Math.cos(a), dy = Math.sin(a), nx = -dy, ny = dx;
+    const cs = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    const dn = cs.map(c => c[0] * nx + c[1] * ny), dt = cs.map(c => c[0] * dx + c[1] * dy);
+    const t0 = Math.min(...dt), t1 = Math.max(...dt);
+    for (let d = Math.ceil(Math.min(...dn) / s) * s; d <= Math.max(...dn); d += s) lines.push(0, nx * d + dx * t0, ny * d + dy * t0, 1, nx * d + dx * t1, ny * d + dy * t1);
+  };
+  const squares = (size, every) => {
+    for (let i = Math.floor(x0 / s); i * s <= x1; i++) for (let j = Math.floor(y0 / s); j * s <= y1; j++) {
+      if (every && ((i + j) & 1)) continue;
+      const x = i * s, y = j * s;
+      dots.push(0, x, y, 1, x + size, y, 1, x + size, y + size, 1, x, y + size, 3);
+    }
+  };
+  if (f === 'horizontal' || f === 'crosshatch') family(0);
+  if (f === 'vertical' || f === 'crosshatch') family(90);
+  if (f === 'slantright' || f === 'diamonds') family(45);
+  if (f === 'slantleft' || f === 'diamonds') family(135);
+  if (f === 'checkerboard') squares(s, true);
+  if (f === 'squaredots') squares(s / 4, false);
+  device.save();
+  device.clip(ops, st.evenodd);
+  if (lines.length) device.path(lines, { stroke: st.fill, lw: 0.1, dash: null, fill: null, cap: 'butt', join: 'miter', alpha: st.alpha });
+  if (dots.length) device.path(dots, { stroke: null, fill: st.fill, lw: 0, dash: null, cap: 'butt', join: 'miter', alpha: st.alpha, evenodd: false });
+  device.restore();
+}
 function circleOps(c, r) {
   const k = 0.5522847498 * r, [x, y] = c;
   return [0, x + r, y, 2, x + r, y + k, x + k, y + r, x, y + r, 2, x - k, y + r, x - r, y + k, x - r, y, 2, x - r, y - k, x - k, y - r, x, y - r, 2, x + k, y - r, x + r, y - k, x + r, y, 3];
@@ -294,8 +337,8 @@ export function renderSheet(drawing, sheet, device, opts = {}) {
         const r = it.clipRect;
         const col = { rgb: L ? (L.colorIndex === 256 ? [0, 0, 0] : null) : null, aci: ve.colorIndex > 0 && ve.colorIndex < 256 ? ve.colorIndex : (L ? Math.abs(L.colorIndex) : 7) };
         const pc = opts.plotColor || plotColorFallback;
-        const rgb = pc({ rgb: col.rgb || [0, 0, 0], aci: col.aci }, opts.colorMode, opts.ctb);
-        if (!it.vp.clipHandle) device.path([0, r[0], r[1], 1, r[2], r[1], 1, r[2], r[3], 1, r[0], r[3], 3], { stroke: rgb, lw: drawing.lwDefault || 0.25, dash: null, fill: null, cap: 'butt', join: 'miter', alpha: 1 });
+        const rgb = pc({ rgb: col.rgb || [0, 0, 0], aci: col.aci }, opts.colorMode, opts.ctb, { layers: [ve.layer || '0'], handle: ve.handle });
+        if (!it.vp.clipHandle) device.path([0, r[0], r[1], 1, r[2], r[1], 1, r[2], r[3], 1, r[0], r[3], 3], { stroke: rgb, lw: opts.plotLineweights === false ? 0 : (drawing.lwDefault || 0.25), dash: null, fill: null, cap: 'butt', join: 'miter', alpha: 1 });
       }
     }
   }

@@ -75,15 +75,34 @@ export function parseCTB(arrayBuffer) {
   };
 }
 
-// Mapper for well-known plot style tables shipped with AutoCAD.
-export function standardCtb(name) {
+// Mapper for the plot style tables AutoCAD ships (their content is fixed, so the file is not needed).
+// Returns null for other (custom) tables. map(aci, prim) gives { rgb, lw, screen, gray } or null (object's own).
+// Named tables (.stb) map by the plot style name of the object: styleOf(prim) -> lower case name ('normal' when
+// unknown). The "Normal" style always plots the object as it is.
+const OBJ = () => null;
+const MONO = { rgb: [0, 0, 0], lw: null, screen: 100 };
+const GRAY = { rgb: null, lw: null, screen: 100, gray: true };
+// fillPatterns.ctb: colours 1 to 9 use the first 9 fill styles, colour and lineweight stay the object's own.
+const FILL_STYLES = [null, 'solid', 'checkerboard', 'crosshatch', 'diamonds', 'horizontal', 'slantleft', 'slantright', 'squaredots', 'vertical'];
+export function standardCtb(name, styleOf) {
   const nm = String(name || '').toLowerCase().trim();
-  if (!nm || nm === 'none' || nm === 'acad.ctb' || nm === 'acad.stb' || nm === 'default.ctb' || nm === 'default.stb') return { kind: 'object', map: () => null };
-  if (nm === 'monochrome.ctb' || nm === 'monochrome.stb') return { kind: 'mono', map: () => ({ rgb: [0, 0, 0], lw: null, screen: 100 }) };
-  if (nm === 'grayscale.ctb' || nm === 'grayscale.stb') return { kind: 'gray', map: () => ({ rgb: null, lw: null, screen: 100, gray: true }) };
-  const m = /^screening\s*(\d+)%\.(ctb|stb)$/.exec(nm);
-  if (m) { const s = +m[1]; return { kind: 'screen', map: () => ({ rgb: null, lw: null, screen: s }) }; }
-  if (/fill patterns\.ctb/.test(nm)) return { kind: 'object', map: () => null };
+  if (!nm || nm === 'none') return { kind: 'object', map: OBJ };
+  // colour-dependent tables (.ctb), mapped by AutoCAD colour number
+  if (nm === 'acad.ctb' || nm === 'acadlt.ctb' || nm === 'default.ctb' || nm === 'dwf virtual pens.ctb') return { kind: 'object', map: OBJ };
+  if (nm === 'monochrome.ctb') return { kind: 'mono', map: () => MONO };
+  if (nm === 'grayscale.ctb') return { kind: 'gray', map: () => GRAY };
+  const m = /^screening\s*(\d+)%\.ctb$/.exec(nm);
+  if (m) { const e = { rgb: null, lw: null, screen: +m[1] }; return { kind: 'screen', map: () => e }; }
+  if (nm === 'fillpatterns.ctb' || nm === 'fill patterns.ctb') {
+    const fills = FILL_STYLES.map(f => (f ? { rgb: null, lw: null, screen: 100, fill: f } : null));
+    return { kind: 'fill', map: (aci) => fills[aci] || null };
+  }
+  // named tables (.stb)
+  if (nm === 'acad.stb' || nm === 'acadlt.stb') return { kind: 'object', named: true, map: OBJ };
+  if (nm === 'monochrome.stb') {
+    const styles = { 'style 1': MONO };
+    return { kind: 'named', named: true, map: (aci, p) => styles[styleOf && p ? styleOf(p) : 'normal'] || null };
+  }
   return null; // unknown (custom) table: caller decides
 }
 
@@ -96,9 +115,11 @@ function applyScreen(c, screen) {
 }
 function gray(c) { const l = Math.round(luminance(c)); return [l, l, l]; }
 
-// Final colour for a primitive colour {rgb:[r,g,b], aci, bg}.
+// Final colour for a primitive colour {rgb:[r,g,b], aci, bg, tc}. p: the primitive (named plot styles need it).
 // mode: 'color' | 'mono' | 'gray' | 'auto' (use ctbMap if given, else color)
-export function plotColor(color, mode, ctbMap) {
+// A colour-dependent table maps AutoCAD colour numbers only: true colours (tc, or no colour number) plot as they
+// are, like in AutoCAD. Named tables apply to every object.
+export function plotColor(color, mode, ctbMap, p) {
   if (!color) return [0, 0, 0];
   if (color.bg) return WHITE;
   let rgb = color.rgb || [0, 0, 0];
@@ -106,7 +127,8 @@ export function plotColor(color, mode, ctbMap) {
   if (mode === 'mono') return [0, 0, 0];
   if (mode === 'gray') { const c = isWhiteAci ? [0, 0, 0] : rgb; return gray(c); }
   if (mode === 'auto' && ctbMap) {
-    const e = ctbMap.map(color.aci != null ? color.aci : nearestAci(rgb));
+    const trueColor = !!color.tc || color.aci == null;
+    const e = trueColor && !ctbMap.named ? null : ctbMap.map(color.aci != null ? color.aci : nearestAci(rgb), p);
     if (e) {
       let c = e.rgb ? e.rgb : (isWhiteAci ? [0, 0, 0] : rgb);
       if (e.gray) c = gray(c);
@@ -117,11 +139,19 @@ export function plotColor(color, mode, ctbMap) {
   return rgb.slice();
 }
 
-// lineweight override from the plot style (mm) or null to keep the object lineweight
-export function plotLineweight(color, mode, ctbMap) {
-  if (mode !== 'auto' || !ctbMap || !color) return null;
-  const e = ctbMap.map(color.aci != null ? color.aci : nearestAci(color.rgb || [0, 0, 0]));
+// lineweight override from the plot style (mm) or null to keep the object lineweight. Lineweights follow the
+// plot style table whatever colours the user picked. True colours use the nearest colour number.
+export function plotLineweight(color, mode, ctbMap, p) {
+  if (!ctbMap || !color || color.bg) return null;
+  const e = ctbMap.map(color.aci != null ? color.aci : nearestAci(color.rgb || [0, 0, 0]), p);
   return e && e.lw != null ? e.lw : null;
+}
+
+// fill style of a filled area from the plot style ('checkerboard', 'slantright'...) or null
+export function plotFillStyle(color, ctbMap, p) {
+  if (!ctbMap || !color || color.bg) return null;
+  const e = ctbMap.map(color.aci != null ? color.aci : nearestAci(color.rgb || [0, 0, 0]), p);
+  return e && e.fill ? e.fill : null;
 }
 
 const nearCache = new Map();

@@ -89,10 +89,30 @@ async function handleFiles(files) {
     toast((bad.length === 1 ? names + ' is not an AutoCAD drawing' : names + ' are not AutoCAD drawings') +
       '. Choose a file that ends in .dwg or .dxf.', true);
   }
-  for (const f of ok) {
-    const bytes = await f.arrayBuffer();
-    openDoc(f.name, bytes, true);
-  }
+  // Read every dropped file first, then open them: a drawing then finds its linked (xref) files among
+  // the files dropped with it, whatever order the browser reads them in.
+  const read = await Promise.all(ok.map(async f => ({ name: f.name, bytes: await f.arrayBuffer() })));
+  for (const f of read) openDoc(f.name, f.bytes, true);
+  for (const d of docs) offerReopen(d);
+}
+
+// A drawing opened earlier is missing linked files that have now been added: offer to open it again with them.
+const fileKey = (n) => String(n).replace(/\.(dwg|dxf)$/i, '').trim().toLowerCase();
+function offerReopen(rec) {
+  const missing = rec.doc && rec.doc.missingXrefFiles;
+  if (!missing || !missing.length || $('.reopen-note', rec.el)) return;
+  const used = rec.siblingKeys || new Set();
+  const added = missing.filter(m => !used.has(fileKey(m)) && docs.some(d => d !== rec && fileKey(d.name) === fileKey(m)));
+  if (!added.length) return;
+  const note = document.createElement('div');
+  note.className = 'empty-note reopen-note'; note.setAttribute('role', 'status');
+  note.innerHTML = icon('info') + '<div><strong></strong><span></span> <button class="btn small" type="button"></button></div>';
+  $('strong', note).textContent = added.length === 1 ? 'A linked file for this drawing was added' : 'Linked files for this drawing were added';
+  $('span', note).textContent = added.join(', ') + (added.length === 1 ? ' belongs to this drawing.' : ' belong to this drawing.') + ' Open the drawing again to include ' + (added.length === 1 ? 'it.' : 'them.');
+  $('button', note).textContent = added.length === 1 ? 'Open again with it' : 'Open again with them';
+  $('button', note).onclick = () => { closeDoc(rec); openDoc(rec.name, rec.bytes, false); };
+  const w = $('.warnings', rec.el);
+  w.parentNode.insertBefore(note, w);
 }
 
 // ---------- documents ----------
@@ -165,6 +185,7 @@ async function load(rec) {
     await paint();
     const t0 = performance.now();
     const siblings = docs.filter(d => d !== rec && d.bytes).map(d => ({ name: d.name, bytes: d.bytes }));
+    rec.siblingKeys = new Set(siblings.map(d => fileKey(d.name)));
     const onProgress = (msg) => { if (msg) progress.textContent = String(msg); };
     rec.doc = await engine.openDrawing(rec.bytes.slice(0), rec.name, { siblings, onProgress });
     console.info('opened', rec.name, Math.round(performance.now() - t0) + ' ms');
@@ -251,7 +272,9 @@ function setupViewer(rec) {
     $('.wcount', box).textContent = String(w.length);
     const ul = $('.wlist', box); ul.innerHTML = '';
     for (const m of w.slice(0, 200)) { const li = document.createElement('li'); li.textContent = m; ul.appendChild(li); }
+    if (doc.missingXrefFiles && doc.missingXrefFiles.length) box.open = true; // parts are missing: show the notes
   }
+  offerReopen(rec);
   // viewer
   const canvas = $('.view2d', el);
   rec.viewer = new SheetViewer(canvas, {

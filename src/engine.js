@@ -8,6 +8,8 @@ import { renderSheet, sheetGeometry, setSolidsModule } from './render/render.js'
 import { CanvasDevice, fontFamily } from './render/canvasDevice.js';
 import { plotColorFallback } from './render/colorfallback.js';
 import { repairConvertedDb } from './convert/repair.js';
+import { readRawInfo } from './core/rawinfo.js';
+import { countSkipped, skippedNotes, plotStyleNote } from './core/notes.js';
 
 const isNode = typeof window === 'undefined';
 const nodeImport = (m) => import(/* @vite-ignore */ m);
@@ -362,6 +364,7 @@ function readDb(bytes, fileName) {
     if (!isDxf) try { counts = rawCounts(dwg); } catch (e) { counts = null; }
     db = lib.convert(dwg);
     extra = readExtra(dwg);
+    try { extra.raw = readRawInfo(lib, dwg, db, isDxf); } catch (e) { /* ignore */ }
     try { const more = readExtraInserts(dwg, db); if (more.length) db.entities.push(...more); } catch (e) { /* ignore */ }
     try { const more = readLegacyExtras(dwg, db, !isDxf && isPreR13(bytes), isDxf); if (more.length) db.entities.push(...more); } catch (e) { /* ignore */ }
     if (isDxf) { try { applyDxfFixes(db, scanDxfFixes(bytes)); } catch (e) { /* ignore */ } }
@@ -457,14 +460,17 @@ async function readWithFallback(bytes, fileName, opts) {
   return conv;
 }
 
+// File name of an xref path or of a dropped file, without folder and .dwg/.dxf, lower case.
+function xrefFileKey(p) { return String(p || '').split(/[\\/]/).pop().replace(/\.(dwg|dxf)$/i, '').trim().toLowerCase(); }
 // Bind external references (xrefs) from sibling files dropped together, like AutoCAD does when the files are present.
 function bindXrefs(db, siblings, depth = 0) {
   const bound = [];
   if (!siblings || !siblings.length || depth > 3) return bound;
-  const byName = new Map(siblings.map(f => [String(f.name).replace(/\.(dwg|dxf)$/i, '').toLowerCase(), f]));
+  const byName = new Map(siblings.map(f => [xrefFileKey(f.name), f]));
   const xrefBlocks = db.tables.BLOCK_RECORD.entries.filter(b => (b.flags & 4) || (b.flags & 8));
   for (const xb of xrefBlocks) {
-    const f = byName.get(String(xb.name).toLowerCase());
+    // AutoCAD finds the file by the xref path's file name (any folder), then by the xref name
+    const f = (xb.xrefPath && byName.get(xrefFileKey(xb.xrefPath))) || byName.get(String(xb.name).toLowerCase());
     if (!f) continue;
     let sub;
     try { sub = readDb(new Uint8Array(f.bytes), f.name).db; } catch (e) { continue; }
@@ -499,7 +505,7 @@ function bindXrefs(db, siblings, depth = 0) {
     }
     xb.entities = ms ? entsOf(ms).map(fix) : [];
     xb.flags &= ~12;
-    bound.push(xb.name);
+    if (!bound.includes(f.name)) bound.push(f.name);
   }
   return bound;
 }
@@ -538,11 +544,25 @@ export async function openDrawing(buffer, fileName = 'drawing.dwg', opts = {}) {
     const g = geometry(doc, s.index, 'auto');
     s.widthMM = g.widthMM; s.heightMM = g.heightMM;
   }
-  const xrefs = db.tables.BLOCK_RECORD.entries.filter(b => (b.flags & 4) || (b.flags & 8)).map(b => b.name);
-  if (boundXrefs.length) warnings.unshift(`Included ${boundXrefs.length} linked drawing(s) from the files you opened together: ${boundXrefs.join(', ')}.`);
-  if (xrefs.length) warnings.unshift(`This drawing links to ${xrefs.length} other drawing file(s) (external references): ${xrefs.slice(0, 8).join(', ')}${xrefs.length > 8 ? '...' : ''}. Their content is not inside this file. To include them, open those .dwg files together with this one (select or drop them all at once).`);
+  const xrefBlocks = db.tables.BLOCK_RECORD.entries.filter(b => (b.flags & 4) || (b.flags & 8));
+  const xrefs = xrefBlocks.map(b => b.name);
+  // name the files to look for (the xref path's file name with its extension), not the xref names
+  const xrefFiles = [...new Set(xrefBlocks.map(b => { const n = (b.xrefPath && String(b.xrefPath).split(/[\\/]/).pop().trim()) || String(b.name); return /\.(dwg|dxf)$/i.test(n) ? n : n + '.dwg'; }))];
+  if (boundXrefs.length) warnings.unshift(`Added ${boundXrefs.length} linked ${boundXrefs.length === 1 ? 'file' : 'files'} that you opened together with this drawing: ${boundXrefs.join(', ')}.`);
+  if (xrefs.length) {
+    const k = xrefFiles.length, one = k === 1;
+    const list = xrefFiles.slice(0, 8).join(', ') + (k > 8 ? ` and ${k - 8} more` : '');
+    warnings.unshift(`Part of this drawing is stored in ${k} other ${one ? 'file that was' : 'files that were'} not included: ${list}. Walls and other parts drawn in ${one ? 'that file are' : 'those files are'} missing. Ask the sender for ${one ? 'this file, then drop it' : 'these files, then drop them'} here together with this drawing.`);
+  }
   doc.xrefs = xrefs;
-  if (missingImages) warnings.unshift(`${missingImages} attached image(s) are stored outside the DWG file and are shown as frames.`);
+  doc.missingXrefFiles = xrefFiles; // file names the UI can match against files dropped later
+  // content that cannot be shown, one line per kind; then the print colour table note
+  let skipped = null;
+  try { skipped = countSkipped(drawing, sheets, extra.raw); } catch (e) { skipped = null; }
+  if (skipped) { skipped.image = Math.max(skipped.image, missingImages); warnings.push(...skippedNotes(skipped)); }
+  else if (missingImages) warnings.unshift(`${missingImages} attached image(s) are stored outside the DWG file and are shown as frames.`);
+  try { const n = plotStyleNote(sheets, !!doc.customCtb, (nm) => !!(ctbMod && ctbMod.standardCtb && ctbMod.standardCtb(nm))); if (n) warnings.push(n); } catch (e) { /* ignore */ }
+  doc.plotStyleOf = namedStyleResolver(extra.raw);
   if (read.converted) {
     doc.converted = read.converted;
     warnings.unshift(`This ${read.convertedLabel} file was converted inside your browser so it could be shown. Nothing was uploaded.`);
@@ -578,11 +598,32 @@ function hasSolids(db) {
   return false;
 }
 
+// Page setup of a sheet: "Plot with plot styles" (flag 32) and "Plot object lineweights" (flag 128; always on with
+// plot styles). Files without plot settings plot with both, as new AutoCAD layouts do.
+function plotFlags(sheet) {
+  const ps = sheet.layout && sheet.layout.plotSettings;
+  const f = ps && typeof ps.layoutFlag === 'number' ? ps.layoutFlag : null;
+  return { styles: f == null || !!(f & 32), lineweights: f == null || !!(f & 160) };
+}
+// Plot style table of a sheet ("As set for printing"), also used for its lineweights in the other colour modes.
 function ctbFor(doc, sheet, colorMode) {
-  if (colorMode !== 'auto' || !ctbMod) return null;
+  if (!ctbMod || !plotFlags(sheet).styles) return null;
   const name = String(sheet.ctb || '').toLowerCase();
   if (doc.customCtb) return doc.customCtb;
-  try { return ctbMod.standardCtb ? ctbMod.standardCtb(name) : null; } catch (e) { return null; }
+  try { return ctbMod.standardCtb ? ctbMod.standardCtb(name, doc.plotStyleOf) : null; } catch (e) { return null; }
+}
+// Named plot styles (.stb): style of a primitive from the layer it is drawn on, or the object's own setting.
+// ByBlock takes the style of the block reference's layer.
+function namedStyleResolver(raw) {
+  if (!raw || !raw.layerStyles) return null;
+  const L = raw.layerStyles, E = raw.entityStyles || {};
+  return (p) => {
+    const ls = p.layers || [];
+    const own = p.handle != null ? E[String(p.handle).toUpperCase()] : null;
+    if (own === '*byblock') return (ls.length > 1 && L[ls[ls.length - 2]]) || 'normal';
+    if (own) return own;
+    return L[ls.length ? ls[ls.length - 1] : '0'] || 'normal';
+  };
 }
 function plotColorFn() { return ctbMod && ctbMod.plotColor ? ctbMod.plotColor : plotColorFallback; }
 
@@ -596,11 +637,14 @@ function geometry(doc, idx, modelPaper) {
 function renderOpts(doc, idx, o = {}) {
   const sheet = doc.sheetsRaw[idx];
   const colorMode = o.colorMode || 'auto';
+  const ctb = ctbFor(doc, sheet, colorMode);
   return {
-    colorMode: colorMode === 'auto' ? 'color' : colorMode,
-    ctb: ctbFor(doc, sheet, colorMode),
+    colorMode: colorMode === 'auto' && !ctb ? 'color' : colorMode,
+    ctb,
     plotColor: plotColorFn(),
     plotLineweight: ctbMod && ctbMod.plotLineweight ? ctbMod.plotLineweight : null,
+    plotLineweights: plotFlags(sheet).lineweights,
+    plotFillStyle: ctbMod && ctbMod.plotFillStyle ? ctbMod.plotFillStyle : null,
     geometry: geometry(doc, idx, o.modelPaper || doc.modelPaper || 'auto'),
     warn: (w) => doc.warnings.length < 200 && doc.warnings.push(w),
   };
