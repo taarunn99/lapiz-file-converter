@@ -290,7 +290,7 @@ export function renderSheet(drawing, sheet, device, opts = {}) {
       // viewport frame (plotted unless its layer is off / not plottable)
       const ve = it.vp.entity;
       const L = drawing.layers.get(ve.layer || '0');
-      if (!L || (!L.off && !L.frozen && !(drawing.noPlot && drawing.noPlot(L)))) {
+      if (ve.isVisible !== false && (!L || (!L.off && !L.frozen && !(drawing.noPlot && drawing.noPlot(L))))) {
         const r = it.clipRect;
         const col = { rgb: L ? (L.colorIndex === 256 ? [0, 0, 0] : null) : null, aci: ve.colorIndex > 0 && ve.colorIndex < 256 ? ve.colorIndex : (L ? Math.abs(L.colorIndex) : 7) };
         const pc = opts.plotColor || plotColorFallback;

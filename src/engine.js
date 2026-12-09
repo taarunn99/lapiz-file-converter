@@ -65,10 +65,32 @@ async function registerNodeFonts() {
 
 function hx(v) { try { return (typeof v === 'bigint' ? v : BigInt(Math.round(Number(v)))).toString(16).toUpperCase(); } catch (e) { return String(v); } }
 // Inventor and other applications write block references as custom classes (ACIDBLOCKREFERENCE...).
+// Map entity handle -> owning block record handle, read from each block's list of owned entities.
+function ownedEntityMap(dwgPtr) {
+  const W = lib.wasmInstance;
+  const map = new Map();
+  const n = W.dwg_get_num_objects(dwgPtr);
+  for (let i = 0; i < n; i++) {
+    const obj = W.dwg_get_object(dwgPtr, i);
+    if (W.dwg_object_get_dxfname(obj) !== 'BLOCK_HEADER') continue;
+    try {
+      const bh = hx(W.dwg_object_get_handle_object(obj).value);
+      let o = W.get_first_owned_entity(obj), k = 0;
+      while (o && k++ < 2000000) {
+        const h = W.dwg_object_get_handle_object(o);
+        if (h && h.value != null) map.set(hx(h.value), bh);
+        o = W.get_next_owned_entity(obj, o);
+      }
+    } catch (e) { /* skip this block */ }
+  }
+  return map;
+}
+
 function readExtraInserts(dwgPtr, db) {
   const W = lib.wasmInstance;
   const layerByHandle = new Map(db.tables.LAYER.entries.map(l => [String(l.handle).toUpperCase(), l.name]));
   const out = [];
+  let owners = null;
   const n = W.dwg_get_num_objects(dwgPtr);
   for (let i = 0; i < n; i++) {
     const obj = W.dwg_get_object(dwgPtr, i);
@@ -88,9 +110,12 @@ function readExtraInserts(dwgPtr, db) {
       const col = W.dwg_object_entity_get_color_object(ent);
       const h = W.dwg_object_get_handle_object(obj);
       const ins = v('ins_pt') || { x: 0, y: 0, z: 0 }, sc = v('scale') || { x: 1, y: 1, z: 1 };
-      if (!own || !own.absolute_ref) continue;
+      // Inventor files often leave the owner handle empty: take it from the block's own list of entities.
+      let owner = own && own.absolute_ref ? hx(own.absolute_ref) : null;
+      if (!owner || owner === '0') { owners = owners || ownedEntityMap(dwgPtr); owner = owners.get(hx(h && h.value)) || null; }
+      if (!owner) continue;
       out.push({
-        type: 'INSERT', handle: hx(h && h.value), ownerBlockRecordSoftId: hx(own && own.absolute_ref),
+        type: 'INSERT', handle: hx(h && h.value), ownerBlockRecordSoftId: owner,
         layer: layerByHandle.get(hx(lay && lay.handleref && lay.handleref.value)) || '0',
         colorIndex: col && col.index != null ? col.index : 256, lineType: '', lineweight: 29, lineTypeScale: 1, isVisible: true,
         name, insertionPoint: ins, xScale: sc.x || 1, yScale: sc.y || 1, zScale: sc.z || 1, rotation: v('rotation') || 0,
