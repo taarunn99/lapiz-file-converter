@@ -6,6 +6,7 @@ import { buildSheets } from './core/sheets.js';
 import { renderSheet, sheetGeometry, setSolidsModule } from './render/render.js';
 import { CanvasDevice, fontFamily } from './render/canvasDevice.js';
 import { plotColorFallback } from './render/colorfallback.js';
+import { repairConvertedDb } from './convert/repair.js';
 
 const isNode = typeof window === 'undefined';
 const nodeImport = (m) => import(/* @vite-ignore */ m);
@@ -150,19 +151,122 @@ function readExtra(dwgPtr) {
   return extra;
 }
 
+// Raw LibreDWG counts used by the conversion fallback: all objects, and drawable entities (every entity object
+// except the BLOCK / ENDBLK / SEQEND markers that every DWG has, so this counts what model space, the layouts and
+// the block definitions really contain).
+function rawCounts(dwgPtr) {
+  const W = lib.wasmInstance;
+  const objects = W.dwg_get_num_objects(dwgPtr);
+  let drawable = 0;
+  for (let i = 0; i < objects; i++) {
+    const obj = W.dwg_get_object(dwgPtr, i);
+    if (W.dwg_object_get_supertype(obj) !== 0) continue; // 0 = entity
+    const d = W.dwg_object_get_dxfname(obj);
+    if (d !== 'BLOCK' && d !== 'ENDBLK' && d !== 'SEQEND') drawable++;
+  }
+  return { objects, drawable };
+}
+
 function readDb(bytes, fileName) {
   const isDxf = /\.dxf$/i.test(fileName) || isDxfText(bytes);
   const dwg = lib.dwg_read_data(bytes, isDxf ? Dwg_File_Type.DXF : Dwg_File_Type.DWG);
   if (!dwg) throw new Error('This file could not be read. It may be damaged or not an AutoCAD drawing.');
-  let db, extra;
+  let db, extra, counts = null;
   try {
+    if (!isDxf) try { counts = rawCounts(dwg); } catch (e) { counts = null; }
     db = lib.convert(dwg);
     extra = readExtra(dwg);
     try { const more = readExtraInserts(dwg, db); if (more.length) db.entities.push(...more); } catch (e) { /* ignore */ }
   } finally {
     try { lib.dwg_free(dwg); } catch (e) { /* ignore */ }
   }
-  return { db, extra };
+  return { db, extra, isDxf, counts };
+}
+
+// ---------- fallback for DWG files LibreDWG cannot read (some AutoCAD 2007 files read as 0 objects) ----------
+// Rule: a DWG file (never DXF) whose header is a version acad-ts reads (AC1009 to AC1032) is converted with acad-ts
+// only when the direct LibreDWG read failed: it threw, it returned 0 objects, or it found no drawable entity at all
+// (only BLOCK / ENDBLK / SEQEND markers, i.e. model space, every layout and every block definition empty).
+// A drawing with even one line, text or block reference anywhere is never converted, so every file LibreDWG reads
+// keeps the direct path. The converted read is used only if it has more drawable entities than the direct read.
+const DWG_VERSION_NAMES = {
+  AC1009: 'AutoCAD R12', AC1012: 'AutoCAD R13', AC1014: 'AutoCAD R14', AC1015: 'AutoCAD 2000', AC1018: 'AutoCAD 2004',
+  AC1021: 'AutoCAD 2007', AC1024: 'AutoCAD 2010', AC1027: 'AutoCAD 2013', AC1032: 'AutoCAD 2018',
+};
+function dwgVersion(bytes) {
+  if (!bytes || bytes.length < 6) return null;
+  const v = String.fromCharCode(...bytes.subarray(0, 6));
+  return DWG_VERSION_NAMES[v] ? v : null;
+}
+function needsConversion(direct, version) {
+  if (!version) return false;
+  if (!direct) return true; // direct read threw
+  if (direct.isDxf || !direct.counts) return false;
+  return direct.counts.objects === 0 || direct.counts.drawable === 0;
+}
+
+// Runs acad-ts: in a module Web Worker in the browser (the page stays responsive), directly in node.
+// The file's ArrayBuffer is transferred to the worker, not copied; the converted file is transferred back.
+async function runAcadTs(bytes) {
+  const whole = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength;
+  let buffer = whole ? bytes.buffer : bytes.slice().buffer;
+  if (!isNode && typeof Worker !== 'undefined') {
+    let worker = null;
+    try { worker = new Worker(new URL('./convert/acadts.worker.js', import.meta.url), { type: 'module' }); } catch (e) { worker = null; }
+    if (worker) {
+      const res = await new Promise((resolve) => {
+        let started = false;
+        worker.onerror = (ev) => { if (ev && ev.preventDefault) ev.preventDefault(); resolve(started ? { type: 'error', message: (ev && ev.message) || 'conversion failed', buffer: null } : { type: 'noworker' }); };
+        worker.onmessage = (ev) => {
+          const m = ev.data || {};
+          if (m.type === 'ready') { started = true; worker.postMessage({ buffer }, [buffer]); }
+          else resolve(m);
+        };
+      });
+      worker.terminate();
+      if (res.type === 'done') return res;
+      if (res.type === 'error') throw new Error(res.message);
+      // the worker could not start (old browser): convert on this thread below
+    }
+  }
+  const m = await import('./convert/acadts.js');
+  return m.convertDwg(buffer);
+}
+
+async function readWithFallback(bytes, fileName, opts) {
+  let direct = null, directError = null;
+  try { direct = readDb(bytes, fileName); } catch (e) { directError = e; }
+  const version = direct && direct.isDxf ? null : dwgVersion(bytes);
+  // opts.forceConversion (tests only): convert even a file LibreDWG reads, to measure what the round trip loses
+  const force = !!opts.forceConversion && !!version;
+  if (!force && !needsConversion(direct, version)) {
+    if (direct) return direct;
+    throw directError;
+  }
+  const say = (m) => { try { if (opts.onProgress) opts.onProgress(m); } catch (e) { /* ignore */ } };
+  const label = DWG_VERSION_NAMES[version];
+  say(`Converting an ${label} file. This can take a few seconds.`);
+  const t0 = Date.now();
+  let res = null, convError = null;
+  try { res = await runAcadTs(bytes); } catch (e) { convError = e; }
+  let conv = null;
+  if (res && res.bytes) {
+    say('Opening the converted drawing.');
+    try { conv = readDb(res.bytes, 'converted.dwg'); } catch (e) { convError = e; }
+  }
+  const before = direct && direct.counts && !force ? direct.counts.drawable : 0;
+  if (!conv || !conv.counts || conv.counts.drawable <= before) {
+    if (convError) console.warn('Conversion fallback failed:', convError);
+    if (direct) return direct;
+    throw directError;
+  }
+  const fixed = repairConvertedDb(conv.db, res.repair);
+  conv.converted = {
+    from: version, to: res.version, ms: Date.now() - t0, readMs: Math.round(res.readMs), writeMs: Math.round(res.writeMs),
+    directObjects: direct && direct.counts ? direct.counts.objects : -1, objects: conv.counts.objects, drawable: conv.counts.drawable, fixed,
+  };
+  conv.convertedLabel = label;
+  return conv;
 }
 
 // Bind external references (xrefs) from sibling files dropped together, like AutoCAD does when the files are present.
@@ -212,10 +316,14 @@ function bindXrefs(db, siblings, depth = 0) {
   return bound;
 }
 
+// opts.onProgress(message): plain text for the user while a slow step runs (converting an AutoCAD 2007 file).
+// Note: when a file has to be converted, its ArrayBuffer is transferred to a worker, so pass a copy if you need
+// the bytes afterwards.
 export async function openDrawing(buffer, fileName = 'drawing.dwg', opts = {}) {
   if (!lib) await initEngine();
   const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
-  const { db, extra } = readDb(bytes, fileName);
+  const read = await readWithFallback(bytes, fileName, opts);
+  const { db, extra } = read;
   let boundXrefs = [];
   try { boundXrefs = bindXrefs(db, opts.siblings || []); } catch (e) { /* ignore */ }
   const warnings = [];
@@ -247,6 +355,10 @@ export async function openDrawing(buffer, fileName = 'drawing.dwg', opts = {}) {
   if (xrefs.length) warnings.unshift(`This drawing links to ${xrefs.length} other drawing file(s) (external references): ${xrefs.slice(0, 8).join(', ')}${xrefs.length > 8 ? '...' : ''}. Their content is not inside this file. To include them, open those .dwg files together with this one (select or drop them all at once).`);
   doc.xrefs = xrefs;
   if (missingImages) warnings.unshift(`${missingImages} attached image(s) are stored outside the DWG file and are shown as frames.`);
+  if (read.converted) {
+    doc.converted = read.converted;
+    warnings.unshift(`This ${read.convertedLabel} file was converted inside your browser so it could be shown. Nothing was uploaded.`);
+  }
   return doc;
 }
 
