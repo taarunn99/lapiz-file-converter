@@ -709,6 +709,17 @@ export async function openDrawing(buffer, fileName = 'drawing.dwg', opts = {}) {
     has3D, warnings, geomCache: new Map(),
     get missingImages() { return missingImages; },
   };
+  // The sheet AutoCAD shows when the file is opened: the current layout tab (TILEMODE 0, the layout on *Paper_Space)
+  // or the Model tab (TILEMODE 1).
+  try {
+    const H = drawing.header || {}, BR = drawing.blocksByHandle;
+    let act = sheets.findIndex(s => s.kind === 'model');
+    if (H.TILEMODE === 0) {
+      const k = sheets.findIndex(s => s.kind === 'layout' && s.layout && BR && /^\*paper_space$/i.test((BR.get(String(s.layout.paperSpaceTableId).toUpperCase()) || {}).name || ''));
+      if (k >= 0) act = k;
+    }
+    doc.activeSheet = act >= 0 ? act : 0;
+  } catch (e) { doc.activeSheet = 0; }
   // sizes
   for (const s of doc.sheets) {
     const g = geometry(doc, s.index, 'auto');

@@ -438,7 +438,8 @@ function setupViewer(rec) {
   $('.png', el).onclick = () => runExport(rec, 'png');
   $('.glb', el).onclick = () => runExport(rec, 'glb');
   $('.pdf3d', el).onclick = () => runExport(rec, 'pdf3d');
-  selectSheet(rec, 0);
+  // open on the tab AutoCAD would show for this file (its current layout or the Model)
+  selectSheet(rec, (doc && doc.activeSheet) || 0);
 }
 
 // True only when the drawing clearly has nothing to show (no model objects, no paper objects).
