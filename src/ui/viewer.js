@@ -68,13 +68,13 @@ export class SheetViewer {
   }
   paintBackground(ctx) {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.fillStyle = '#e9edf2';
+    ctx.fillStyle = '#eaeff8';
     ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
   }
   paintPaper(ctx, st) {
     const { w, h } = this.getSheetSize();
     ctx.save();
-    ctx.shadowColor = 'rgba(20,30,50,0.18)'; ctx.shadowBlur = 10 * this.dpr; ctx.shadowOffsetY = 2 * this.dpr;
+    ctx.shadowColor = 'rgba(19,40,100,0.16)'; ctx.shadowBlur = 12 * this.dpr; ctx.shadowOffsetY = 2 * this.dpr;
     ctx.fillStyle = '#fff';
     ctx.fillRect(st.x, st.y, w * st.s, h * st.s);
     ctx.restore();

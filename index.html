@@ -3,111 +3,241 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <title>Lapiz File Converter</title>
-  <meta name="description" content="Open AutoCAD drawings (DWG, DXF) in your browser and convert them to PDF and PNG. Free. Files never leave your computer." />
+  <title>Lapiz Blue File Converter: open AutoCAD drawings in your browser</title>
+  <meta name="description" content="Open AutoCAD drawings (DWG, DXF) in your browser and save them as PDF, PNG or 3D files. Free. Files never leave your computer." />
+  <meta name="theme-color" content="#ffffff" />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="icon" href="/favicon-32.png" type="image/png" sizes="32x32" />
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
   <link rel="stylesheet" href="/src/ui/styles.css" />
 </head>
 <body>
+  <!-- Icon set: 24px grid, 1.75 stroke, round caps. Used with <svg><use href="#i-name"/></svg>. -->
+  <svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false">
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 15V4m0 0L7.5 8.5M12 4l4.5 4.5"/><path d="M4 14v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-drawing" viewBox="0 0 24 24"><path d="M14 3.5H7.5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V8z"/><path d="M14 3.5V8h4.5"/><path d="M8.5 16.5h7M8.5 16.5V12h4v4.5"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M7 7l10 10M17 7 7 17"/></symbol>
+    <symbol id="i-model" viewBox="0 0 24 24"><path d="M12 3v6.5M12 14.5V21M3 12h6.5M14.5 12H21"/><rect x="9.5" y="9.5" width="5" height="5" rx=".5"/></symbol>
+    <symbol id="i-layout" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="1.5"/><path d="M13 19v-4.5h7.5"/></symbol>
+    <symbol id="i-cube" viewBox="0 0 24 24"><path d="M12 3.2 4.5 7.4v9.2l7.5 4.2 7.5-4.2V7.4z"/><path d="M4.5 7.4 12 11.6l7.5-4.2M12 11.6v9.2"/></symbol>
+    <symbol id="i-fit" viewBox="0 0 24 24"><path d="M4 9V5.5A1.5 1.5 0 0 1 5.5 4H9M15 4h3.5A1.5 1.5 0 0 1 20 5.5V9M20 15v3.5a1.5 1.5 0 0 1-1.5 1.5H15M9 20H5.5A1.5 1.5 0 0 1 4 18.5V15"/></symbol>
+    <symbol id="i-zoom-in" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2M8.5 11h5M11 8.5v5"/></symbol>
+    <symbol id="i-zoom-out" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2M8.5 11h5"/></symbol>
+    <symbol id="i-palette" viewBox="0 0 24 24"><path d="M12 3.5a8.5 8.5 0 0 0 0 17c1 0 1.6-.7 1.6-1.6 0-.5-.2-.8-.5-1.1-.3-.3-.5-.7-.5-1.1 0-.9.7-1.6 1.6-1.6h2a4.3 4.3 0 0 0 4.3-4.3C20.5 6.9 16.7 3.5 12 3.5z"/><path d="M7.6 11.2h.01M9.9 7.7h.01M14.2 7.7h.01" stroke-width="2.6"/></symbol>
+    <symbol id="i-paper" viewBox="0 0 24 24"><rect x="7.5" y="3.5" width="12" height="15" rx="1.5"/><path d="M4.5 7v12a1.5 1.5 0 0 0 1.5 1.5h9.5"/></symbol>
+    <symbol id="i-pdf" viewBox="0 0 24 24"><path d="M14 3.5H7.5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h9a2 2 0 0 0 2-2V8z"/><path d="M14 3.5V8h4.5M9 13h6M9 16.5h4"/></symbol>
+    <symbol id="i-pdf-all" viewBox="0 0 24 24"><path d="M15 3.5H9.5a2 2 0 0 0-2 2V15a2 2 0 0 0 2 2H17a2 2 0 0 0 2-2V7.5z"/><path d="M15 3.5v4h4"/><path d="M4.5 8v10.5a2 2 0 0 0 2 2H14"/></symbol>
+    <symbol id="i-image" viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><circle cx="9" cy="10" r="1.75"/><path d="m20.5 15.5-4.5-4.5-8.5 8.5"/></symbol>
+    <symbol id="i-rotate3d" viewBox="0 0 24 24"><path d="M12 8 8 10.2v4.6l4 2.2 4-2.2v-4.6z"/><path d="M8 10.2l4 2.2 4-2.2M12 12.4V17"/><path d="M3.6 10.5A8.6 8.6 0 0 1 18.8 6.4"/><path d="M19.4 3.4v3.4H16"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5"/><path d="M5 19.5h14"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
+    <symbol id="i-open" viewBox="0 0 24 24"><path d="M3.5 18V6.5A1.5 1.5 0 0 1 5 5h4l2 2h6.5A1.5 1.5 0 0 1 19 8.5V10"/><path d="M3.5 18 6 11h15l-2.5 7z"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4.5 7h15M10 11v5.5M14 11v5.5M6.2 7l.9 11.6A1.5 1.5 0 0 0 8.6 20h6.8a1.5 1.5 0 0 0 1.5-1.4L17.8 7M9 7V4.5h6V7"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="10" rx="2"/><path d="M8 10.5V8a4 4 0 0 1 8 0v2.5"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5M12 8h.01"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M10.3 4.6 3 17.5A2 2 0 0 0 4.7 20.5h14.6a2 2 0 0 0 1.7-3L13.7 4.6a2 2 0 0 0-3.4 0z"/><path d="M12 9.5V14M12 17h.01"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="m8.5 12.2 2.4 2.4 4.6-4.8"/></symbol>
+    <symbol id="i-move" viewBox="0 0 24 24"><path d="M12 3v18M3 12h18M9.5 5.5 12 3l2.5 2.5M9.5 18.5 12 21l2.5-2.5M5.5 9.5 3 12l2.5 2.5M18.5 9.5 21 12l-2.5 2.5"/></symbol>
+  </svg>
+
   <header class="topbar">
-    <div class="brand">
-      <svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><rect x="2" y="2" width="28" height="28" rx="7" fill="#0b4fa8"/><path d="M9 22V9h3v10.4h7V22z" fill="#fff"/><path d="M19 9h4v4" stroke="#9fd0ff" stroke-width="2" fill="none"/></svg>
-      <div>
-        <h1>Lapiz File Converter</h1>
-        <p class="tag">Open AutoCAD drawings and save them as PDF or PNG. Free. Your files never leave this computer.</p>
-      </div>
+    <div class="topbar-in">
+      <a class="brand" href="/" aria-label="Lapiz Blue File Converter, start page">
+        <img class="brand-logo" src="/brand/lapizblue-logo.png" srcset="/brand/lapizblue-logo.png 1x, /brand/lapizblue-logo@2x.png 2x" width="130" height="32" alt="Lapiz Blue" />
+        <span class="brand-name">File Converter</span>
+      </a>
+      <p class="privacy"><svg class="ico"><use href="#i-lock"/></svg><span>Your files stay on this computer</span></p>
     </div>
   </header>
 
-  <main class="wrap">
-    <section id="drop" class="drop" tabindex="0" role="button" aria-label="Choose AutoCAD files">
-      <input id="file" type="file" accept=".dwg,.dxf" multiple hidden />
-      <svg viewBox="0 0 48 48" class="drop-ico" aria-hidden="true"><path d="M24 31V11m0 0-8 8m8-8 8 8" stroke="currentColor" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M9 29v7a3 3 0 0 0 3 3h24a3 3 0 0 0 3-3v-7" stroke="currentColor" stroke-width="3" fill="none" stroke-linecap="round"/></svg>
-      <div class="drop-title">Drop AutoCAD files here (.dwg, .dxf)</div>
-      <div class="drop-sub">or <span class="link">choose files</span>. You can open several at once.</div>
+  <main id="main" class="wrap">
+    <section class="intro" aria-labelledby="introTitle">
+      <div class="intro-text">
+        <h1 id="introTitle">Open AutoCAD drawings without AutoCAD</h1>
+        <p class="lead">Look through every sheet of a .dwg or .dxf file, then save it as a PDF or a picture. Free to use, and your files never leave this computer.</p>
+      </div>
+
+      <section id="drop" class="drop" tabindex="0" role="button" aria-label="Choose AutoCAD files, .dwg or .dxf">
+        <input id="file" type="file" accept=".dwg,.dxf" multiple hidden />
+        <div class="drop-body">
+          <span class="drop-ico"><svg class="ico"><use href="#i-upload"/></svg></span>
+          <span class="drop-ico-compact"><svg class="ico"><use href="#i-plus"/></svg></span>
+          <div class="drop-copy">
+            <p class="drop-title"><span class="t-idle">Drop your drawing here</span><span class="t-touch">Open your drawing</span><span class="t-compact">Add another drawing</span><span class="t-over">Let go to open it</span></p>
+            <p class="drop-sub">AutoCAD .dwg or .dxf files. You can add several at once.</p>
+            <p class="drop-sub-compact">Drop it here or choose files</p>
+          </div>
+          <span class="drop-btn">Choose files</span>
+        </div>
+        <dl class="titleblock">
+          <div><dt>Opens</dt><dd>DWG, DXF</dd></div>
+          <div><dt>Saves</dt><dd>PDF, PNG, 3D</dd></div>
+        </dl>
+      </section>
+
+      <ol class="steps" aria-label="How it works">
+        <li>
+          <span class="step-num" aria-hidden="true">1</span>
+          <div><p class="step-title">Drop your drawing</p><p class="step-text"><span class="only-mouse">Or click Choose files to pick it from your computer.</span><span class="only-touch">Tap Choose files and pick it from your files.</span></p></div>
+        </li>
+        <li>
+          <span class="step-num" aria-hidden="true">2</span>
+          <div><p class="step-title">Check the sheets</p><p class="step-text"><span class="only-mouse">Click Model or a layout to see it. Zoom in to check details.</span><span class="only-touch">Tap Model or a layout to see it. Pinch to zoom in on details.</span></p></div>
+        </li>
+        <li>
+          <span class="step-num" aria-hidden="true">3</span>
+          <div><p class="step-title">Download</p><p class="step-text">Save a PDF to print or email, a PNG picture, or a 3D file.</p></div>
+        </li>
+      </ol>
     </section>
 
-    <div id="engineNote" class="note hidden"></div>
+    <div id="engineNote" class="note hidden" role="status"></div>
 
-    <section id="docs" class="docs hidden">
-      <nav id="docTabs" class="doc-tabs" aria-label="Open files"></nav>
+    <section id="docs" class="docs hidden" aria-label="Open drawings">
+      <div id="docTabs" class="doc-tabs" role="list" aria-label="Open files"></div>
       <div id="docPanel" class="panel"></div>
     </section>
 
-    <section class="recent">
+    <section class="recent" aria-labelledby="recentTitle">
       <div class="recent-head">
-        <h2>Recent files</h2>
-        <button id="clearAll" class="btn ghost small" type="button">Clear all</button>
+        <span class="tile" aria-hidden="true"><svg class="ico"><use href="#i-clock"/></svg></span>
+        <div class="recent-heading">
+          <h2 id="recentTitle">Recent files</h2>
+          <p class="muted small">Kept only in this browser on this computer. Nothing is uploaded.</p>
+        </div>
+        <button id="clearAll" class="btn ghost small" type="button" aria-label="Clear all recent files"><svg class="ico"><use href="#i-trash"/></svg><span>Clear all</span></button>
       </div>
-      <p class="muted small">Saved only in this browser on this computer. Nothing is uploaded.</p>
       <ul id="recentList" class="recent-list"></ul>
     </section>
   </main>
 
-  <footer class="foot muted small">Lapiz File Converter. Drawings are read and converted inside your browser.</footer>
+  <footer class="foot">
+    <div class="foot-in">
+      <span class="sn-chip"><img src="/brand/sixtynewton-logo.png" srcset="/brand/sixtynewton-logo.png 1x, /brand/sixtynewton-logo@2x.png 2x" width="136" height="78" alt="Sixty Newton Technical Services" loading="lazy" /></span>
+      <div class="credit-text">
+        <p class="credit-title">Made for Sixty Newton Technical Services</p>
+        <p class="small">Built by Lapiz Blue. Drawings are opened and converted inside your browser, so they are never uploaded anywhere.</p>
+      </div>
+    </div>
+  </footer>
+
+  <div id="toasts" class="toasts" aria-live="polite"></div>
 
   <template id="tplPanel">
     <div class="panel-inner">
-      <div class="status hidden"><span class="spinner"></span><span class="status-text">Opening drawing</span></div>
-      <div class="error hidden"></div>
+      <div class="status hidden" role="status" aria-live="polite">
+        <div class="status-card">
+          <span class="spinner lg" aria-hidden="true"></span>
+          <p class="status-text">Opening drawing</p>
+          <p class="status-progress"></p>
+          <p class="status-sub">Big drawings can take up to 30 seconds. The page may pause while it works.</p>
+        </div>
+      </div>
+      <div class="error hidden" role="alert"></div>
       <div class="viewer-wrap hidden">
-        <div class="sheet-tabs" role="tablist"></div>
-        <div class="toolbar">
-          <div class="tool-group">
-            <button class="btn small fit" type="button" title="Fit to window">Fit</button>
-            <button class="btn small zin" type="button" title="Zoom in">+</button>
-            <button class="btn small zout" type="button" title="Zoom out">&minus;</button>
-            <span class="zoom muted small">100%</span>
+        <div class="work">
+          <div class="view-col">
+            <div class="step-head">
+              <h2 class="step-h"><span class="step-num" aria-hidden="true">2</span>Check the sheets</h2>
+              <p class="step-hint">Model is the whole drawing. Layouts are the pages set up for printing.</p>
+            </div>
+            <div class="empty-note hidden" role="status"><svg class="ico"><use href="#i-info"/></svg><div><strong>Nothing could be read from this drawing</strong><span>The file may be damaged, or saved in a format this tool cannot read yet. Ask the sender to save it again as a DWG or DXF file, then open the new file here.</span></div></div>
+            <div class="sheet-tabs" role="tablist" aria-label="Sheets in this drawing"></div>
+            <div class="toolbar">
+              <div class="tool-group zoom-group">
+                <button class="btn small fit" type="button" title="Fit the whole sheet in the window"><svg class="ico"><use href="#i-fit"/></svg><span>Fit</span></button>
+                <button class="btn small icon zout" type="button" title="Zoom out" aria-label="Zoom out"><svg class="ico"><use href="#i-zoom-out"/></svg></button>
+                <span class="zoom" aria-live="polite">100%</span>
+                <button class="btn small icon zin" type="button" title="Zoom in" aria-label="Zoom in"><svg class="ico"><use href="#i-zoom-in"/></svg></button>
+              </div>
+              <div class="tool-group settings-group">
+                <label class="lbl"><svg class="ico"><use href="#i-palette"/></svg><span>Colours</span>
+                  <select class="colorMode" title="As set for printing follows the drawing's own print settings">
+                    <option value="auto">As set for printing</option>
+                    <option value="color">Full colour</option>
+                    <option value="mono">Black and white</option>
+                    <option value="gray">Grayscale</option>
+                  </select>
+                </label>
+                <label class="lbl paperLbl"><svg class="ico"><use href="#i-paper"/></svg><span>Paper size</span>
+                  <select class="modelPaper" title="Paper size for the Model sheet">
+                    <option value="auto">Auto, best fit</option>
+                    <option value="A4">A4</option>
+                    <option value="A3">A3</option>
+                    <option value="A2">A2</option>
+                    <option value="A1">A1</option>
+                    <option value="A0">A0</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+            <div class="stage">
+              <canvas class="view2d" tabindex="0" aria-label="Drawing preview. Drag to move, scroll to zoom. Arrow keys move, plus and minus zoom, F fits."></canvas>
+              <div class="view3d hidden"></div>
+              <p class="stage-hint" aria-hidden="true"><svg class="ico"><use href="#i-move"/></svg><span class="h2d h-mouse">Drag to move, scroll to zoom</span><span class="h2d h-touch">Drag to move, pinch to zoom</span><span class="h3d h-mouse">Drag to turn, right drag to move, scroll to zoom</span><span class="h3d h-touch">Drag to turn, pinch to zoom</span></p>
+              <div class="busy hidden" role="status" aria-live="polite">
+                <div class="busy-card">
+                  <span class="spinner" aria-hidden="true"></span>
+                  <div>
+                    <p class="busy-text">Working</p>
+                    <p class="busy-sub">Big drawings can take up to 30 seconds.</p>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <details class="warnings hidden">
+              <summary><svg class="ico"><use href="#i-info"/></svg><span>Notes about this drawing (<span class="wcount">0</span>)</span></summary>
+              <ul class="wlist"></ul>
+            </details>
           </div>
-          <div class="tool-group">
-            <label class="lbl">Colours
-              <select class="colorMode">
-                <option value="auto">As plotted</option>
-                <option value="color">Colour</option>
-                <option value="mono">Black and white</option>
-                <option value="gray">Grayscale</option>
-              </select>
-            </label>
-            <label class="lbl paperLbl">Paper (Model)
-              <select class="modelPaper">
-                <option value="auto">Auto</option>
-                <option value="A4">A4</option>
-                <option value="A3">A3</option>
-                <option value="A2">A2</option>
-                <option value="A1">A1</option>
-                <option value="A0">A0</option>
-              </select>
-            </label>
-          </div>
+
+          <aside class="dl-col downloads" aria-label="Download">
+            <div class="step-head">
+              <h2 class="step-h"><span class="step-num" aria-hidden="true">3</span>Download</h2>
+              <p class="step-hint">Files are made on this computer and saved to your Downloads folder.</p>
+            </div>
+            <div class="dl-group dl2d">
+              <button class="btn dl primary pdfAll" type="button">
+                <span class="dl-ico"><svg class="ico"><use href="#i-pdf-all"/></svg></span>
+                <span class="dl-text"><span class="dl-title">PDF, all layouts</span><span class="dl-help">Every layout page in one file. Opens in any PDF app, ready to print or email.</span></span>
+                <svg class="ico dl-go"><use href="#i-download"/></svg>
+              </button>
+              <button class="btn dl pdfOne" type="button">
+                <span class="dl-ico"><svg class="ico"><use href="#i-pdf"/></svg></span>
+                <span class="dl-text"><span class="dl-title">PDF, this sheet</span><span class="dl-help">Only the sheet you are looking at, as a PDF.</span></span>
+                <svg class="ico dl-go"><use href="#i-download"/></svg>
+              </button>
+              <div class="png-group">
+                <button class="btn dl png" type="button">
+                  <span class="dl-ico"><svg class="ico"><use href="#i-image"/></svg></span>
+                  <span class="dl-text"><span class="dl-title">PNG picture</span><span class="dl-help">A picture of this sheet. Opens in any photo app, good for WhatsApp.</span></span>
+                  <svg class="ico dl-go"><use href="#i-download"/></svg>
+                </button>
+                <label class="dpi-row"><span>Sharpness</span>
+                  <select class="dpi" aria-label="PNG sharpness (resolution)">
+                    <option value="150">150 DPI, small file</option>
+                    <option value="300" selected>300 DPI, sharp</option>
+                    <option value="600">600 DPI, very sharp, large file</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+            <div class="dl-group dl3d hidden">
+              <p class="dl-sub-h"><svg class="ico"><use href="#i-cube"/></svg>This drawing has 3D objects</p>
+              <button class="btn dl d3 glb" type="button">
+                <span class="dl-ico"><svg class="ico"><use href="#i-cube"/></svg></span>
+                <span class="dl-text"><span class="dl-title">3D model (.glb)</span><span class="dl-help">A 3D file for Blender, or for PowerPoint with Insert, 3D Models.</span></span>
+                <svg class="ico dl-go"><use href="#i-download"/></svg>
+              </button>
+              <button class="btn dl d3 pdf3d" type="button">
+                <span class="dl-ico"><svg class="ico"><use href="#i-rotate3d"/></svg></span>
+                <span class="dl-text"><span class="dl-title">3D PDF</span><span class="dl-help">Turns around only in Adobe Acrobat or Reader. Other PDF apps show a still picture.</span></span>
+                <svg class="ico dl-go"><use href="#i-download"/></svg>
+              </button>
+            </div>
+          </aside>
         </div>
-        <div class="stage">
-          <canvas class="view2d"></canvas>
-          <div class="view3d hidden"></div>
-          <div class="busy hidden"><span class="spinner"></span><span class="busy-text">Working</span></div>
-        </div>
-        <div class="downloads">
-          <div class="dl-group dl2d">
-            <button class="btn primary pdfAll" type="button">PDF (all sheets)</button>
-            <button class="btn pdfOne" type="button">PDF (this sheet)</button>
-            <span class="png-group">
-              <button class="btn png" type="button">PNG</button>
-              <select class="dpi" aria-label="PNG resolution">
-                <option value="150">150 DPI</option>
-                <option value="300" selected>300 DPI</option>
-                <option value="600">600 DPI</option>
-              </select>
-            </span>
-          </div>
-          <div class="dl-group dl3d hidden">
-            <button class="btn glb" type="button">3D model (.glb)</button>
-            <button class="btn pdf3d" type="button">3D PDF</button>
-            <span class="muted small">3D PDF: rotate in Adobe Acrobat. Other viewers show a picture.</span>
-          </div>
-        </div>
-        <details class="warnings hidden">
-          <summary>Notes about this drawing (<span class="wcount">0</span>)</summary>
-          <ul class="wlist"></ul>
-        </details>
       </div>
     </div>
   </template>

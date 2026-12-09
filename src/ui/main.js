@@ -7,7 +7,7 @@ const drop = $('#drop'), fileInput = $('#file');
 const docsEl = $('#docs'), docTabs = $('#docTabs'), docPanel = $('#docPanel');
 const recentList = $('#recentList');
 
-let engine = null, engineReady = null, isStub = false;
+let engine = null, engineReady = null, isStub = false, engineStarted = false;
 const docs = []; // {id, name, el, doc, viewer, sheetIdx, colorMode, modelPaper, v3d}
 let active = null;
 
@@ -21,16 +21,28 @@ engineReady = (async () => {
     n.classList.remove('hidden');
   }
   await engine.initEngine({ assetBase: import.meta.env.BASE_URL || '/' });
+  engineStarted = true;
 })();
-engineReady.catch(e => toast('Could not start the converter: ' + e.message, true));
+engineReady.catch(e => { console.error(e); toast('The converter could not start. Check the internet connection and reload the page.', true); });
 
 // ---------- helpers ----------
-function toast(msg, err = false) {
+// Inline SVG icon from the sprite in index.html.
+function icon(name, cls = '') {
+  return `<svg class="ico${cls ? ' ' + cls : ''}" aria-hidden="true" focusable="false"><use href="#i-${name}"/></svg>`;
+}
+const esc = (s) => String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+// toast(msg, err) as before; pass kind 'ok' for a success message.
+function toast(msg, err = false, kind = '') {
+  const box = $('#toasts') || document.body;
   const t = document.createElement('div');
-  t.className = 'toast' + (err ? ' err' : '');
-  t.textContent = msg;
-  document.body.appendChild(t);
-  setTimeout(() => t.remove(), err ? 6000 : 3000);
+  const type = err ? 'err' : (kind || 'info');
+  t.className = 'toast ' + type;
+  if (err) t.setAttribute('role', 'alert');
+  t.innerHTML = icon(err ? 'alert' : type === 'ok' ? 'check' : 'info') + '<span></span>';
+  t.lastChild.textContent = msg;
+  box.appendChild(t);
+  setTimeout(() => t.remove(), err ? 8000 : 4000);
 }
 const fmtSize = (n) => n < 1024 ? n + ' B' : n < 1048576 ? (n / 1024).toFixed(0) + ' KB' : (n / 1048576).toFixed(1) + ' MB';
 const fmtDate = (t) => new Date(t).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
@@ -46,6 +58,17 @@ function download(data, name, type) {
   setTimeout(() => URL.revokeObjectURL(url), 30000);
 }
 const isCad = (name) => /\.(dwg|dxf)$/i.test(name);
+// Let the browser paint (spinner, disabled buttons) before heavy work blocks the page.
+// Two animation frames, with a timer as a fallback for background tabs.
+function paint() {
+  return new Promise(res => {
+    let done = false;
+    const go = () => { if (!done) { done = true; res(); } };
+    requestAnimationFrame(() => requestAnimationFrame(go));
+    setTimeout(go, 150);
+  });
+}
+const sheetLabel = (s, i) => s.name || ('Sheet ' + (i + 1));
 
 // ---------- drop zone ----------
 drop.addEventListener('click', () => fileInput.click());
@@ -61,7 +84,11 @@ window.addEventListener('drop', (e) => { e.preventDefault(); if (e.target.closes
 async function handleFiles(files) {
   const ok = files.filter(f => isCad(f.name));
   const bad = files.filter(f => !isCad(f.name));
-  if (bad.length) toast('Skipped ' + bad.map(f => f.name).join(', ') + ': only .dwg and .dxf files are supported.', true);
+  if (bad.length) {
+    const names = bad.map(f => f.name).join(', ');
+    toast((bad.length === 1 ? names + ' is not an AutoCAD drawing' : names + ' are not AutoCAD drawings') +
+      '. Choose a file that ends in .dwg or .dxf.', true);
+  }
   for (const f of ok) {
     const bytes = await f.arrayBuffer();
     openDoc(f.name, bytes, true);
@@ -84,10 +111,15 @@ function openDoc(name, bytes, save) {
 
 function addTab(rec) {
   const b = document.createElement('div');
-  b.className = 'doc-tab'; b.setAttribute('role', 'tab'); b.tabIndex = 0;
-  b.innerHTML = `<span class="nm"></span><button class="x" type="button" title="Close">&times;</button>`;
+  b.className = 'doc-tab'; b.setAttribute('role', 'listitem');
+  b.innerHTML = `<button class="doc-tab-btn" type="button">${icon('drawing')}<span class="nm"></span></button><button class="x" type="button">${icon('x')}</button>`;
   $('.nm', b).textContent = rec.name;
-  b.addEventListener('click', (e) => { if (!e.target.classList.contains('x')) activate(rec); });
+  const tb = $('.doc-tab-btn', b);
+  tb.title = rec.name;
+  $('.x', b).title = 'Close ' + rec.name;
+  $('.x', b).setAttribute('aria-label', 'Close ' + rec.name);
+  b.addEventListener('click', (e) => { if (!e.target.closest('.x')) activate(rec); });
+  tb.addEventListener('keydown', (e) => { if (e.key === 'Delete') { e.preventDefault(); closeDoc(rec); } });
   $('.x', b).addEventListener('click', () => closeDoc(rec));
   rec.tab = b;
   docTabs.appendChild(b);
@@ -95,7 +127,7 @@ function addTab(rec) {
 
 function activate(rec) {
   active = rec;
-  for (const d of docs) d.tab.classList.toggle('active', d === rec);
+  for (const d of docs) { d.tab.classList.toggle('active', d === rec); const tb = $('.doc-tab-btn', d.tab); if (d === rec) tb.setAttribute('aria-current', 'true'); else tb.removeAttribute('aria-current'); }
   docPanel.innerHTML = '';
   docPanel.appendChild(rec.el);
   if (rec.viewer) requestAnimationFrame(() => rec.viewer.resize());
@@ -117,23 +149,62 @@ function closeDoc(rec) {
 async function load(rec) {
   const el = rec.el;
   const status = $('.status', el), err = $('.error', el);
+  const statusText = $('.status-text', status), progress = $('.status-progress', status);
   status.classList.remove('hidden');
-  $('.status-text', status).textContent = 'Reading ' + rec.name;
+  statusText.textContent = engineStarted ? 'Opening ' + rec.name : 'Starting the converter';
+  progress.textContent = '';
   try {
     await engineReady;
+  } catch (e) {
+    status.classList.add('hidden');
+    showStartError(err, e);
+    return;
+  }
+  try {
+    statusText.textContent = 'Opening ' + rec.name;
+    await paint();
     const t0 = performance.now();
     const siblings = docs.filter(d => d !== rec && d.bytes).map(d => ({ name: d.name, bytes: d.bytes }));
-    rec.doc = await engine.openDrawing(rec.bytes.slice(0), rec.name, { siblings });
+    const onProgress = (msg) => { if (msg) progress.textContent = String(msg); };
+    rec.doc = await engine.openDrawing(rec.bytes.slice(0), rec.name, { siblings, onProgress });
     console.info('opened', rec.name, Math.round(performance.now() - t0) + ' ms');
   } catch (e) {
     console.error(e);
     status.classList.add('hidden');
-    err.textContent = 'This file could not be opened. ' + (e && e.message ? e.message : '') + ' Check that it is an AutoCAD DWG or DXF file.';
-    err.classList.remove('hidden');
+    showOpenError(err, rec.name, e);
     return;
   }
   status.classList.add('hidden');
   setupViewer(rec);
+}
+
+function showStartError(box, e) {
+  const detail = e && e.message ? e.message : '';
+  box.innerHTML = icon('alert') + `<div>
+    <p class="error-title">The converter could not start</p>
+    <p>Part of this page did not load, so drawings cannot be opened right now. Your file is fine.</p>
+    <ul>
+      <li>Check the internet connection, then reload the page.</li>
+      <li>If it keeps happening, try Google Chrome or Microsoft Edge.</li>
+    </ul>
+    ${detail ? `<p class="err-detail">Technical detail: ${esc(detail)}</p>` : ''}
+  </div>`;
+  box.classList.remove('hidden');
+}
+
+function showOpenError(box, name, e) {
+  const detail = e && e.message ? e.message : '';
+  box.innerHTML = icon('alert') + `<div>
+    <p class="error-title">${esc(name)} could not be opened</p>
+    <p>The converter could not read this file. It may be damaged, not a real AutoCAD drawing, or saved in a format this tool cannot read yet.</p>
+    <ul>
+      <li>Check that the file ends in .dwg or .dxf and opens on the computer it came from.</li>
+      <li>If it came by email or WhatsApp, download it again and retry.</li>
+      <li>Ask the sender to save it again as a DWG or DXF file and send it once more.</li>
+    </ul>
+    ${detail ? `<p class="err-detail">Technical detail: ${esc(detail)}</p>` : ''}
+  </div>`;
+  box.classList.remove('hidden');
 }
 
 function setupViewer(rec) {
@@ -143,17 +214,35 @@ function setupViewer(rec) {
   tabs.innerHTML = '';
   (doc.sheets || []).forEach((s, i) => {
     const b = document.createElement('button');
-    b.type = 'button'; b.className = 'sheet-tab'; b.textContent = s.name || ('Sheet ' + (i + 1));
+    b.type = 'button'; b.className = 'sheet-tab'; b.setAttribute('role', 'tab');
+    b.innerHTML = icon(s.kind === 'model' ? 'model' : 'layout') + '<span></span>';
+    b.lastChild.textContent = sheetLabel(s, i);
+    b.title = s.kind === 'model' ? 'Model: the whole drawing' : 'Layout: a page set up for printing';
     b.addEventListener('click', () => selectSheet(rec, i));
     tabs.appendChild(b);
   });
   if (doc.has3D) {
     const b = document.createElement('button');
-    b.type = 'button'; b.className = 'sheet-tab t3d'; b.textContent = '3D viewer';
+    b.type = 'button'; b.className = 'sheet-tab t3d'; b.setAttribute('role', 'tab');
+    b.innerHTML = icon('cube') + '<span>3D viewer</span>';
+    b.title = 'Turn the 3D model around';
     b.addEventListener('click', () => show3D(rec));
     tabs.appendChild(b);
     $('.dl3d', el).classList.remove('hidden');
   }
+  // "PDF, all layouts": every layout sheet; the Model only when the drawing has no layouts.
+  const layoutIdx = (doc.sheets || []).map((s, i) => (s.kind === 'model' ? -1 : i)).filter(i => i >= 0);
+  rec.pdfAllSheets = layoutIdx.length ? layoutIdx : (doc.sheets || []).map((s, i) => i);
+  const pa = $('.pdfAll', el);
+  if (layoutIdx.length) {
+    $('.dl-title', pa).textContent = 'PDF, all layouts';
+    $('.dl-help', pa).textContent = (layoutIdx.length === 1 ? 'The layout page' : 'All ' + layoutIdx.length + ' layout pages') +
+      ' in one file. Opens in any PDF app, ready to print or email.';
+  } else {
+    $('.dl-title', pa).textContent = 'PDF, drawing';
+    $('.dl-help', pa).textContent = 'The whole drawing in one file. Opens in any PDF app, ready to print or email.';
+  }
+  if (looksEmpty(doc)) $('.empty-note', el).classList.remove('hidden');
   // warnings
   const w = doc.warnings || [];
   if (w.length) {
@@ -169,6 +258,20 @@ function setupViewer(rec) {
     getSheetSize: () => { const s = currentSheet(rec); return { w: s ? s.widthMM : 420, h: s ? s.heightMM : 297 }; },
     render: (cv, v) => engine.renderSheetToCanvas(rec.doc, rec.sheetIdx, cv, { ...v, colorMode: rec.colorMode, modelPaper: rec.modelPaper }),
     onZoom: (p) => { $('.zoom', el).textContent = p + '%'; },
+  });
+  // keyboard: arrows move, + and - zoom, F or 0 fits
+  canvas.addEventListener('keydown', (e) => {
+    const step = 60 * (window.devicePixelRatio || 1);
+    const k = e.key;
+    if (k === 'ArrowLeft') rec.viewer.panBy(step, 0);
+    else if (k === 'ArrowRight') rec.viewer.panBy(-step, 0);
+    else if (k === 'ArrowUp') rec.viewer.panBy(0, step);
+    else if (k === 'ArrowDown') rec.viewer.panBy(0, -step);
+    else if (k === '+' || k === '=') rec.viewer.zoomBy(1.25);
+    else if (k === '-' || k === '_') rec.viewer.zoomBy(0.8);
+    else if (k === 'f' || k === 'F' || k === '0') rec.viewer.fit();
+    else return;
+    e.preventDefault();
   });
   $('.fit', el).onclick = () => rec.show3d ? rec.v3d && rec.v3d.fit() : rec.viewer.fit();
   $('.zin', el).onclick = () => rec.viewer.zoomBy(1.25);
@@ -189,12 +292,26 @@ function setupViewer(rec) {
   selectSheet(rec, 0);
 }
 
+// True only when the drawing clearly has nothing to show (no model objects, no paper objects).
+// Any doubt (unknown engine data) returns false, so no notice is shown.
+function looksEmpty(doc) {
+  try {
+    const raw = doc.sheetsRaw;
+    if (!Array.isArray(raw) || !raw.length) return false;
+    const model = raw.find(s => s.kind === 'model');
+    if (!model || typeof model.getPrims !== 'function') return false;
+    const prims = model.getPrims();
+    if (!Array.isArray(prims) || prims.length) return false;
+    return raw.every(s => s.kind === 'model' || (Array.isArray(s.paperEntities) && !s.paperEntities.length));
+  } catch (e) { return false; }
+}
+
 function currentSheet(rec) { return rec.doc && rec.doc.sheets ? rec.doc.sheets[rec.sheetIdx] : null; }
 
 function selectSheet(rec, i) {
   const el = rec.el;
   rec.sheetIdx = i; rec.show3d = false;
-  [...$('.sheet-tabs', el).children].forEach((b, k) => b.classList.toggle('active', k === i));
+  [...$('.sheet-tabs', el).children].forEach((b, k) => { b.classList.toggle('active', k === i); b.setAttribute('aria-selected', String(k === i)); });
   $('.view2d', el).classList.remove('hidden');
   $('.view3d', el).classList.add('hidden');
   const s = currentSheet(rec);
@@ -208,88 +325,117 @@ async function show3D(rec) {
   const el = rec.el;
   rec.show3d = true;
   const tabs = [...$('.sheet-tabs', el).children];
-  tabs.forEach(b => b.classList.toggle('active', b.classList.contains('t3d')));
+  tabs.forEach(b => { const on = b.classList.contains('t3d'); b.classList.toggle('active', on); b.setAttribute('aria-selected', String(on)); });
   $('.view2d', el).classList.add('hidden');
   const box = $('.view3d', el);
   box.classList.remove('hidden');
   for (const k of ['.zin', '.zout', '.zoom', '.paperLbl']) $(k, el).classList.add('hidden');
   if (rec.v3d) { rec.v3d.fit(); return; }
-  busy(rec, 'Building 3D model');
+  busy(rec, 'Building the 3D view');
+  await paint();
   try {
     const meshes = await engine.get3DMeshes(rec.doc);
     const { create3DViewer } = await import('./viewer3d.js');
     rec.v3d = await create3DViewer(box, meshes);
     if (rec.v3d.empty) toast('No 3D objects were found in this drawing.');
   } catch (e) {
-    console.error(e); toast('The 3D view could not be built: ' + e.message, true);
+    console.error(e); toast('The 3D view could not be built. ' + (e && e.message ? e.message : ''), true);
   } finally { busy(rec, null); }
 }
 
+// Busy overlay on the sheet area. Every button and list in the panel is disabled meanwhile.
 function busy(rec, text) {
   const b = $('.busy', rec.el);
-  if (!text) { b.classList.add('hidden'); rec.el.querySelectorAll('.downloads .btn').forEach(x => (x.disabled = false)); return; }
+  const controls = rec.el.querySelectorAll('.viewer-wrap button, .viewer-wrap select');
+  if (!text) {
+    b.classList.add('hidden');
+    controls.forEach(x => (x.disabled = false));
+    rec.el.removeAttribute('aria-busy');
+    return;
+  }
   $('.busy-text', b).textContent = text;
   b.classList.remove('hidden');
-  rec.el.querySelectorAll('.downloads .btn').forEach(x => (x.disabled = true));
+  controls.forEach(x => (x.disabled = true));
+  rec.el.setAttribute('aria-busy', 'true');
 }
 
 async function runExport(rec, kind) {
   const base = safeName(rec.name);
   const s = currentSheet(rec);
   const opts = { colorMode: rec.colorMode, modelPaper: rec.modelPaper };
-  const labels = { pdfAll: 'Making PDF', pdfOne: 'Making PDF', png: 'Making PNG', glb: 'Making 3D model', pdf3d: 'Making 3D PDF' };
+  const labels = { pdfAll: 'Making the PDF', pdfOne: 'Making the PDF', png: 'Making the PNG picture', glb: 'Making the 3D model', pdf3d: 'Making the 3D PDF' };
   busy(rec, labels[kind]);
-  await new Promise(r => setTimeout(r, 30));
+  await paint();
+  let fileName = '';
   try {
     if (kind === 'pdfAll') {
-      const data = await engine.exportPDF(rec.doc, { ...opts, sheets: rec.doc.sheets.map((_, i) => i) });
-      download(data, base + '.pdf', 'application/pdf');
+      const sheets = rec.pdfAllSheets && rec.pdfAllSheets.length ? rec.pdfAllSheets : rec.doc.sheets.map((_, i) => i);
+      const data = await engine.exportPDF(rec.doc, { ...opts, sheets });
+      download(data, fileName = base + '.pdf', 'application/pdf');
     } else if (kind === 'pdfOne') {
       const data = await engine.exportPDF(rec.doc, { ...opts, sheets: [rec.sheetIdx] });
-      download(data, base + '_' + safeName(s ? s.name : 'sheet') + '.pdf', 'application/pdf');
+      download(data, fileName = base + '_' + safeName(s ? s.name : 'sheet') + '.pdf', 'application/pdf');
     } else if (kind === 'png') {
       const dpi = parseInt($('.dpi', rec.el).value, 10) || 300;
       const data = await engine.exportPNG(rec.doc, rec.sheetIdx, { ...opts, dpi });
-      download(data, base + '_' + safeName(s ? s.name : 'sheet') + '_' + dpi + 'dpi.png', 'image/png');
+      download(data, fileName = base + '_' + safeName(s ? s.name : 'sheet') + '_' + dpi + 'dpi.png', 'image/png');
     } else if (kind === 'glb') {
       const data = await engine.exportGLB(rec.doc);
-      download(data, base + '.glb', 'model/gltf-binary');
+      download(data, fileName = base + '.glb', 'model/gltf-binary');
     } else if (kind === 'pdf3d') {
       const data = await engine.export3DPDF(rec.doc, opts);
-      download(data, base + '_3D.pdf', 'application/pdf');
+      download(data, fileName = base + '_3D.pdf', 'application/pdf');
     }
+    toast('Downloaded ' + fileName + '. Look in your Downloads folder.', false, 'ok');
   } catch (e) {
     console.error(e);
-    toast('Sorry, that download failed: ' + (e && e.message ? e.message : 'unknown error'), true);
+    toast('The download could not be made. ' + (e && e.message ? e.message : 'Unknown error.') + ' Try another option or reload the page.', true);
   } finally { busy(rec, null); }
 }
 
 // ---------- recent files ----------
+const clearAllBtn = $('#clearAll');
 async function renderRecent() {
   let items = [];
-  try { items = await listFiles(); } catch (e) { recentList.innerHTML = '<li class="empty">Recent files are not available in this browser.</li>'; return; }
+  try { items = await listFiles(); } catch (e) {
+    recentList.innerHTML = `<li class="empty"><span class="file-tile">${icon('info')}</span><div><strong>Recent files are not available</strong><span>This browser does not allow saving files here, for example in a private window.</span></div></li>`;
+    clearAllBtn.disabled = true;
+    return;
+  }
   recentList.innerHTML = '';
-  if (!items.length) { recentList.innerHTML = '<li class="empty">No files yet. Files you open will appear here.</li>'; return; }
+  clearAllBtn.disabled = !items.length;
+  if (!items.length) {
+    recentList.innerHTML = `<li class="empty"><span class="file-tile">${icon('drawing')}</span><div><strong>No recent files yet</strong><span>Drawings you open are listed here, so you can open them again in one click.</span></div></li>`;
+    return;
+  }
   for (const it of items) {
     const li = document.createElement('li');
-    li.innerHTML = `<div class="meta"><div class="fname"></div><div class="sub"></div></div>
-      <button class="btn small open" type="button">Open again</button>
-      <button class="btn small ghost del" type="button">Delete</button>`;
+    li.innerHTML = `<span class="file-tile">${icon('drawing')}</span>
+      <div class="meta"><div class="fname"></div><div class="sub"><span class="size"></span><span class="date"></span></div></div>
+      <div class="actions">
+        <button class="btn small open" type="button">${icon('open')}<span>Open again</span></button>
+        <button class="btn small ghost del" type="button">${icon('trash')}<span>Delete</span></button>
+      </div>`;
     $('.fname', li).textContent = it.name;
-    $('.sub', li).textContent = fmtSize(it.size) + ' · ' + fmtDate(it.date);
+    $('.fname', li).title = it.name;
+    $('.size', li).textContent = fmtSize(it.size);
+    $('.date', li).textContent = 'Opened ' + fmtDate(it.date);
+    $('.open', li).setAttribute('aria-label', 'Open ' + it.name + ' again');
+    $('.del', li).setAttribute('aria-label', 'Delete ' + it.name + ' from recent files');
     $('.open', li).onclick = async () => {
       const r = await getFile(it.id);
-      if (!r) { toast('That file is no longer stored.', true); renderRecent(); return; }
+      if (!r) { toast('That file is no longer stored in this browser.', true); renderRecent(); return; }
       openDoc(r.name, r.bytes, false);
       window.scrollTo({ top: 0, behavior: 'smooth' });
     };
-    $('.del', li).onclick = async () => { await removeFile(it.id); renderRecent(); };
+    $('.del', li).onclick = async () => { await removeFile(it.id); renderRecent(); toast('Removed ' + it.name + ' from recent files.'); };
     recentList.appendChild(li);
   }
 }
-$('#clearAll').onclick = async () => {
+clearAllBtn.onclick = async () => {
   if (!confirm('Remove all recent files from this browser?')) return;
   await clearFiles(); renderRecent();
+  toast('Recent files cleared.', false, 'ok');
 };
 renderRecent();
 

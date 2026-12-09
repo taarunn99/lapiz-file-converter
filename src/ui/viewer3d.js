@@ -4,7 +4,7 @@ export async function create3DViewer(container, meshes) {
   const { OrbitControls } = await import('three/examples/jsm/controls/OrbitControls.js');
   const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
   renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
-  renderer.setClearColor(0xffffff, 1);
+  renderer.setClearColor(0xf3f6fb, 1);
   container.innerHTML = '';
   container.appendChild(renderer.domElement);
   const scene = new THREE.Scene();
