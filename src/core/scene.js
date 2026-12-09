@@ -4,7 +4,7 @@ import {
   IDENT, mmul, apply, applyP, applyDir, translate, scale, rotZ, ocsMatrix, meanScale, Path3, arcToPath, bulgeTo, det3,
   vlen, vnorm, vcross,
 } from './math3.js';
-import { decodeTextCodes, parseMText } from './text.js';
+import { decodeTextCodes, parseMText, bidiRuns } from './text.js';
 import { evalSpline, interpolateFitSpline } from './spline.js';
 import { buildHatch } from './hatch.js';
 
@@ -144,22 +144,36 @@ export function buildDrawing(db, fonts, extra = {}) {
   function emitTextRun(out, ctx, props, e, str, fontKey, origin, xd, yd, h, wf, oblique, deco) {
     if (!str) return 0;
     textStrings.push(str);
-    const fm = fonts.metrics(fontKey);
-    const em = h / fm.cap;
+    // fontKey: a face from fonts.face() (real font metrics + substitute key) or a plain substitute key
+    const face = typeof fontKey === 'string' ? fonts.faceForKey(fontKey) : fontKey;
+    const fm = fonts.metrics(face.key);
+    const ey = h / fm.cap; // vertical em: capitals of the substitute are exactly h tall, as in AutoCAD
     let x = 0;
-    for (const run of fonts.runs(str, fontKey)) {
-      const rm = fonts.metrics(run.key);
-      const emR = h / fm.cap; // keep the size of the primary font
-      const w = fonts.width(run.s, run.key) * emR * wf;
-      const o = [origin[0] + xd[0] * x, origin[1] + xd[1] * x, origin[2] + xd[2] * x];
+    // right-to-left text (Arabic, Hebrew): level runs in visual order; each run is shaped and reversed by the font engine
+    const bidi = bidiRuns(str);
+    const fruns = bidi ? bidi.flatMap(b => { const r = fonts.runs(b.s, face.key).map(x => ({ ...x, rtl: b.rtl })); return b.rtl ? r.reverse() : r; }) : fonts.runs(str, face.key);
+    for (const run of fruns) {
+      // horizontal size follows the real font's widths so the length matches AutoCAD
+      const w = fonts.runWidth(run.s, run.key, face) * h * wf;
+      const sw = fonts.width(run.s, run.key);
+      let ex = sw > 1e-12 ? w / sw : ey * wf, dx = 0;
+      if (face.shx && run.key === face.key) {
+        // SHX: put the substitute's ink exactly where the SHX glyphs' ink is (their side bearings differ)
+        const a = fonts.shxInk(run.s, face), b = a && fonts.inkSpan(run.s, run.key);
+        if (a && b) { ex = (a[1] - a[0]) * h * wf / (b[1] - b[0]); dx = a[0] * h * wf - b[0] * ex; }
+      }
+      const eyR = run.key === face.key ? ey : h * (face.em || 1 / fm.cap);
+      const o = [origin[0] + xd[0] * (x + dx), origin[1] + xd[1] * (x + dx), origin[2] + xd[2] * (x + dx)];
       const tanO = Math.tan(oblique || 0);
-      const ax = [xd[0] * emR * wf, xd[1] * emR * wf, xd[2] * emR * wf];
-      const ay = [(yd[0] + xd[0] * tanO) * emR, (yd[1] + xd[1] * tanO) * emR, (yd[2] + xd[2] * tanO) * emR];
+      const ax = [xd[0] * ex, xd[1] * ex, xd[2] * ex];
+      const ay = [(yd[0] + xd[0] * tanO) * eyR, (yd[1] + xd[1] * tanO) * eyR, (yd[2] + xd[2] * tanO) * eyR];
       const p = mkBase(ctx, props, e);
       p.t = 'text'; p.s = run.s; p.font = run.key; p.org = o; p.ax = ax; p.ay = ay;
+      // PDF text layer: the characters in glyph (visual) order, like a correct ToUnicode map would give; text extractors
+      // turn right-to-left runs back into reading order (the shaped Arabic glyphs alone cannot be mapped back)
+      if (bidi) p.actual = run.rtl ? Array.from(run.s).reverse().join('') : run.s;
       out.push(p);
       x += w;
-      void rm;
     }
     const total = x;
     if (deco && (deco.underline || deco.overline || deco.strike)) {
@@ -171,9 +185,9 @@ export function buildDrawing(db, fonts, extra = {}) {
     return total;
   }
   function textWidth(str, fontKey, h, wf) {
-    const fm = fonts.metrics(fontKey); const em = h / fm.cap;
-    let w = 0; for (const r of fonts.runs(str, fontKey)) w += fonts.width(r.s, r.key);
-    return w * em * wf;
+    const face = typeof fontKey === 'string' ? fonts.faceForKey(fontKey) : fontKey;
+    let w = 0; for (const r of fonts.runs(str, face.key)) w += fonts.runWidth(r.s, r.key, face);
+    return w * h * wf;
   }
 
   // TEXT / ATTRIB / ATTDEF
@@ -184,7 +198,7 @@ export function buildDrawing(db, fonts, extra = {}) {
     let h = tb.textHeight > 0 ? tb.textHeight : (st.fixedTextHeight > 0 ? st.fixedTextHeight : 2.5);
     let wf = tb.xScale > 0 ? tb.xScale : (st.widthFactor > 0 ? st.widthFactor : 1);
     const oblique = tb.obliqueAngle || 0;
-    const fontKey = fonts.pick(st.font || st.extendedFont, false);
+    const fontKey = fonts.face(st.font || st.extendedFont, false);
     const runs = decodeTextCodes(overrideStr != null ? overrideStr : tb.text);
     const full = runs.map(r => r.text).join('');
     if (!full.trim()) return;
@@ -196,7 +210,7 @@ export function buildDrawing(db, fonts, extra = {}) {
     let rot = tb.rotation || 0;
     let width = textWidth(full, fontKey, h, wf);
     let anchor = p1;
-    const fm = fonts.metrics(fontKey);
+    const fm = fonts.metrics(fontKey.key);
     if (halign === 3 || halign === 5) { // aligned / fit
       const dx = p2[0] - p1[0], dy = p2[1] - p1[1], L = Math.hypot(dx, dy);
       if (L > 1e-9 && width > 1e-12) {
@@ -205,13 +219,14 @@ export function buildDrawing(db, fonts, extra = {}) {
         if (halign === 3) { h *= f; wf *= 1; } else wf *= f;
         width = L;
       }
-      anchor = p1;
+      // backward text is mirrored about its start, so it runs from p2 back to p1 (keeps it between the two points)
+      anchor = (tb.generationFlag & 2) && L > 1e-9 ? p2 : p1;
     } else if (halign !== 0 || valign !== 0) anchor = p2;
     // local offsets
     let ox = 0, oy = 0;
     if (halign === 1 || halign === 4) ox = -width / 2; else if (halign === 2) ox = -width;
     if (halign === 4 && valign === 0) oy = -h / 2; // MIDDLE: vertical middle of cap height
-    else if (valign === 1) oy = fm.desc / fm.cap * h; // bottom
+    else if (valign === 1) oy = (fontKey.shx ? fontKey.shx.desc / fontKey.shx.cap : fm.desc / fm.cap) * h; // bottom
     else if (valign === 2) oy = -h / 2;
     else if (valign === 3) oy = -h;
     if (halign === 3 || halign === 5) ox = 0;
@@ -239,25 +254,33 @@ export function buildDrawing(db, fonts, extra = {}) {
     const st = styleOf(e.styleName);
     const baseH = e.textHeight > 0 ? e.textHeight : (st.fixedTextHeight > 0 ? st.fixedTextHeight : 2.5);
     const baseWf = st.widthFactor > 0 ? st.widthFactor : 1;
-    const baseFont = fonts.pick(st.font || st.extendedFont, false);
+    const baseFont = fonts.face(st.font || st.extendedFont, false);
     const paras = parseMText(e.text);
     const boxW = e.rectWidth > 0 ? e.rectWidth : 0;
     const spacingF = (e.lineSpacing > 0 ? e.lineSpacing : 1);
     // layout lines: each line = { items:[{kind, str, font, h, wf, color, x, deco, stack}], width, h }
     const lines = [];
     for (const para of paras) {
-      let line = { items: [], width: 0, h: baseH, align: para.align };
-      const pushLine = () => { lines.push(line); line = { items: [], width: 0, h: baseH, align: para.align }; };
+      // paragraph indents (MTEXT \p codes): first line starts at l + i, the next lines at l; r narrows the wrap width
+      const pin = para.ind || {}, indL = pin.l || 0, indF = indL + (pin.i || 0), indR = pin.r || 0;
+      const lim = boxW ? boxW - indR : 0;
+      let line = { items: [], width: indF, x0: indF, rind: indR, h: baseH, align: para.align };
+      const pushLine = () => { lines.push(line); line = { items: [], width: indL, x0: indL, rind: indR, h: baseH, align: para.align }; };
       for (const it of para.items) {
         const h = (it.h || baseH) * (it.hRel || 1);
         const wf = it.wf || baseWf;
-        const font = it.font ? fonts.pick(it.font, it.bold) : baseFont;
-        if (it.tab) { const tabW = baseH * 4; const nx = Math.ceil((line.width + 1e-9) / tabW) * tabW; line.width = nx; continue; }
+        const font = it.font ? fonts.face(it.font, it.bold) : baseFont;
+        if (it.tab) {
+          const stop = (pin.tabs || []).find(t => t.x > line.width + 1e-9);
+          const tabW = baseH * 4;
+          line.width = stop ? stop.x : Math.ceil((line.width + 1e-9) / tabW) * tabW;
+          continue;
+        }
         if (it.stack) {
           const sh = h * 0.7;
           const wa = textWidth(it.stack.a, font, sh, wf), wb = textWidth(it.stack.b, font, sh, wf);
-          const w = Math.max(wa, wb) + h * 0.2;
-          if (boxW && line.width + w > boxW + 1e-9 && line.items.length) pushLine();
+          const w = it.stack.type === '#' ? wa + wb + h * 0.4 : Math.max(wa, wb) + h * 0.2;
+          if (boxW && line.width + w > lim + 1e-9 && line.items.length) pushLine();
           line.items.push({ stack: it.stack, font, h, wf, color: it.color, x: line.width, w, wa, wb });
           line.width += w; line.h = Math.max(line.h, h);
           continue;
@@ -277,10 +300,10 @@ export function buildDrawing(db, fonts, extra = {}) {
           if (!wd) continue;
           const cand = cur + wd;
           const wc = textWidth(cand, font, h, wf);
-          if (curX + wc > boxW + 1e-6 && (cur.trim() || line.items.length) && !/^\s+$/.test(wd)) {
+          if (curX + wc > lim + 1e-6 && (cur.trim() || line.items.length) && !/^\s+$/.test(wd)) {
             if (cur) { const w = textWidth(cur.replace(/\s+$/, ''), font, h, wf); line.items.push({ str: cur.replace(/\s+$/, ''), font, h, wf, color: it.color, x: curX, w, deco: it, oblique: it.oblique }); line.width = curX + w; line.h = Math.max(line.h, h); }
             pushLine();
-            cur = wd; curX = 0;
+            cur = wd; curX = line.width;
           } else cur = cand;
         }
         if (cur) { const w = textWidth(cur, font, h, wf); line.items.push({ str: cur, font, h, wf, color: it.color, x: curX, w, deco: it, oblique: it.oblique }); line.width = curX + w; line.h = Math.max(line.h, h); }
@@ -291,7 +314,7 @@ export function buildDrawing(db, fonts, extra = {}) {
     while (lines.length > 1 && !lines[lines.length - 1].items.length) lines.pop();
     for (const ln of lines) for (const it of ln.items) if (it.str) textStrings.push(it.str);
     if (!lines.some(l => l.items.some(it => (it.str && it.str.trim()) || it.stack))) return;
-    const fm = fonts.metrics(baseFont);
+    const fm = fonts.metrics(baseFont.key);
     const capF = 1;
     // baselines
     const lineGap = baseH * (5 / 3) * spacingF;
@@ -336,14 +359,22 @@ export function buildDrawing(db, fonts, extra = {}) {
     lines.forEach((ln, i) => {
       let lx = 0;
       const al = ln.align || (col === 0 ? 'l' : col === 1 ? 'c' : 'r');
-      if (al === 'c') lx = (refW - ln.width) / 2; else if (al === 'r') lx = refW - ln.width;
+      // centre / right within the paragraph's indents (x0 = start of this line, rind = right indent)
+      const x0 = ln.x0 || 0, cw = ln.width - x0, rlim = refW - (ln.rind || 0);
+      if (al === 'c') lx = (rlim - x0 - cw) / 2; else if (al === 'r') lx = rlim - x0 - cw;
       for (const it of ln.items) {
         const c = it.color ? (it.color.aci != null ? (it.color.aci === 0 ? ctx.byBlock.color : it.color.aci === 256 ? props.color : { rgb: ACI[it.color.aci] || ACI[7], aci: it.color.aci }) : { rgb: rgbInt(it.color.rgb), aci: null }) : props.color;
         const pr = { ...props, color: c };
         const bx = lx + it.x - ax, by = ys[i] - ay;
         if (it.stack) {
           const sh = it.h * 0.7;
-          if (it.stack.type === '^') {
+          if (it.stack.type === '#') {
+            // diagonal fraction: numerator up left, slash, denominator down right
+            emitTextRun(out, ctx, pr, e, it.stack.a, it.font, W(bx, by + it.h * 0.45), XD, YD, sh, it.wf, 0);
+            emitTextRun(out, ctx, pr, e, it.stack.b, it.font, W(bx + it.wa + it.h * 0.4, by - it.h * 0.15), XD, YD, sh, it.wf, 0);
+            const pth = new Path3(); pth.moveTo(W(bx + it.wa + it.h * 0.05, by - it.h * 0.15)); pth.lineTo(W(bx + it.wa + it.h * 0.35, by + it.h * 1.15));
+            emitPath(out, ctx, pr, e, pth, { nodash: true });
+          } else if (it.stack.type === '^') {
             // superscript/subscript tolerance style
             emitTextRun(out, ctx, pr, e, it.stack.a, it.font, W(bx, by + it.h * 0.45), XD, YD, sh, it.wf, 0);
             emitTextRun(out, ctx, pr, e, it.stack.b, it.font, W(bx, by - it.h * 0.25), XD, YD, sh, it.wf, 0);
@@ -668,28 +699,95 @@ export function buildDrawing(db, fonts, extra = {}) {
     // end caps
     void closed;
   }
+  // TOLERANCE (feature control frame), laid out like AutoCAD: the insertion point is the middle of the left edge of
+  // the first row, each row is 2 x text height tall, every non-empty field (separated by %%v) gets its own compartment
+  // (text width + one text height), empty fields get none; rows are separated by ^J. GD&T symbols ({\Fgdt;x}) are
+  // drawn as vector shapes like gdt.shx (no bundled font has all of them).
   function tolerance(out, ctx, e) {
     const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
     const ds = dimstyles.get(String(e.styleName || '').toLowerCase()) || {};
     const h = (ds.DIMTXT > 0 ? ds.DIMTXT : (H.DIMTXT > 0 ? H.DIMTXT : 2.5)) * ((ds.DIMSCALE > 0 ? ds.DIMSCALE : 1));
-    const txt = String(e.text || '').replace(/\{\\Fgdt;(.)\}/gi, (m, c) => GDT[c] || c).replace(/%%v/gi, ' | ');
-    const lines = txt.split(/\n|\^J/);
     // DXF leaves out group 11 when the direction is the default (1,0,0); LibreDWG then gives (0,0,0)
     const xa = e.xAxisDirection || {};
     const x = vlen([xa.x || 0, xa.y || 0, xa.z || 0]) > 1e-12 ? vnorm([xa.x, xa.y, xa.z || 0]) : [1, 0, 0];
     const N = e.extrusionDirection ? vnorm([e.extrusionDirection.x, e.extrusionDirection.y, e.extrusionDirection.z]) : [0, 0, 1];
     const y = vnorm(vcross(N, x));
-    const fontKey = 'sans';
-    lines.forEach((ln, i) => {
-      const o = [e.insertionPoint.x + y[0] * (-h * 1.5 - i * h * 2), e.insertionPoint.y + y[1] * (-h * 1.5 - i * h * 2), (e.insertionPoint.z || 0) + y[2] * (-h * 1.5 - i * h * 2)];
-      const org = apply(ctx.M, o[0] + x[0] * h * 0.5, o[1] + x[1] * h * 0.5, o[2] + x[2] * h * 0.5);
-      const w = emitTextRun(out, ctx, props, e, ln, fontKey, org, applyDir(ctx.M, ...x), applyDir(ctx.M, ...y), h, 1, 0);
-      const p = new Path3();
-      const c0 = [o[0] - y[0] * h * 0.5, o[1] - y[1] * h * 0.5, o[2] - y[2] * h * 0.5];
-      const corners = [c0, [c0[0] + x[0] * (w + h), c0[1] + x[1] * (w + h), c0[2] + x[2] * (w + h)]];
-      const top = corners.map(c => [c[0] + y[0] * h * 2, c[1] + y[1] * h * 2, c[2] + y[2] * h * 2]);
-      p.moveTo(apply(ctx.M, ...corners[0])); p.lineTo(apply(ctx.M, ...corners[1])); p.lineTo(apply(ctx.M, ...top[1])); p.lineTo(apply(ctx.M, ...top[0])); p.close();
-      emitPath(out, ctx, props, e, p, { nodash: true });
+    const ins = e.insertionPoint;
+    const P = (lx, ly) => apply(ctx.M, ins.x + x[0] * lx + y[0] * ly, ins.y + x[1] * lx + y[1] * ly, (ins.z || 0) + x[2] * lx + y[2] * ly);
+    const XD = applyDir(ctx.M, ...x), YD = applyDir(ctx.M, ...y);
+    const face = fonts.face(styleOf('standard').font || styleOf('standard').extendedFont, false);
+    const seg = (pts) => { const p = new Path3(); pts.forEach((q, i) => (i ? p.lineTo(P(q[0], q[1])) : p.moveTo(P(q[0], q[1])))); emitPath(out, ctx, props, e, p, { nodash: true }); };
+    // split a field into GD&T symbols and plain text
+    const parts = (f) => {
+      const res = []; let m; const re = /\{\\Fgdt;([^}]*)\}|\\Fgdt;(\w)/gi; let last = 0;
+      while ((m = re.exec(f))) {
+        if (m.index > last) res.push({ t: decodeTextCodes(f.slice(last, m.index)).map(r => r.text).join('') });
+        for (const c of (m[1] != null ? m[1] : m[2])) res.push({ sym: c.toLowerCase() });
+        last = re.lastIndex;
+      }
+      if (last < f.length) res.push({ t: decodeTextCodes(f.slice(last)).map(r => r.text).join('') });
+      return res.filter(r => r.sym || r.t);
+    };
+    const partW = (r) => (r.sym ? (GDT_SHAPES[r.sym] ? h * 1.1 : textWidth(r.sym.toUpperCase(), face, h, 1)) : textWidth(r.t, face, h, 1));
+    const drawField = (ps, x0, yc) => {
+      let cx = x0;
+      for (const r of ps) {
+        const w = partW(r);
+        if (r.sym && GDT_SHAPES[r.sym]) gdtSymbol(r.sym, cx + h * 0.05, yc - h / 2, h);
+        else emitTextRun(out, ctx, props, e, r.sym ? r.sym.toUpperCase() : r.t, face, P(cx, yc - h / 2), XD, YD, h, 1, 0);
+        cx += w;
+      }
+    };
+    const gdtSymbol = (c, x0, b, s) => {
+      const U = (u, v) => [x0 + u * s, b + v * s];
+      const circ = (cu, cv, r) => { const p = new Path3(); const c0 = P(x0 + cu * s, b + cv * s); arcToPath(p, c0, [XD[0] * r * s, XD[1] * r * s, XD[2] * r * s], [YD[0] * r * s, YD[1] * r * s, YD[2] * r * s], 0, Math.PI * 2); p.close(); emitPath(out, ctx, props, e, p, { nodash: true }); };
+      const half = (cu, cv, r, closed) => { const p = new Path3(); const c0 = P(x0 + cu * s, b + cv * s); arcToPath(p, c0, [XD[0] * r * s, XD[1] * r * s, XD[2] * r * s], [YD[0] * r * s, YD[1] * r * s, YD[2] * r * s], 0, Math.PI); if (closed) p.close(); emitPath(out, ctx, props, e, p, { nodash: true }); };
+      const L = (...uv) => seg(uv.map(q => U(q[0], q[1])));
+      const arrow = (u0, v0, u1, v1) => { L([u0, v0], [u1, v1]); const a = Math.atan2(v1 - v0, u1 - u0); for (const da of [2.7, -2.7]) L([u1, v1], [u1 + 0.3 * Math.cos(a + da), v1 + 0.3 * Math.sin(a + da)]); };
+      switch (c) {
+        case 'a': L([1, 0], [0, 0], [0.87, 0.5]); break; // angularity
+        case 'b': L([0, 0], [1, 0]); L([0.5, 0], [0.5, 1]); break; // perpendicularity
+        case 'c': L([0, 0.15], [0.7, 0.15], [1, 0.85], [0.3, 0.85], [0, 0.15]); break; // flatness
+        case 'd': half(0.5, 0.15, 0.5, true); break; // profile of a surface
+        case 'e': circ(0.5, 0.5, 0.5); break; // circularity
+        case 'f': L([0.1, 0], [0.5, 1]); L([0.5, 0], [0.9, 1]); break; // parallelism
+        case 'g': circ(0.5, 0.5, 0.33); L([0, 0], [0.4, 1]); L([0.6, 0], [1, 1]); break; // cylindricity
+        case 'h': arrow(0.1, 0, 0.9, 0.9); break; // circular runout
+        case 'i': L([0, 0.5], [1, 0.5]); L([0.2, 0.15], [0.8, 0.15]); L([0.2, 0.85], [0.8, 0.85]); break; // symmetry
+        case 'j': circ(0.5, 0.5, 0.33); L([0, 0.5], [1, 0.5]); L([0.5, 0], [0.5, 1]); break; // position
+        case 'k': half(0.5, 0.15, 0.5, false); break; // profile of a line
+        case 'n': circ(0.5, 0.5, 0.4); L([0.05, 0], [0.95, 1]); break; // diameter
+        case 'r': circ(0.5, 0.5, 0.5); circ(0.5, 0.5, 0.25); break; // concentricity
+        case 't': arrow(0, 0, 0.45, 0.9); arrow(0.45, 0, 0.9, 0.9); L([0, 0], [0.45, 0]); break; // total runout
+        case 'u': L([0, 0.5], [1, 0.5]); break; // straightness
+        case 'l': case 'm': case 'p': case 's': { // LMC, MMC, projected zone, RFS: letter in a circle
+          circ(0.5, 0.5, 0.5);
+          const lw = textWidth(c.toUpperCase(), face, s * 0.6, 1);
+          emitTextRun(out, ctx, props, e, c.toUpperCase(), face, P(x0 + 0.5 * s - lw / 2, b + 0.2 * s), XD, YD, s * 0.6, 1, 0);
+          break;
+        }
+        default: break;
+      }
+    };
+    const rows = String(e.text || '').split(/\^J|\r?\n/).map(r => r.split(/%%v/i));
+    const firstOf = (r) => (r && r[0] ? r[0].replace(/\\F[gG][dD][tT];/g, '\\Fgdt;') : '');
+    const join = rows.length > 1 && firstOf(rows[0]) !== '' && firstOf(rows[0]) === firstOf(rows[1]);
+    let rowY = 0;
+    rows.forEach((fields, k) => {
+      let cx = h / 2; const divs = [0];
+      fields.forEach((f, i) => {
+        if (!f) return;
+        const ps = parts(f);
+        const w = ps.reduce((a, r) => a + partW(r), 0);
+        if (!(join && k === 1 && i === 0)) drawField(ps, cx, rowY - (join && k === 0 && i === 0 ? h : 0));
+        cx += w + h;
+        divs.push(cx - h / 2);
+      });
+      if (divs.length < 2) return; // empty row: no frame
+      for (const d of divs) seg([[d, rowY - h], [d, rowY + h]]);
+      seg([[join && k === 1 ? divs[1] : divs[0], rowY + h], [divs[divs.length - 1], rowY + h]]);
+      seg([[join && k === 0 ? divs[1] : divs[0], rowY - h], [divs[divs.length - 1], rowY - h]]);
+      rowY -= 2 * h;
     });
   }
   function attrib(out, ctx, e) {
@@ -988,4 +1086,7 @@ function subdivideMesh(V, F, levels) {
   return { V: P.map(q => ({ x: q[0], y: q[1], z: q[2] })), F: FF };
 }
 
-const GDT = { a: '∠', b: '⟂', c: '▱', d: '⌒', e: '○', f: '∥', g: '⌭', h: '↗', i: '⌯', j: '⊕', k: '⌓', l: 'Ⓛ', m: 'Ⓜ', n: '⌀', p: 'Ⓟ', r: '◎', s: 'Ⓢ', t: '⌰', u: '—' };
+// gdt.shx codes drawn as shapes in tolerance(): a angularity, b perpendicularity, c flatness, d surface profile, e circularity,
+// f parallelism, g cylindricity, h circular runout, i symmetry, j position, k line profile, l LMC, m MMC, n diameter,
+// p projected zone, r concentricity, s RFS, t total runout, u straightness
+const GDT_SHAPES = { a: 1, b: 1, c: 1, d: 1, e: 1, f: 1, g: 1, h: 1, i: 1, j: 1, k: 1, l: 1, m: 1, n: 1, p: 1, r: 1, s: 1, t: 1, u: 1 };

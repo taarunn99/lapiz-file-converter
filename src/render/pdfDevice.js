@@ -379,9 +379,17 @@ export class PdfDevice {
     return rest;
   }
 
-  text(str, fontKey, m, rgb, alpha) {
+  text(str, fontKey, m, rgb, alpha, actual) {
     if (!str) return;
     if (this._textOutside(str, fontKey, m)) return; // fully outside the viewport / page: not visible, not written
+    // Right-to-left text (f4-text): shaped Arabic glyphs cannot be mapped back to letters by ToUnicode, so give the
+    // text layer the characters of this glyph run (ActualText marked content, read by copy/search and pdftotext).
+    if (actual != null && !this._inActual) {
+      this.buf.push('/Span <</ActualText <FEFF' + utf16Hex(actual) + '>>> BDC');
+      this._inActual = true; this.text(str, fontKey, m, rgb, alpha); this._inActual = false;
+      this.buf.push('EMC');
+      return;
+    }
     let f = this.embedded.get(fontKey);
     if (!f || typeof f.then === 'function') {
       // not yet embedded: queue an async write slot
@@ -710,4 +718,11 @@ function assembleSfnt(tables) {
   const adj = (0xB1B0AFBA - checksum(out)) >>> 0;
   dv.setUint32(offsets.head + 8, adj);
   return out;
+}
+
+// UTF-16BE hex of a string (for ActualText)
+function utf16Hex(s) {
+  let h = '';
+  for (let i = 0; i < s.length; i++) h += s.charCodeAt(i).toString(16).toUpperCase().padStart(4, '0');
+  return h;
 }

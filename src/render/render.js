@@ -191,7 +191,7 @@ function drawPrims(prims, vt, device, styler, ctx) {
         const sz = Math.hypot(m[2], m[3]);
         if (sz < 0.01) break; // too small to see at any zoom of interest (<0.01 mm em)
         const st = styler(p, scale);
-        device.text(p.s, p.font, m, st.stroke || [0, 0, 0], st.alpha);
+        device.text(p.s, p.font, m, st.stroke || [0, 0, 0], st.alpha, p.actual);
         break;
       }
       case 'point': {

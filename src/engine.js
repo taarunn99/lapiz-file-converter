@@ -366,8 +366,43 @@ function rawCounts(dwgPtr) {
   return { objects, drawable };
 }
 
+// AutoCAD 2018+ DXF: MTEXT ends with a "101 Embedded Object" block (column data) whose group codes 10, 11, 40, 41, 71...
+// mean other things there. LibreDWG's DXF reader lets them overwrite the real insertion point, direction, height,
+// width and attachment, so the text lands at (1,0) huge and rotated. Drop that block from MTEXT entities before
+// reading (text DXF only; the bytes are kept as they are, codepage untouched).
+function stripMTextEmbeddedObjects(bytes) {
+  const pat = [69, 109, 98, 101, 100, 100, 101, 100, 32, 79, 98, 106, 101, 99, 116]; // "Embedded Object"
+  let found = false;
+  outer: for (let i = 0, n = bytes.length - pat.length; i <= n; i++) {
+    if (bytes[i] !== 69) continue;
+    for (let k = 1; k < pat.length; k++) if (bytes[i + k] !== pat[k]) continue outer;
+    found = true; break;
+  }
+  if (!found) return bytes;
+  // byte preserving string (one char per byte)
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 32768) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
+  const lines = s.split('\n');
+  const keep = [];
+  let ent = '', skipping = false, changed = false;
+  for (let i = 0; i + 1 < lines.length; i += 2) {
+    const code = parseInt(lines[i], 10), val = lines[i + 1].replace(/\r$/, '');
+    if (code === 0) { ent = val.trim(); skipping = false; }
+    else if (skipping && code >= 1000) skipping = false; // extended data after the block stays
+    else if (code === 101 && ent === 'MTEXT' && val.trim() === 'Embedded Object') { skipping = true; changed = true; }
+    if (!skipping) keep.push(lines[i], lines[i + 1]);
+  }
+  if (!changed) return bytes;
+  if (lines.length % 2) keep.push(lines[lines.length - 1]);
+  const t = keep.join('\n');
+  const out = new Uint8Array(t.length);
+  for (let i = 0; i < t.length; i++) out[i] = t.charCodeAt(i);
+  return out;
+}
+
 function readDb(bytes, fileName) {
   const isDxf = /\.dxf$/i.test(fileName) || isDxfText(bytes);
+  if (isDxf && !isBinaryDxf(bytes)) { try { bytes = stripMTextEmbeddedObjects(bytes); } catch (e) { /* read as is */ } }
   const dwg = lib.dwg_read_data(bytes, isDxf ? Dwg_File_Type.DXF : Dwg_File_Type.DWG);
   if (!dwg) throw new Error('This file could not be read. It may be damaged or not an AutoCAD drawing.');
   let db, extra, counts = null;
@@ -585,6 +620,9 @@ export async function openDrawing(buffer, fileName = 'drawing.dwg', opts = {}) {
 function isPreR13(b) {
   const m = String.fromCharCode(...b.subarray(0, 6));
   return m.startsWith('AC') && !(m.startsWith('AC10') && +m.slice(4, 6) >= 12);
+}
+function isBinaryDxf(b) {
+  return String.fromCharCode(...b.subarray(0, Math.min(22, b.length))).startsWith('AutoCAD Binary DXF');
 }
 function isDxfText(b) {
   const head = String.fromCharCode(...b.subarray(0, Math.min(64, b.length)));

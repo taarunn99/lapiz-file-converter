@@ -56,6 +56,7 @@ export class CanvasDevice {
     ctx.fillStyle = `rgb(${rgb[0] | 0},${rgb[1] | 0},${rgb[2] | 0})`;
     if (alpha != null && alpha < 1) ctx.globalAlpha = alpha;
     ctx.textBaseline = 'alphabetic';
+    if ('fontKerning' in ctx) ctx.fontKerning = 'none'; // same advances as the layout and the PDF (no kerning, like AutoCAD)
     ctx.fillText(str, 0, 0);
     ctx.restore();
   }
