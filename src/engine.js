@@ -3,6 +3,7 @@ import { Dwg_File_Type, LibreDwg } from '@mlightcad/libredwg-web';
 import { FontSet, FONT_FILES } from './core/fonts.js';
 import { buildDrawing } from './core/scene.js';
 import { buildSheets } from './core/sheets.js';
+import { scanDxfFixes, applyDxfFixes } from './core/dxffix.js';
 import { renderSheet, sheetGeometry, setSolidsModule } from './render/render.js';
 import { CanvasDevice, fontFamily } from './render/canvasDevice.js';
 import { plotColorFallback } from './render/colorfallback.js';
@@ -127,6 +128,191 @@ function readExtraInserts(dwgPtr, db) {
   return out;
 }
 
+// Data that libredwg-web leaves out of its conversion, read from the raw LibreDWG objects in one pass:
+// polygon meshes (POLYLINE_MESH) and HELIX entities (both dropped by the converter), the knot
+// parameterisation of fit point splines, and for R11 and older DWGs: erased entities, colour ByLayer
+// (no colour stored) and block references, which those files store as a block table index.
+function readLegacyExtras(dwgPtr, db, preR13, isDxf) {
+  const W = lib.wasmInstance;
+  const T = db.tables;
+  const layerName = new Map(T.LAYER.entries.map(l => [String(l.handle).toUpperCase(), l.name]));
+  const ltypeName = new Map(T.LTYPE.entries.map(l => [String(l.handle).toUpperCase(), l.name]));
+  // fit point splines and block references without a block name (any version) need the raw objects
+  let fitSplines = 0, unnamed = 0;
+  const count = (e) => {
+    if (e.type === 'SPLINE') { if (!(e.controlPoints && e.controlPoints.length)) fitSplines++; }
+    else if ((e.type === 'INSERT' || e.type === 'DIMENSION') && !e.name) unnamed++;
+  };
+  for (const e of db.entities) count(e);
+  for (const b of T.BLOCK_RECORD.entries) for (const e of b.entities || []) count(e);
+  const byHandle = new Map(); // converted entities (top level and block contents) by handle
+  if (fitSplines || unnamed || preR13) {
+    const visit = (e) => { const k = String(e.handle).toUpperCase(); const a = byHandle.get(k); if (a) a.push(e); else byHandle.set(k, [e]); };
+    for (const e of db.entities) visit(e);
+    for (const b of T.BLOCK_RECORD.entries) for (const e of b.entities || []) visit(e);
+  }
+  const brName = new Map(T.BLOCK_RECORD.entries.map(b => [String(b.handle).toUpperCase(), b.name]));
+  const insertOf = new Map(); // INSERT handle -> block record handle, from each block's list of its references (R2004+)
+  const val = (tio, f) => { try { const r = lib.dwg_dynapi_entity_value(tio, f); return r && r.success !== false ? r.data : undefined; } catch (e) { return undefined; } };
+  let owners = null;
+  const ms = T.BLOCK_RECORD.entries.find(b => /^\*model_space$/i.test(b.name));
+  const ownerOf = (own, h) => {
+    let o = own && own.absolute_ref != null ? hx(own.absolute_ref) : '';
+    if (!o || o === '0') { owners = owners || ownedEntityMap(dwgPtr); o = owners.get(h) || (ms ? String(ms.handle) : ''); }
+    return o;
+  };
+  const common = (obj) => {
+    const ent = W.dwg_object_to_entity(obj);
+    const h = hx(W.dwg_object_get_handle_object(obj).value);
+    const col = W.dwg_object_entity_get_color_object(ent);
+    const own = W.dwg_object_entity_get_ownerhandle_object(ent);
+    const lay = W.dwg_object_entity_get_layer_object_ref(ent);
+    const lt = W.dwg_object_entity_get_ltype_object_ref(ent);
+    const rgb = col && (col.method === 194 || ((col.rgb >>> 24) & 255) === 194) ? (col.rgb & 0xffffff) : undefined;
+    return {
+      handle: h, ownerBlockRecordSoftId: ownerOf(own, h),
+      layer: layerName.get(hx(lay && lay.handleref && lay.handleref.value)) || '0',
+      color: rgb, colorIndex: col && col.index != null ? col.index : 256,
+      lineType: ltypeName.get(hx(lt && lt.handleref && lt.handleref.value)) || '',
+      lineweight: W.dwg_object_entity_get_line_weight(ent), lineTypeScale: W.dwg_object_entity_get_ltype_scale(ent),
+      isVisible: !W.dwg_object_entity_get_invisible(ent), transparency: col && col.alpha,
+    };
+  };
+  const out = [];
+  const n = W.dwg_get_num_objects(dwgPtr);
+  const vertexOf = (o) => { const t = W.dwg_object_to_entity_tio(o); const p = val(t, 'point') || {}; return { x: p.x || 0, y: p.y || 0, z: p.z || 0, flag: val(t, 'flag') | 0 }; };
+  const polyMesh = (obj, i) => {
+    const tio = W.dwg_object_to_entity_tio(obj);
+    const flag = val(tio, 'flag') | 0, m = val(tio, 'num_m_verts') | 0, nn = val(tio, 'num_n_verts') | 0;
+    const md = val(tio, 'm_density') | 0, nd = val(tio, 'n_density') | 0;
+    let verts = [];
+    let s = W.get_first_owned_subentity(obj), k = 0;
+    while (s && k++ < 4000000) { if (/^VERTEX/.test(W.dwg_object_get_dxfname(s))) verts.push(vertexOf(s)); s = W.get_next_owned_subentity(obj, s); }
+    // R11 and older: the vertices follow the mesh in the entity stream up to SEQEND
+    if (!verts.length) for (let j = i + 1; j < n; j++) { const o = W.dwg_get_object(dwgPtr, j); if (!/^VERTEX/.test(W.dwg_object_get_dxfname(o))) break; verts.push(vertexOf(o)); }
+    let M = m, N = nn;
+    const fit = verts.filter(v => v.flag & 8), frame = verts.filter(v => !(v.flag & 16));
+    if ((flag & 4) && md > 1 && nd > 1 && fit.length === md * nd) { verts = fit; M = md; N = nd; } // smoothed surface (SURFU x SURFV)
+    else if (frame.length >= m * nn) verts = frame;
+    const meshIndex = meshCount++;
+    if (!(M > 0 && N > 0)) return null;
+    const e = { type: 'POLYLINE2D', ...common(obj), flag: flag | 16, meshMVertexCount: M, meshNVertexCount: N, vertices: verts, extrusionDirection: { x: 0, y: 0, z: 1 } };
+    if (verts.length < M * N) { if (verts.length || !isDxf) return null; e.dxfMeshIndex = meshIndex; } // DXF: vertices come from dxffix.js
+    return e;
+  };
+  let meshCount = 0;
+  const helix = (obj) => {
+    const tio = W.dwg_object_to_entity_tio(obj);
+    const nk = val(tio, 'num_knots') | 0, nc = val(tio, 'num_ctrl_pts') | 0;
+    const e = { type: 'SPLINE', ...common(obj), flag: (val(tio, 'splineflags') | 0) & ~1, degree: val(tio, 'degree') || 3, fitPoints: [], controlPoints: [], knots: [] };
+    if (nk > 0 && nc > 1) {
+      const pts = lib.dwg_ptr_to_point4d_array(val(tio, 'ctrl_pts'), nc) || [];
+      e.knots = Array.from(lib.dwg_ptr_to_double_array(val(tio, 'knots'), nk) || []);
+      e.controlPoints = pts.map(p => ({ x: p.x, y: p.y, z: p.z }));
+      if (val(tio, 'weighted')) e.weights = pts.map(p => p.w);
+    }
+    if (e.controlPoints.length < 2 || !e.knots.length) {
+      // no spline data: build the helix from its parameters (base radius from the start point, top radius, turns)
+      const c = val(tio, 'axis_base_pt'), s0 = val(tio, 'start_pt'), ax = val(tio, 'axis_vector') || { x: 0, y: 0, z: 1 };
+      const rt = val(tio, 'radius') || 0, turns = val(tio, 'turns') || 1, th = val(tio, 'turn_height') || 0, cw = (val(tio, 'handedness') | 0) === 0;
+      if (!c || !s0) return null;
+      const al = Math.hypot(ax.x, ax.y, ax.z) || 1, a = [ax.x / al, ax.y / al, ax.z / al];
+      const d = [s0.x - c.x, s0.y - c.y, s0.z - c.z], dn = d[0] * a[0] + d[1] * a[1] + d[2] * a[2];
+      const u = [d[0] - a[0] * dn, d[1] - a[1] * dn, d[2] - a[2] * dn], rb = Math.hypot(...u);
+      if (!(rb > 0)) return null;
+      const ux = u.map(q => q / rb), vy = [a[1] * ux[2] - a[2] * ux[1], a[2] * ux[0] - a[0] * ux[2], a[0] * ux[1] - a[1] * ux[0]];
+      const steps = Math.max(16, Math.ceil(turns * 72));
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps, ang = (cw ? -1 : 1) * 2 * Math.PI * turns * t, r = rb + (rt - rb) * t, h = dn + th * turns * t;
+        const cs = Math.cos(ang) * r, sn = Math.sin(ang) * r;
+        e.fitPoints.push({ x: c.x + ux[0] * cs + vy[0] * sn + a[0] * h, y: c.y + ux[1] * cs + vy[1] * sn + a[1] * h, z: c.z + ux[2] * cs + vy[2] * sn + a[2] * h });
+      }
+      e.type = 'POLYLINE3D'; e.flag = 0; e.vertices = e.fitPoints.map(p => ({ ...p, flag: 32 })); e.fitPoints = [];
+    }
+    return e;
+  };
+  const blockHeaders = [], blockRefs = [], erased = new Set(), noColor = new Set(), unresolved = [];
+  for (let i = 0; i < n; i++) {
+    const obj = W.dwg_get_object(dwgPtr, i);
+    const ft = W.dwg_object_get_fixedtype(obj);
+    try {
+      if (ft === 30) { const m = polyMesh(obj, i); if (m) out.push(m); } // POLYLINE_MESH
+      else if (ft === 645) { const h = helix(obj); if (h) out.push(h); } // HELIX
+      else if (ft === 36 && fitSplines) { // SPLINE: knot parameterisation of fit point splines (0 chord, 1 square root, 2 uniform)
+        const a = byHandle.get(hx(W.dwg_object_get_handle_object(obj).value));
+        if (a && !(a[0].controlPoints && a[0].controlPoints.length)) { const kp = val(W.dwg_object_to_entity_tio(obj), 'knotparam'); for (const e of a) e.knotParameterization = kp | 0; }
+      }
+      if (unnamed && !preR13) {
+        if (ft === 7 || ft === 8) { // INSERT / MINSERT whose block the converter could not name: resolve its block_header handle
+          const h = hx(W.dwg_object_get_handle_object(obj).value), a = byHandle.get(h);
+          if (a && !a[0].name) {
+            const ref = val(W.dwg_object_to_entity_tio(obj), 'block_header');
+            let nm = null;
+            if (ref) {
+              try { const abs = lib.dwg_ref_get_absref(ref); if (abs) nm = brName.get(hx(abs)); } catch (e) { /* null reference */ }
+              if (!nm) { const ho = W.dwg_ref_get_handle_object(ref); if (ho && ho.value) nm = brName.get(hx(ho.value)); }
+            }
+            if (nm) { for (const e of a) e.name = nm; } else unresolved.push(h);
+          }
+        } else if (ft === 49) {
+          const tio = W.dwg_object_to_object_tio(obj), ni = val(tio, 'num_inserts') | 0;
+          if (ni > 0) {
+            const bh = hx(W.dwg_object_get_handle_object(obj).value);
+            for (const r of lib.dwg_ptr_to_object_ref_ptr_array(val(tio, 'inserts'), ni) || []) { try { const abs = lib.dwg_ref_get_absref(r); if (abs) insertOf.set(hx(abs), bh); } catch (e) { /* skip */ } }
+          }
+        }
+      }
+      if (!preR13) continue;
+      if (ft === 49) { blockHeaders.push(hx(W.dwg_object_get_handle_object(obj).value)); continue; }
+      if (W.dwg_object_get_supertype(obj) !== 0) continue;
+      const h = hx(W.dwg_object_get_handle_object(obj).value);
+      if (W.dwg_object_get_type(obj) & 0x80) erased.add(h); // R11: negative entity type = erased
+      const tio = W.dwg_object_to_entity_tio(obj);
+      const fr = lib.dwg_dynapi_common_value(tio, 'flag_r11');
+      if (fr && fr.success !== false && !(fr.data & 1)) noColor.add(h); // no colour stored: ByLayer
+      if (ft === 7 || (ft >= 20 && ft <= 26)) { // INSERT, DIMENSION_*: block given by its table index
+        const ref = val(tio, ft === 7 ? 'block_header' : 'block');
+        if (ref) { const ix = lib.dwg_ptr_to_uint16_t_array(ref + 40, 1); if (ix && ix.length) blockRefs.push([h, ix[0]]); }
+      }
+      if (ft === 7 && val(tio, 'has_attribs')) { // the ATTRIBs follow their INSERT up to SEQEND
+        const atts = [];
+        for (let j = i + 1; j < n; j++) {
+          const o = W.dwg_get_object(dwgPtr, j);
+          if (W.dwg_object_get_dxfname(o) !== 'ATTRIB') break;
+          if (W.dwg_object_get_type(o) & 0x80) continue;
+          const t = W.dwg_object_to_entity_tio(o);
+          const fo = lib.dwg_dynapi_common_value(t, 'flag_r11');
+          const a = { type: 'ATTRIB', ...common(o), tag: val(t, 'tag'), flags: val(t, 'flags') | 0, text: {
+            text: val(t, 'text_value') || '', startPoint: val(t, 'ins_pt'), endPoint: val(t, 'alignment_pt'), textHeight: val(t, 'height'),
+            rotation: val(t, 'rotation') || 0, xScale: val(t, 'width_factor'), obliqueAngle: val(t, 'oblique_angle') || 0,
+            styleName: (() => { try { return lib.dwg_entity_text_get_style_name(t); } catch (e) { return ''; } })(),
+            generationFlag: val(t, 'generation') | 0, halign: val(t, 'horiz_alignment') | 0, valign: val(t, 'vert_alignment') | 0,
+            elevation: val(t, 'elevation') || 0, extrusionDirection: val(t, 'extrusion') } };
+          if (fo && fo.success !== false && !(fo.data & 1) && a.colorIndex === 0) a.colorIndex = 256;
+          if (a.text.startPoint) atts.push(a);
+        }
+        if (atts.length) for (const e of byHandle.get(h) || []) if (!e.attribs || !e.attribs.length) e.attribs = atts;
+      }
+    } catch (e) { /* skip this object */ }
+  }
+  // last resort: a block that lists the INSERT among its references
+  for (const h of unresolved) { const nm = brName.get(insertOf.get(h)); if (nm) for (const e of byHandle.get(h) || []) e.name = nm; }
+  if (preR13) {
+    const names = brName;
+    const table = blockHeaders.map(h => names.get(h)).filter(nm => nm && !/^\*(model|paper)_space/i.test(nm));
+    for (const [h, ix] of blockRefs) { const nm = table[ix]; if (nm) for (const e of byHandle.get(h) || []) if (!e.name) e.name = nm; }
+    for (const [h, a] of byHandle) if (noColor.has(h)) for (const e of a) if (e.colorIndex === 0) e.colorIndex = 256;
+    for (const e of out) if (noColor.has(e.handle) && e.colorIndex === 0) e.colorIndex = 256;
+    if (erased.size) {
+      const keep = (e) => !erased.has(String(e.handle).toUpperCase());
+      db.entities = db.entities.filter(keep);
+      for (const b of T.BLOCK_RECORD.entries) if (b.entities) b.entities = b.entities.filter(keep);
+      return out.filter(keep);
+    }
+  }
+  return out;
+}
+
 function readExtra(dwgPtr) {
   const W = lib.wasmInstance;
   const extra = {};
@@ -177,6 +363,8 @@ function readDb(bytes, fileName) {
     db = lib.convert(dwg);
     extra = readExtra(dwg);
     try { const more = readExtraInserts(dwg, db); if (more.length) db.entities.push(...more); } catch (e) { /* ignore */ }
+    try { const more = readLegacyExtras(dwg, db, !isDxf && isPreR13(bytes), isDxf); if (more.length) db.entities.push(...more); } catch (e) { /* ignore */ }
+    if (isDxf) { try { applyDxfFixes(db, scanDxfFixes(bytes)); } catch (e) { /* ignore */ } }
   } finally {
     try { lib.dwg_free(dwg); } catch (e) { /* ignore */ }
   }
@@ -362,6 +550,11 @@ export async function openDrawing(buffer, fileName = 'drawing.dwg', opts = {}) {
   return doc;
 }
 
+// DWG files older than R13 (AC1009 = R11/R12 and earlier): magic AC1.x, AC2.x, AC100x
+function isPreR13(b) {
+  const m = String.fromCharCode(...b.subarray(0, 6));
+  return m.startsWith('AC') && !(m.startsWith('AC10') && +m.slice(4, 6) >= 12);
+}
 function isDxfText(b) {
   const head = String.fromCharCode(...b.subarray(0, Math.min(64, b.length)));
   return /^\s*0\s*\r?\n\s*SECTION/.test(head) || head.startsWith('AutoCAD Binary DXF');

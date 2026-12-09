@@ -83,13 +83,23 @@ function tokenizeSab(b) {
 }
 
 function tokenizeSat(text) {
-  // header: 3 lines
+  // AutoCAD "encrypted" SAT (R13/R14 3DSOLID data: every character c above space stored as 159 - c), in case it
+  // reaches us undecoded: the plain text always starts with the version number
+  if (!/^\s*\d/.test(text)) {
+    const dec = (src) => { let o = ''; for (let i = 0; i < src.length; i++) { const c = src.charCodeAt(i); o += c <= 32 || c > 158 ? src[i] : String.fromCharCode(159 - c); } return o; };
+    if (/^\s*\d+\s+\d+/.test(dec(text.slice(0, 40)))) text = dec(text);
+  }
+  // header: version line, then (ACIS 2.0 and later) a product line and a units / tolerances line.
+  // ACIS 1.x (R13/R14, version 106) has no product and units lines: the records start on line 2.
   let pos = 0;
   const nextLine = () => { const e = text.indexOf('\n', pos); const line = text.slice(pos, e < 0 ? text.length : e); pos = e < 0 ? text.length : e + 1; return line; };
   const l1 = nextLine().trim().split(/\s+/);
   const version = parseInt(l1[0], 10);
-  nextLine(); // product line
-  nextLine(); // units / tolerances
+  for (let k = 0; k < 2; k++) {
+    const p0 = pos, line = nextLine();
+    // an entity record (pointers, '#' terminator) is not a header line
+    if (version < 400 && (/\$-?\d/.test(line) || /#\s*$/.test(line))) { pos = p0; break; }
+  }
   // Tokenize remainder
   const s = text.slice(pos);
   const records = [];

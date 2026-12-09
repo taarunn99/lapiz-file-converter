@@ -541,6 +541,17 @@ export function buildDrawing(db, fonts, extra = {}) {
       }
     }
     emitPath(out, ctx, props, e, p);
+    // the faces too (same prim as 3DFACE), for the 3D outputs
+    for (const f of faces) {
+      const q = [f.polyfaceIndex0, f.polyfaceIndex1, f.polyfaceIndex2, f.polyfaceIndex3].filter(i => i).map(i => pos[Math.abs(i) - 1]);
+      if (q.length >= 3 && q.every(Boolean)) emitFace(out, ctx, props, e, q.map(v => apply(ctx.M, v.x, v.y, v.z || 0)));
+    }
+  }
+  // 3D face prim, same shape as 3DFACE: 4 WCS corners (a triangle repeats its last corner). meshFace: one of the many
+  // faces of a mesh entity whose edges are already drawn (left out of the zoom extents so it does not outweigh other entities)
+  function emitFace(out, ctx, props, e, pts) {
+    if (pts.length === 3) pts = [pts[0], pts[1], pts[2], pts[2]];
+    out.push({ t: 'face', pts, meshFace: true, ...mkBase(ctx, props, e) });
   }
   function polymesh(out, ctx, e, props) {
     const m = e.meshMVertexCount || 0, n = e.meshNVertexCount || 0;
@@ -552,6 +563,10 @@ export function buildDrawing(db, fonts, extra = {}) {
     for (let i = 0; i < m; i++) { p.moveTo(P(i, 0)); for (let j = 1; j < n; j++) p.lineTo(P(i, j)); if (cn) p.lineTo(P(i, 0)); }
     for (let j = 0; j < n; j++) { p.moveTo(P(0, j)); for (let i = 1; i < m; i++) p.lineTo(P(i, j)); if (cm) p.lineTo(P(0, j)); }
     emitPath(out, ctx, props, e, p);
+    for (let i = 0; i < (cm ? m : m - 1); i++) for (let j = 0; j < (cn ? n : n - 1); j++) {
+      const i1 = (i + 1) % m, j1 = (j + 1) % n;
+      emitFace(out, ctx, props, e, [P(i, j), P(i, j1), P(i1, j1), P(i1, j)]);
+    }
   }
   function spline(out, ctx, e) {
     const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
@@ -562,7 +577,8 @@ export function buildDrawing(db, fonts, extra = {}) {
     if (!pts || pts.length < 2) return;
     const p = new Path3();
     pts.forEach((q, i) => { const w = apply(ctx.M, q[0], q[1], q[2] || 0); if (i === 0) p.moveTo(w); else p.lineTo(w); });
-    if (e.flag & 1) p.close();
+    // e.flag is LibreDWG's splineflags (1 = made from fit points, 4 = closed); DXF input gives 0 here
+    if (e.flag & 4) p.close();
     emitPath(out, ctx, props, e, p);
   }
   function point(out, ctx, e) {
@@ -655,10 +671,12 @@ export function buildDrawing(db, fonts, extra = {}) {
   function tolerance(out, ctx, e) {
     const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
     const ds = dimstyles.get(String(e.styleName || '').toLowerCase()) || {};
-    const h = (ds.DIMTXT || 2.5) * ((ds.DIMSCALE > 0 ? ds.DIMSCALE : 1));
+    const h = (ds.DIMTXT > 0 ? ds.DIMTXT : (H.DIMTXT > 0 ? H.DIMTXT : 2.5)) * ((ds.DIMSCALE > 0 ? ds.DIMSCALE : 1));
     const txt = String(e.text || '').replace(/\{\\Fgdt;(.)\}/gi, (m, c) => GDT[c] || c).replace(/%%v/gi, ' | ');
     const lines = txt.split(/\n|\^J/);
-    const x = vnorm([e.xAxisDirection.x, e.xAxisDirection.y, e.xAxisDirection.z || 0]);
+    // DXF leaves out group 11 when the direction is the default (1,0,0); LibreDWG then gives (0,0,0)
+    const xa = e.xAxisDirection || {};
+    const x = vlen([xa.x || 0, xa.y || 0, xa.z || 0]) > 1e-12 ? vnorm([xa.x, xa.y, xa.z || 0]) : [1, 0, 0];
     const N = e.extrusionDirection ? vnorm([e.extrusionDirection.x, e.extrusionDirection.y, e.extrusionDirection.z]) : [0, 0, 1];
     const y = vnorm(vcross(N, x));
     const fontKey = 'sans';
@@ -790,7 +808,8 @@ export function buildDrawing(db, fonts, extra = {}) {
     if (vs.length < 2) return;
     const ds = dimstyles.get(String(e.styleName || '').toLowerCase()) || dimstyles.get('standard') || {};
     const dimscale = ds.DIMSCALE > 0 ? ds.DIMSCALE : 1;
-    const asz = (ds.DIMASZ > 0 ? ds.DIMASZ : 2.5) * dimscale * meanScale(ctx.M);
+    // a DXF dimension style leaves out values that are at their default: use the drawing's current value then
+    const asz = (ds.DIMASZ > 0 ? ds.DIMASZ : (H.DIMASZ > 0 ? H.DIMASZ : 2.5)) * dimscale * meanScale(ctx.M);
     const p = new Path3();
     vs.forEach((q, i) => i ? p.lineTo(q) : p.moveTo(q));
     emitPath(out, ctx, props, e, p);
@@ -876,14 +895,40 @@ export function buildDrawing(db, fonts, extra = {}) {
   }
   function mesh(out, ctx, e) {
     const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
-    const V = e.vertices || e.vertexes || [];
-    const F = e.faces || [];
+    // libredwg-web gives a flat vertex list [x, y, z, x, y, z ...] and a flat face list [count, i0, i1 ..., count, ...]
+    const Vr = e.vertices || e.vertexes || [];
+    let V = Vr;
+    if (Vr.length && typeof Vr[0] === 'number') { V = []; for (let i = 0; i + 2 < Vr.length; i += 3) V.push({ x: Vr[i], y: Vr[i + 1], z: Vr[i + 2] }); }
+    const Fr = e.faces || [];
+    let F = Fr;
+    if (Fr.length && typeof Fr[0] === 'number') {
+      F = [];
+      for (let i = 0; i < Fr.length;) { const c = Fr[i] | 0; if (c < 1 || i + c > Fr.length - 1) break; F.push(Array.from(Fr.slice(i + 1, i + 1 + c))); i += c + 1; }
+    }
     if (!V.length) return;
+    // smoothness level above 0: AutoCAD shows the subdivided (smoothed) mesh
+    if (e.subdivisionLevel > 0 && F.length) { const sd = subdivideMesh(V, F, e.subdivisionLevel); V = sd.V; F = sd.F; }
     const p = new Path3();
     const pt = (i) => { const v = V[i]; return v ? apply(ctx.M, v.x, v.y, v.z || 0) : null; };
-    if (e.edges && e.edges.length) for (const ed of e.edges) { const a = pt(ed[0] ?? ed.from), b = pt(ed[1] ?? ed.to); if (a && b) { p.moveTo(a); p.lineTo(b); } }
-    else for (const f of F) { const idx = Array.isArray(f) ? f : f.indices || []; for (let k = 0; k < idx.length; k++) { const a = pt(idx[k]), b = pt(idx[(k + 1) % idx.length]); if (a && b) { p.moveTo(a); p.lineTo(b); } } }
+    if (e.edges && e.edges.length && !(e.subdivisionLevel > 0)) for (const ed of e.edges) { const a = pt(ed[0] ?? ed.from), b = pt(ed[1] ?? ed.to); if (a && b) { p.moveTo(a); p.lineTo(b); } }
+    else {
+      const seen = new Set(); // an edge shared by two faces is drawn once
+      for (const f of F) {
+        const idx = Array.isArray(f) ? f : f.indices || [];
+        for (let k = 0; k < idx.length; k++) {
+          const i0 = idx[k], i1 = idx[(k + 1) % idx.length], key = i0 < i1 ? i0 + ',' + i1 : i1 + ',' + i0;
+          if (seen.has(key)) continue; seen.add(key);
+          const a = pt(i0), b = pt(i1); if (a && b) { p.moveTo(a); p.lineTo(b); }
+        }
+      }
+    }
     emitPath(out, ctx, props, e, p);
+    for (const f of F) {
+      const q = (Array.isArray(f) ? f : f.indices || []).map(pt);
+      if (q.length < 3 || !q.every(Boolean)) continue;
+      if (q.length <= 4) emitFace(out, ctx, props, e, q);
+      else for (let k = 1; k + 1 < q.length; k++) emitFace(out, ctx, props, e, [q[0], q[k], q[k + 1]]);
+    }
   }
 
   // ---------- compile spaces ----------
@@ -902,6 +947,45 @@ export function buildDrawing(db, fonts, extra = {}) {
     compileBlockRecord, textStrings,
     header: H, extra,
   };
+}
+
+// Catmull-Clark subdivision (MESH smoothness levels), boundary edges and corners kept crisp. V: [{x,y,z}], F: [[i...]].
+function subdivideMesh(V, F, levels) {
+  let P = V.map(v => [v.x, v.y, v.z || 0]), FF = F.map(f => Array.from(f));
+  for (let lv = 0; lv < Math.min(4, levels | 0) && FF.length * 4 <= 400000; lv++) {
+    const nV = P.length, nF = FF.length;
+    const fp = FF.map(f => { const c = [0, 0, 0]; for (const i of f) { c[0] += P[i][0]; c[1] += P[i][1]; c[2] += P[i][2]; } return c.map(x => x / f.length); });
+    const edges = new Map(), ek = (a, b) => a < b ? a + ',' + b : b + ',' + a;
+    FF.forEach((f, fi) => f.forEach((a, k) => { const b = f[(k + 1) % f.length], key = ek(a, b); let ed = edges.get(key); if (!ed) { ed = { a, b, faces: [], idx: 0 }; edges.set(key, ed); } ed.faces.push(fi); }));
+    const out = P.map(() => null), ep = [];
+    let n = nV + nF;
+    for (const ed of edges.values()) {
+      const A = P[ed.a], B = P[ed.b];
+      ed.idx = n++;
+      if (ed.faces.length === 2) { const f1 = fp[ed.faces[0]], f2 = fp[ed.faces[1]]; ep.push([0, 1, 2].map(k => (A[k] + B[k] + f1[k] + f2[k]) / 4)); }
+      else ep.push([0, 1, 2].map(k => (A[k] + B[k]) / 2));
+    }
+    const vf = P.map(() => []), ve = P.map(() => []);
+    FF.forEach((f, fi) => { for (const i of f) vf[i].push(fi); });
+    for (const ed of edges.values()) { ve[ed.a].push(ed); ve[ed.b].push(ed); }
+    for (let i = 0; i < nV; i++) {
+      const Pi = P[i], es = ve[i], bnd = es.filter(ed => ed.faces.length !== 2);
+      if (!es.length) { out[i] = Pi; continue; }
+      if (bnd.length === 2) { const o = bnd.map(ed => P[ed.a === i ? ed.b : ed.a]); out[i] = [0, 1, 2].map(k => (6 * Pi[k] + o[0][k] + o[1][k]) / 8); continue; }
+      if (bnd.length) { out[i] = Pi; continue; }
+      const m = es.length, Fa = [0, 0, 0], R = [0, 0, 0];
+      for (const fi of vf[i]) for (let k = 0; k < 3; k++) Fa[k] += fp[fi][k] / vf[i].length;
+      for (const ed of es) for (let k = 0; k < 3; k++) R[k] += (P[ed.a][k] + P[ed.b][k]) / 2 / m;
+      out[i] = [0, 1, 2].map(k => (Fa[k] + 2 * R[k] + (m - 3) * Pi[k]) / m);
+    }
+    const NF = [];
+    FF.forEach((f, fi) => f.forEach((a, k) => {
+      const b = f[(k + 1) % f.length], z = f[(k - 1 + f.length) % f.length];
+      NF.push([a, edges.get(ek(a, b)).idx, nV + fi, edges.get(ek(z, a)).idx]);
+    }));
+    P = out.concat(fp, ep); FF = NF;
+  }
+  return { V: P.map(q => ({ x: q[0], y: q[1], z: q[2] })), F: FF };
 }
 
 const GDT = { a: '∠', b: '⟂', c: '▱', d: '⌒', e: '○', f: '∥', g: '⌭', h: '↗', i: '⌯', j: '⊕', k: '⌓', l: 'Ⓛ', m: 'Ⓜ', n: '⌀', p: 'Ⓟ', r: '◎', s: 'Ⓢ', t: '⌰', u: '—' };

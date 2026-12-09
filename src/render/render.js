@@ -228,7 +228,7 @@ export function sheetGeometry(drawing, sheet, opts = {}) {
     const prims = sheet.getPrims();
     const vw = sheet.view;
     const probe = viewTransform(vw.dir, vw.twist, [0, 0, 0], 1, [0, 0], [0, 0]);
-    const ext = viewExtents(prims, probe.V, (p) => p.t !== 'xline');
+    const ext = viewExtents(prims, probe.V, (p) => p.t !== 'xline' && !p.meshFace);
     let box = ext ? ext.box : [0, 0, 297, 210];
     let w = Math.max(box[2] - box[0], 1e-9), h = Math.max(box[3] - box[1], 1e-9);
     // paper
