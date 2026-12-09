@@ -1,5 +1,5 @@
 // Renders a sheet (model or layout) to a 2D device (canvas or PDF).
-import { viewTransform, isPlanView, PAPERS } from '../core/sheets.js';
+import { viewTransform, isPlanView, PAPERS, placePlot, PLOT_EDGE_MM } from '../core/sheets.js';
 import { plotColorFallback } from './colorfallback.js';
 
 let solidsMod = null;
@@ -57,18 +57,37 @@ export function viewExtents(prims, V, filter) {
   if (!boxes.length) return null;
   const full = boxes.reduce((a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])]);
   if (boxes.length < 10) return { box: full, dropped: 0 };
-  // robust: drop far outliers
-  const cx = boxes.map(b => (b[0] + b[2]) / 2).sort((a, b) => a - b), cy = boxes.map(b => (b[1] + b[3]) / 2).sort((a, b) => a - b);
-  const q = (arr, f) => arr[Math.min(arr.length - 1, Math.max(0, Math.floor(arr.length * f)))];
-  const r = [q(cx, 0.02), q(cy, 0.02), q(cx, 0.98), q(cy, 0.98)];
-  const S = Math.max(r[2] - r[0], r[3] - r[1], 1e-9);
-  const lim = [r[0] - 1.5 * S, r[1] - 1.5 * S, r[2] + 1.5 * S, r[3] + 1.5 * S];
-  let kept = null, dropped = 0;
-  for (const b of boxes) {
-    if (b[0] >= lim[0] && b[1] >= lim[1] && b[2] <= lim[2] && b[3] <= lim[3]) kept = kept ? [Math.min(kept[0], b[0]), Math.min(kept[1], b[1]), Math.max(kept[2], b[2]), Math.max(kept[3], b[3])] : b.slice();
-    else dropped++;
+  // Drop only isolated stray objects (e.g. one block 100 m from the building), never real groups such as schedules,
+  // notes or title blocks: split the objects at empty gaps along x or y; a side holding very few objects is dropped
+  // when its gap to the rest is wider than half the size of the rest. Repeated until nothing changes.
+  const few = Math.max(3, Math.ceil(boxes.length * 0.002));
+  const bboxOf = (arr) => arr.reduce((a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])]);
+  let set = boxes;
+  // first, single objects many times larger than the bulk of the drawing (broken hatch boundaries, stray long lines)
+  {
+    const cx = boxes.map(b => (b[0] + b[2]) / 2).sort((a, b) => a - b), cy = boxes.map(b => (b[1] + b[3]) / 2).sort((a, b) => a - b);
+    const q = (arr, f) => arr[Math.floor((arr.length - 1) * f)];
+    const Sq = Math.max(q(cx, 0.99) - q(cx, 0.01), q(cy, 0.99) - q(cy, 0.01));
+    const huge = (b) => Math.max(b[2] - b[0], b[3] - b[1]) > 4 * Sq;
+    if (Sq > 0) { const n = boxes.filter(huge).length; if (n && n <= few) set = boxes.filter(b => !huge(b)); }
   }
-  return { box: kept || full, dropped };
+  for (let iter = 0, changed = true; changed && iter < 20; iter++) {
+    changed = false;
+    for (let ax = 0; ax < 2 && !changed; ax++) {
+      const s = set.slice().sort((a, b) => a[ax] - b[ax]);
+      let reach = s[0][ax + 2];
+      for (let i = 1; i < s.length && !changed; i++) {
+        const gap = s[i][ax] - reach;
+        if (gap > 0 && (i <= few || s.length - i <= few)) {
+          const keep = i <= few ? s.slice(i) : s.slice(0, i);
+          const kb = bboxOf(keep);
+          if (gap > 0.5 * Math.max(kb[2] - kb[0], kb[3] - kb[1])) { set = keep; changed = true; }
+        }
+        reach = Math.max(reach, s[i][ax + 2]);
+      }
+    }
+  }
+  return { box: bboxOf(set), dropped: boxes.length - set.length };
 }
 
 // ---- styling ----
@@ -266,6 +285,21 @@ function clipInfinite(a, d, rect, ray) {
   return [a[0] + d[0] * t0, a[1] + d[1] * t0, a[0] + d[0] * t1, a[1] + d[1] * t1];
 }
 
+// true when any primitive has a point inside box (view coordinates)
+function anyPrimIn(prims, V, a) {
+  for (const p of prims) {
+    if (p.t === 'xline') continue;
+    let hit = false;
+    primPoints(p, (x, y, z) => {
+      if (hit) return;
+      const u = V.x[0] * x + V.x[1] * y + V.x[2] * z, v = V.y[0] * x + V.y[1] * y + V.y[2] * z;
+      if (u >= a[0] && u <= a[2] && v >= a[1] && v <= a[3]) hit = true;
+    });
+    if (hit) return true;
+  }
+  return false;
+}
+
 // ---- sheet geometry (computed once per sheet) ----
 export function sheetGeometry(drawing, sheet, opts = {}) {
   if (sheet.kind === 'model') {
@@ -274,9 +308,24 @@ export function sheetGeometry(drawing, sheet, opts = {}) {
     const probe = viewTransform(vw.dir, vw.twist, [0, 0, 0], 1, [0, 0], [0, 0]);
     const ext = viewExtents(prims, probe.V, (p) => p.t !== 'xline' && !p.meshFace);
     let box = ext ? ext.box : [0, 0, 297, 210];
-    let w = Math.max(box[2] - box[0], 1e-9), h = Math.max(box[3] - box[1], 1e-9);
     // paper
     let paper = opts.modelPaper || sheet.paperChoice || 'auto';
+    // "auto" with a Model page setup that names an output device: plot what AutoCAD plots (plot area, paper, scale,
+    // offset). Otherwise (template page setup "none_device", or a chosen paper size): fit the whole drawing.
+    const mp = paper === 'auto' && sheet.plot && sheet.plot.page ? sheet.plot : null;
+    const area = mp && mp.area && anyPrimIn(prims, probe.V, mp.area) ? mp.area : null;
+    if (area) box = area;
+    let w = Math.max(box[2] - box[0], 1e-9), h = Math.max(box[3] - box[1], 1e-9);
+    if (mp && mp.page) {
+      const P = mp.page;
+      const sc = P.fit ? Math.min((P.pr[2] - P.pr[0]) / w, (P.pr[3] - P.pr[1]) / h) : P.mmPerUnit;
+      const [px, py] = placePlot(P, w * sc, h * sc);
+      const cView = [(box[0] + box[2]) / 2, (box[1] + box[3]) / 2];
+      const vt = viewTransform(vw.dir, vw.twist, [0, 0, 0], sc, cView, [px + w * sc / 2, py + h * sc / 2]);
+      const e = PLOT_EDGE_MM;
+      const pc = area ? [Math.max(P.pr[0], px - e), Math.max(P.pr[1], py - e), Math.min(P.pr[2], px + w * sc + e), Math.min(P.pr[3], py + h * sc + e)] : P.pr.slice();
+      return { widthMM: P.pw, heightMM: P.ph, plotClip: pc, items: [{ prims, vt, clipRect: [0, 0, P.pw, P.ph], dashScale: sc, visualStyle: vw.visualStyle, frozen: null }], dropped: ext ? ext.dropped : 0 };
+    }
     let pw, ph;
     if (paper === 'auto') {
       const ps = sheet.layout && sheet.layout.plotSettings;
@@ -305,13 +354,16 @@ export function sheetGeometry(drawing, sheet, opts = {}) {
   }
   const pvt = viewTransform([0, 0, 1], 0, [0, 0, 0], u, [0, 0], [-o[0] * u, -o[1] * u]);
   items.push({ paper: true, vt: pvt, clipRect: [0, 0, W, H], dashScale: u });
-  return { widthMM: W, heightMM: H, items };
+  return { widthMM: W, heightMM: H, items, plotClip: sheet.plotClip || null };
 }
 
 export function renderSheet(drawing, sheet, device, opts = {}) {
   const g = opts.geometry || sheetGeometry(drawing, sheet, opts);
   device.begin(g.widthMM, g.heightMM);
   const warn = opts.warn;
+  // only the printable area / plot area of the page prints (AutoCAD plot window, margins)
+  const pcl = g.plotClip;
+  if (pcl) { device.save(); device.clip([0, pcl[0], pcl[1], 1, pcl[2], pcl[1], 1, pcl[2], pcl[3], 1, pcl[0], pcl[3], 3], false); }
   for (const it of g.items) {
     const prims = it.paper ? (sheet._paper || (sheet._paper = sheet.getPaperPrims())) : it.model ? sheet.getModelPrims() : it.prims;
     const styler = makeStyler(drawing, opts, it.dashScale);
@@ -344,5 +396,6 @@ export function renderSheet(drawing, sheet, device, opts = {}) {
       }
     }
   }
+  if (pcl) device.restore();
   return device.end();
 }

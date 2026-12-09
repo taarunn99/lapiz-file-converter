@@ -322,12 +322,23 @@ function readExtra(dwgPtr) {
     try { const val = lib.dwg_dynapi_header_data(dwgPtr, v); if (typeof val === 'number') extra[v] = val; } catch (e) { /* ignore */ }
   }
   const vs = new Map();
+  // View twist (radians) of VIEWPORT entities and VPORT table entries, keyed by handle. The converter asks
+  // for 'twist_angle' / 'view_twist', but this LibreDWG build names the field VIEWTWIST for both.
+  const twists = new Map();
+  extra.viewTwist = twists;
   try {
     const n = W.dwg_get_num_objects(dwgPtr);
     for (let i = 0; i < n; i++) {
       const obj = W.dwg_get_object(dwgPtr, i);
       const dxf = W.dwg_object_get_dxfname(obj);
-      if (dxf === 'VISUALSTYLE') {
+      if (dxf === 'VIEWPORT' || dxf === 'VPORT') {
+        try {
+          const tio = dxf === 'VIEWPORT' ? W.dwg_object_to_entity_tio(obj) : W.dwg_object_to_object_tio(obj);
+          const t = lib.dwg_dynapi_entity_data(tio, 'VIEWTWIST');
+          const h = W.dwg_object_get_handle_object(obj);
+          if (typeof t === 'number' && isFinite(t) && t !== 0 && h && h.value != null) twists.set(h.value.toString(16).toUpperCase(), t);
+        } catch (e) { /* ignore */ }
+      } else if (dxf === 'VISUALSTYLE') {
         const tio = W.dwg_object_to_object_tio(obj);
         const h = W.dwg_object_get_handle_object(obj);
         const name = lib.dwg_dynapi_entity_data(tio, 'description');

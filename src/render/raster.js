@@ -101,9 +101,10 @@ export function makeView(dir, twist = 0, up = null) {
   else xa = normalize(cross([0, 0, 1], d));
   let ya = cross(d, xa);
   if (twist) {
+    // AutoCAD VIEWTWIST turns the picture counterclockwise on screen, so the view X axis turns clockwise.
     const c = Math.cos(twist), s = Math.sin(twist);
-    const x2 = [xa[0] * c + ya[0] * s, xa[1] * c + ya[1] * s, xa[2] * c + ya[2] * s];
-    const y2 = [-xa[0] * s + ya[0] * c, -xa[1] * s + ya[1] * c, -xa[2] * s + ya[2] * c];
+    const x2 = [xa[0] * c - ya[0] * s, xa[1] * c - ya[1] * s, xa[2] * c - ya[2] * s];
+    const y2 = [xa[0] * s + ya[0] * c, xa[1] * s + ya[1] * c, xa[2] * s + ya[2] * c];
     xa = x2; ya = y2;
   }
   return { x: xa, y: ya, z: d };
