@@ -22,7 +22,7 @@ label.pr-field .pr-lbl { margin-bottom: 0; }
 .pr-body input[type="number"] { padding: 8px 10px; border: 1px solid var(--line-2); border-radius: var(--r-sm); background: #fff; color: var(--ink); }
 .pr-seg { display: flex; flex-wrap: wrap; gap: 6px; }
 .pr-seg button {
-  flex: 1 1 auto; min-height: 40px; padding: 8px 12px; border-radius: var(--r-sm); border: 1px solid var(--line-2);
+  flex: 1 1 0; min-width: max-content; min-height: 40px; padding: 8px 12px; border-radius: var(--r-sm); border: 1px solid var(--line-2);
   background: #fff; color: var(--ink); font: inherit; font-size: 13px; font-weight: 500; cursor: pointer;
 }
 .pr-seg button:hover:not(:disabled) { border-color: #9fb5ea; background: #f8faff; }

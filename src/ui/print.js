@@ -109,15 +109,17 @@ export function planPrint(engine, doc, idx, st, env = {}) {
   // real mm per sheet mm: Model (k1 = model units per sheet mm there), or the reference view of a layout
   const realPerSheet = isModel ? (toMM ? toMM * k1 : null) : ref && toMM ? ref.unitsPerMM * toMM : null;
   out.realPerSheet = realPerSheet;
-  // scale: k = printed mm per sheet mm (null: fit)
-  let k = null;
-  if (st.scale === 'asdrawn') k = 1;
-  else if (st.scale === 'half') k = 0.5;
+  // scale: k = printed mm per sheet mm (null: fit); upm = the engine's drawing units per printed mm
+  let k = null, upm = null;
+  if (st.scale === 'asdrawn') { k = 1; upm = k1; }
+  else if (st.scale === 'half') { k = 0.5; upm = 2 * k1; }
   else if (st.scale === 'n') {
     const n = +st.n;
     if (!(n > 0)) { out.badScale = true; return out; }
     if (!realPerSheet) { out.needUnits = !units.known; out.noViews = !isModel && !ref; return out; }
     k = realPerSheet / n;
+    // Model: 1:n is n real mm per printed mm, so n / (mm per drawing unit) units (1:100 in a mm drawing: 100)
+    upm = isModel ? n / toMM : k1 * n / realPerSheet;
   }
   // paper
   let paper, orientation;
@@ -128,7 +130,7 @@ export function planPrint(engine, doc, idx, st, env = {}) {
     out.normal = true;
     out.info = { paper: [W, H], k: 1, offset: [0, 0], window: [0, 0, W, H], scaleExact: true };
   }
-  const opts = { area: st.area, scale: k ? { unitsPerMM: k1 / k } : 'fit', paper, orientation };
+  const opts = { area: st.area, scale: k ? { unitsPerMM: upm } : 'fit', paper, orientation };
   if (st.area === 'window') opts.window = { x0: win[0], y0: win[1], x1: win[2], y1: win[3] };
   if (!out.normal) {
     out.opts = opts;
@@ -217,11 +219,9 @@ export function mountPrint(rec, { engine, run, toast }) {
       <fieldset class="pr-field"><legend>What to print</legend><div class="pr-seg pr-area" role="radiogroup"></div>
         <div class="pr-pickrow"><button class="btn small pr-pick" type="button">${PICK}<span>Pick a window on the drawing</span></button><span class="pr-winfo" aria-live="polite"></span></div>
       </fieldset>
-      <div class="pr-row">
-        <label class="pr-field"><span class="pr-lbl">Paper</span><select class="pr-paper"></select></label>
-        <fieldset class="pr-field pr-orient-f"><legend>Turn the paper</legend><div class="pr-seg pr-orient" role="radiogroup">
-          <button type="button" role="radio" data-v="landscape">Landscape</button><button type="button" role="radio" data-v="portrait">Portrait</button></div></fieldset>
-      </div>
+      <label class="pr-field"><span class="pr-lbl">Paper</span><select class="pr-paper"></select></label>
+      <fieldset class="pr-field pr-orient-f"><legend>Turn the paper</legend><div class="pr-seg pr-orient" role="radiogroup">
+        <button type="button" role="radio" data-v="landscape">Landscape</button><button type="button" role="radio" data-v="portrait">Portrait</button></div></fieldset>
       <div class="pr-row">
         <label class="pr-field pr-scale-f"><span class="pr-lbl">Scale</span><select class="pr-scale"></select></label>
         <label class="pr-field pr-custom" hidden><span class="pr-lbl">1 :</span><input class="pr-n" type="number" inputmode="decimal" min="0.01" step="any" aria-label="Your own scale, the number after 1:"></label>
@@ -360,7 +360,7 @@ export function mountPrint(rec, { engine, run, toast }) {
     pick.classList.toggle('on', !!S.picking);
     $('.pr-pick span').textContent = S.picking ? 'Picking: click or tap two corners' : st.window ? 'Pick the window again' : 'Pick a window on the drawing';
     const wi = $('.pr-winfo');
-    if (st.window) {
+    if (st.window && st.area === 'window') {
       const p = S.plan, u = p && p.realPerSheet;
       const w = Math.abs(st.window.x1 - st.window.x0), h = Math.abs(st.window.y1 - st.window.y0);
       wi.textContent = 'Window: ' + (u ? realLen(w * u) + ' x ' + realLen(h * u) + ' of the drawing' : fmt(w, 1) + ' x ' + fmt(h, 1) + ' mm of the sheet');
@@ -579,7 +579,12 @@ export function mountPrint(rec, { engine, run, toast }) {
       g.strokeStyle = p.cut ? '#a3222b' : '#19633f'; g.lineWidth = 2; g.setLineDash([8, 5]); g.strokeRect(...rp); g.setLineDash([]);
       const st = stOf();
       const txt = (p.paperLabel.split(' ')[0] || 'Paper') + (st.scale === 'n' ? ' at 1:' + fmt(+st.n, 2) : st.scale === 'fit' ? ', fitted' : st.scale === 'half' ? ' at half size' : ' at 1:1') + (p.cut ? ', parts cut off' : '');
-      label(txt, Math.max(rp[0], 4), Math.max(rp[1], 24), p.cut ? '#a3222b' : '#19633f');
+      // the label at the frame's top left corner, kept inside the part of the drawing the tool bar and panel leave free
+      let vr = null;
+      try { vr = rec.tools && rec.tools.ctx && rec.tools.ctx.viewer.visibleRect ? rec.tools.ctx.viewer.visibleRect() : null; } catch (e) { vr = null; }
+      vr = vr || { x0: 0, y0: 0, x1: canvas.width / v.dpr, y1: canvas.height / v.dpr };
+      const lx = Math.min(Math.max(rp[0], vr.x0 + 6), vr.x1 - 160), ly = Math.min(Math.max(rp[1], vr.y0 + 26), vr.y1 - 6);
+      label(txt, lx, ly, p.cut ? '#a3222b' : '#19633f');
     }
   }
 
