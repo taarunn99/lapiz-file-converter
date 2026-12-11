@@ -146,6 +146,11 @@ const nearBox = (b, X, r) => X[0] >= b[0] - r && X[0] <= b[2] + r && X[1] >= b[1
 // The bridge closing the gap at end X of edge e (cands: the lines near X), or null.
 function bridgeAt(X, e, cands, eps, tol) {
   if (!(tol > eps) || !deadEnd(X, cands, eps)) return null;
+  // a line that runs a hair past a line it crosses (an overrun at a corner) is joined already: no bridge
+  for (const f of cands) {
+    if (f === e || f.bridge || !nearBox(f.box, X, tol)) continue;
+    for (const r of xsect(e, f, eps)) { const P = r.p || (e.k === 'L' ? [e.a[0] + (e.b[0] - e.a[0]) * r.t1, e.a[1] + (e.b[1] - e.a[1]) * r.t1] : pointAt(e, r.t1)); if (Math.hypot(P[0] - X[0], P[1] - X[1]) <= tol) return null; }
+  }
   let best = null;
   for (const f of cands) {
     if (f === e || f.bridge || !nearBox(f.box, X, tol)) continue;
@@ -252,6 +257,53 @@ function* gather(ix, vi, box, q, info) {
   return edges;
 }
 
+// Where two curves cross or touch, as intersect(); except where a straight line touches a circle or arc (its
+// distance from the centre equals the radius within eps). The line and the curve then stay within the tolerance of
+// each other for sqrt(2 R eps) on both sides of the touching point (half a mm for a door swing), so the crossings a
+// solver finds there are rounding noise: they meet at one point, the touching point, or only at an end of one lying
+// on the other (a door leaf's end and its swing are drawn this way), which the arrangement finds by itself.
+function xsect(A, B, eps) {
+  let xs = []; try { xs = intersect(A, B); } catch (e) { xs = []; }
+  if (!xs.length || (A.k === 'L' && B.k === 'L')) return xs;
+  // Crossings closer together than LENS (or to an end of one lying on the other) are one meeting: the two curves stay
+  // within a hair of each other between them, and taken apart they would make a sliver whose sides cannot be ordered.
+  const LENS = 64 * eps;
+  const ptA = (r) => (A.k === 'L' ? [A.a[0] + (A.b[0] - A.a[0]) * r.t1, A.a[1] + (A.b[1] - A.a[1]) * r.t1] : pointAt(A, r.t1));
+  const endsOn = [];
+  const near = (c, P) => { const n = nearest(c, P); return n && n.d <= eps; };
+  for (const P of A.k === 'L' ? [A.a, A.b] : [pointAt(A, A.t0), pointAt(A, A.t1)]) if (near(B, P)) endsOn.push(P);
+  for (const P of B.k === 'L' ? [B.a, B.b] : [pointAt(B, B.t0), pointAt(B, B.t1)]) if (near(A, P)) endsOn.push(P);
+  const kept = [], at = [];
+  for (const r of xs) {
+    const P = ptA(r);
+    if (endsOn.some(Q => Math.hypot(P[0] - Q[0], P[1] - Q[1]) <= LENS)) continue; // the end contact is the meeting
+    if (at.some(Q => Math.hypot(P[0] - Q[0], P[1] - Q[1]) <= LENS)) continue;
+    kept.push(r); at.push(P);
+  }
+  xs = kept;
+  if (!xs.length || (A.k === 'L') === (B.k === 'L')) return xs;
+  const L = A.k === 'L' ? A : B, C = A.k === 'L' ? B : A;
+  const R = Math.hypot(C.u[0], C.u[1]), lv0 = Math.hypot(C.v[0], C.v[1]);
+  if (!(Math.abs(R - lv0) <= 1e-9 * R && Math.abs(C.u[0] * C.v[0] + C.u[1] * C.v[1]) <= 1e-9 * R * lv0)) return xs;
+  const dx = L.b[0] - L.a[0], dy = L.b[1] - L.a[1], d2 = dx * dx + dy * dy;
+  if (!(d2 > 0)) return xs;
+  const t = ((C.c[0] - L.a[0]) * dx + (C.c[1] - L.a[1]) * dy) / d2, F = [L.a[0] + dx * t, L.a[1] + dy * t];
+  const dc = Math.hypot(F[0] - C.c[0], F[1] - C.c[1]);
+  if (!(Math.abs(dc - R) <= eps) || !(dc > 0)) return xs;
+  // a line touching the circle: they meet at the touching point, or only at an end of one lying on the other (a door
+  // leaf's end and its swing), which the arrangement finds by itself
+  const T = [C.c[0] + (F[0] - C.c[0]) * R / dc, C.c[1] + (F[1] - C.c[1]) * R / dc];
+  const zone = 2 * Math.sqrt(2 * R * eps) + 2 * eps;
+  if (endsOn.some(P => Math.hypot(P[0] - T[0], P[1] - T[1]) <= zone)) return [];
+  const tl = ((T[0] - L.a[0]) * dx + (T[1] - L.a[1]) * dy) / d2;
+  if (tl < -1e-9 || tl > 1 + 1e-9) return [];
+  const w = [T[0] - C.c[0], T[1] - C.c[1]];
+  const ta = Math.atan2((w[0] * C.v[0] + w[1] * C.v[1]) / (R * R), (w[0] * C.u[0] + w[1] * C.u[1]) / (R * R));
+  if (normT(C, ta) == null) return [];
+  const r = { t1: Math.min(1, Math.max(0, tl)), t2: ta, p: T };
+  return A.k === 'L' ? [r] : [{ t1: r.t2, t2: r.t1, p: T }];
+}
+
 // ---------- the planar arrangement ----------
 // Splits every edge where it crosses or touches another (eps: distance under which two points are one), merges
 // end points, drops repeated pieces, and links half-edges into face boundaries (face on the left).
@@ -295,7 +347,7 @@ function* arrange(edges, eps, info, gapTol = 0) {
     if (bridges.length) { edges = edges.concat(bridges); mkGrid(); }
     info.bridges = bridges.length;
   }
-  const splits = edges.map(() => []);
+  const splits = edges.map(() => []), cross = [];
   const stamp = new Int32Array(n).fill(-1);
   const addSplit = (i, t) => { const e = edges[i]; if (e.k === 'A') { t = normT(e, t); if (t == null) return; } else if (t < 0 || t > 1) { if (t < -1e-9 || t > 1 + 1e-9) return; t = Math.min(1, Math.max(0, t)); } splits[i].push(t); };
   for (const e of edges) if (e.k === 'A') e.ends = [pointAt(e, e.t0), pointAt(e, e.t1)];
@@ -311,11 +363,11 @@ function* arrange(edges, eps, info, gapTol = 0) {
         const B = edges[j], bb = B.box;
         if (bb[0] > ba[2] + eps || bb[2] < ba[0] - eps || bb[1] > ba[3] + eps || bb[3] < ba[1] - eps) continue;
         tests++;
-        if (A.k === 'L' && B.k === 'L') { lineLine(A, B, i, j, eps, splits); continue; }
+        if (A.k === 'L' && B.k === 'L') { lineLine(A, B, i, j, eps, splits, cross); continue; }
         let xs = [];
-        try { xs = intersect(A, B); } catch (err) { xs = []; }
+        xs = xsect(A, B, eps);
         if (xs.length && A.k === 'A' && B.k === 'A' && !(isCirc(A) && isCirc(B))) { A.numeric = true; B.numeric = true; }
-        for (const r of xs) { addSplit(i, r.t1); addSplit(j, r.t2); }
+        for (const r of xs) { addSplit(i, r.t1); addSplit(j, r.t2); cross.push(r.p || (A.k === 'L' ? [A.a[0] + (A.b[0] - A.a[0]) * r.t1, A.a[1] + (A.b[1] - A.a[1]) * r.t1] : pointAt(A, r.t1))); }
         // an end of one on the other (T joints, pieces drawn over each other)
         for (const p of ends(A)) if (p[0] >= bb[0] - eps && p[0] <= bb[2] + eps && p[1] >= bb[1] - eps && p[1] <= bb[3] + eps) { const r = nearest(B, p); if (r && r.d <= eps) addSplit(j, r.t); }
         for (const p of ends(B)) if (p[0] >= ba[0] - eps && p[0] <= ba[2] + eps && p[1] >= ba[1] - eps && p[1] <= ba[3] + eps) { const r = nearest(A, p); if (r && r.d <= eps) addSplit(i, r.t); }
@@ -324,6 +376,19 @@ function* arrange(edges, eps, info, gapTol = 0) {
     if ((i & 127) === 127) yield;
   }
   info.tests = tests;
+  // Every crossing splits every line passing within eps of it: lines drawn over each other must be cut at the same
+  // places, or a third line crossing them would meet only one of them (and the faces on the two sides would leak
+  // into each other along the copy it does not meet).
+  for (const P of cross) {
+    cellsOf([P[0], P[1], P[0], P[1]], (c) => {
+      for (let q = cnt[c]; q < cnt[c + 1]; q++) {
+        const j = cell[q], b = edges[j].box;
+        if (P[0] < b[0] - eps || P[0] > b[2] + eps || P[1] < b[1] - eps || P[1] > b[3] + eps) continue;
+        const r = nearest(edges[j], P);
+        if (r && r.d <= eps) addSplit(j, r.t);
+      }
+    });
+  }
   // pieces between the split points, in each edge's own direction
   const pieces = [];
   for (let i = 0; i < n; i++) {
@@ -390,6 +455,20 @@ function* arrange(edges, eps, info, gapTol = 0) {
     const L = p.k === 'L' ? Math.hypot(p.b[0] - p.a[0], p.b[1] - p.a[1]) : Math.max(Math.hypot(p.u[0], p.u[1]), Math.hypot(p.v[0], p.v[1])) * Math.abs(p.t1 - p.t0);
     if (L <= 4 * eps) { const a = vf(u), b = vf(w); if (a !== b) { vp[b] = a; shrunk++; } }
   }
+  // Two short pieces between the same two points (a lens no wider than the tolerance: a line ending on a small arc a
+  // hair past where it crosses it) are one point too: their directions at the two ends cannot be told apart reliably,
+  // and taken as they come they would twist the faces around them.
+  const lens = new Map(), LENS = 64 * eps;
+  for (let i = 0; i < m; i++) {
+    const p = pieces[i], u = vf(vid[2 * i]), w = vf(vid[2 * i + 1]);
+    if (u === w) continue;
+    const L = p.k === 'L' ? Math.hypot(p.b[0] - p.a[0], p.b[1] - p.a[1]) : Math.max(Math.hypot(p.u[0], p.u[1]), Math.hypot(p.v[0], p.v[1])) * Math.abs(p.t1 - p.t0);
+    if (L > LENS) continue;
+    const key = Math.min(u, w) * 4194301 + Math.max(u, w);
+    const g = lens.get(key);
+    if (g) { g.n++; if (p.k !== g.k || p.k === 'A') g.diff = true; } else lens.set(key, { u, w, n: 1, k: p.k, diff: false });
+  }
+  for (const g of lens.values()) if (g.n >= 2 && g.diff) { const a = vf(g.u), b = vf(g.w); if (a !== b) { vp[b] = a; shrunk++; } }
   if (shrunk) for (let k = 0; k < 2 * m; k++) vid[k] = vf(vid[k]);
   // repeated pieces (the same line drawn twice, overlapping lines after splitting) are kept once
   const seen = new Map(), P = [];
@@ -421,12 +500,12 @@ function llCross(ax, ay, rx, ry, bx, by, sx, sy, eps) {
   return [o3 / (o3 - o4), o1 / (o1 - o2)];
 }
 // Two straight edges: where they cross, and the ends of one lying on the other (within eps). No allocations.
-function lineLine(A, B, i, j, eps, splits) {
+function lineLine(A, B, i, j, eps, splits, cross = null) {
   const ax = A.a[0], ay = A.a[1], rx = A.b[0] - ax, ry = A.b[1] - ay;
   const bx = B.a[0], by = B.a[1], sx = B.b[0] - bx, sy = B.b[1] - by;
   const L1 = rx * rx + ry * ry, L2 = sx * sx + sy * sy;
   const X = llCross(ax, ay, rx, ry, bx, by, sx, sy, eps);
-  if (X) { splits[i].push(X[0]); splits[j].push(X[1]); }
+  if (X) { splits[i].push(X[0]); splits[j].push(X[1]); if (cross) cross.push([ax + rx * X[0], ay + ry * X[0]]); }
   const e2 = eps * eps;
   // ends of B on A
   for (let k = 0; k < 2; k++) {
@@ -693,7 +772,7 @@ class Walk {
         for (const p of [f.a, f.b]) { const t = ((p[0] - ax) * rx + (p[1] - ay) * ry) / L1; if (t < 0 || t > 1) continue; const dx = ax + rx * t - p[0], dy = ay + ry * t - p[1]; if (dx * dx + dy * dy <= eps * eps) consider(t); }
         return;
       }
-      let xs = []; try { xs = intersect(e, f); } catch (er) { xs = []; }
+      const xs = xsect(e, f, eps);
       for (const r of xs) { const t = e.k === 'A' ? normT(e, r.t1) : r.t1; if (t != null) consider(t); }
       for (const p of [f.pa, f.pb]) if (p[0] >= eb[0] - eps && p[0] <= eb[2] + eps && p[1] >= eb[1] - eps && p[1] <= eb[3] + eps) { const r = nearest(e, p); if (r && r.d <= eps) consider(e.k === 'A' ? normT(e, r.t) : r.t); }
     };
@@ -727,6 +806,7 @@ class Walk {
     const cells = [];
     for (let j = Math.floor((X[1] - eps) / cs); j <= Math.floor((X[1] + eps) / cs); j++) for (let i = Math.floor((X[0] - eps) / cs); i <= Math.floor((X[0] + eps) / cs); i++) cells.push(this.cell(i, j));
     let back = null;
+    const far = [];
     const add = (k, uu) => {
       const f = this.edges[k];
       if (f.len <= 4 * eps) return; // shorter than the tolerance
@@ -735,14 +815,18 @@ class Walk {
       let fw = null, bw = null;
       if (f.k === 'A' && Math.abs(f.te - f.ts) >= TAU - 1e-9 && (atS || atE)) { fw = this.branch(k, 0, 1); bw = this.branch(k, 1, -1); } // a whole circle at its seam
       else { if (!atE) fw = this.branch(k, atS ? 0 : uu, 1); if (!atS) bw = this.branch(k, atE ? 1 : uu, -1); }
+      if (k === ei) back = d > 0 ? bw : fw;
+      // what is left of a line beyond this point is as short as the tolerance: its end is this point too (as in the
+      // arrangement, where such a piece shrinks to a point)
+      if (fw && fw.rem <= 4 * eps && k !== ei) { if (far.length < 8) far.push(f.pb); fw = null; }
+      if (bw && bw.rem <= 4 * eps && k !== ei) { if (far.length < 8) far.push(f.pa); bw = null; }
       if (fw) list.push(fw);
       if (bw) list.push(bw);
-      if (k === ei) back = d > 0 ? bw : fw;
     };
     add(ei, u);
     // A line as short as the tolerance (a bridge over a gap of a few tolerances) is a point, as in the arrangement:
     // what meets at its far end meets here too.
-    const done = new Set([ei]), far = [];
+    const done = new Set([ei]);
     const collect = (P, cl) => this.each(cl, (k) => {
       if (done.has(k)) return;
       const f = this.edges[k], b = f.box;
@@ -989,7 +1073,6 @@ function* traceView(ix, vi, xmm, ymm, opts) {
   const u = ix.doc && ix.doc.units, cellMax = v.space === 'model' && u && u.toMeters ? 0.2 / u.toMeters : Infinity;
   const R = yield* walkView(ix, vi, q, fb, eps, { ...opts, capT: cap, gt, cellMax }, info);
   if (prof) prof.push(['walk', now() - tp, R.W ? R.W.steps : 0, R.W ? R.W.edges.length : 0]);
-  if (opts.debugWalk && R.W) opts.debugWalk(R.W, R);
   if (R.broken) { if (prof) prof.push(['walk lost its way: search box used']); return yield* traceViewBox(ix, vi, xmm, ymm, opts); }
   if (R.none || (cap && R.open)) return { v, vi, q, none: true };
   if (R.open) return { v, vi, q, gap: true, tooBig: R.tooBig, dead: R.dead };
@@ -1026,7 +1109,7 @@ function* traceView(ix, vi, xmm, ymm, opts) {
     if (prof) prof.push(['exact face not inside the box of the walk: search box used', Fo ? Fo.area : null, w.area]);
     return yield* traceViewBox(ix, vi, xmm, ymm, opts);
   }
-  if (prof && Math.abs(Fo.area - w.area) > 1e-6 * Math.abs(w.area)) prof.push(['walk went round a different region', Fo.area, w.area, opts.profPoly ? { walk: poly.map(p => [p[0] + q[0], p[1] + q[1]]), exact: polyOf(T, Fo, ptol).map(p => [p[0] + q[0], p[1] + q[1]]), V: v.V } : null]);
+  if (prof && Math.abs(Fo.area - w.area) > 1e-6 * Math.abs(w.area)) prof.push(['walk went round a different region', Fo.area, w.area]);
   return { v, vi, q, T, Fo, info, eps, gt, ptol, rounds: 1, pieces: T.pieces.length, steps: W.steps };
 }
 
@@ -1175,6 +1258,8 @@ function gapOf(ix, R) {
   const toS = (p) => ({ xmm: (p[0] + q[0]) * v.s + v.t[0], ymm: (p[1] + q[1]) * v.s + v.t[1] });
   const base = { id: null, method: 'boundary', area: null, perimeter: null, noArea: true, gap: true, exact: false, type: 'BOUNDARY', space: v.space, viewportId: v.id, units: v.space === 'paper' ? v.unitsName : ix.doc.units.name };
   if (R.tooBig) return { ...base, note: 'The lines around this point do not close near it (the area found would be too big). Tap inside a closed room, or use Tap corners.' };
+  // the search ran out of time: say so, never that there is a gap
+  if (R.outOfTime) return { ...base, gap: true, tooLong: true, note: 'The area around this point is very large (it may be the space outside the building), and the tool stopped before it found where its lines close. Tap inside a room, or use Tap corners.' };
   if (!T || !T.pieces.length) return null;
   // the nearest piece along a ray from the point, and the boundary walk on the point's side of it
   let hit = null;
@@ -1211,6 +1296,8 @@ function gapOf(ix, R) {
 function gapFromDead(ix, R) {
   const { v, q } = R;
   const base = { id: null, method: 'boundary', area: null, perimeter: null, noArea: true, gap: true, exact: false, type: 'BOUNDARY', space: v.space, viewportId: v.id, units: v.space === 'paper' ? v.unitsName : ix.doc.units.name };
+  // the walk went on too long without closing (a very large region): it cannot tell where it is open
+  if (R.tooBig) return { ...base, gaps: [], tooLong: true, note: 'The area around this point is very large (it may be the space outside the building), and the tool stopped before it found where its lines close. Tap inside a room, or use Tap corners.' };
   const ends = R.dead.slice().sort((a, b) => Math.hypot(a[0], a[1]) - Math.hypot(b[0], b[1]));
   const gaps = [];
   for (const p of ends) { if (gaps.length >= 2) break; const g = { xmm: (p[0] + q[0]) * v.s + v.t[0], ymm: (p[1] + q[1]) * v.s + v.t[1] }; if (!gaps.some(h => Math.hypot(h.xmm - g.xmm, h.ymm - g.ymm) < 1e-9)) gaps.push(g); }
