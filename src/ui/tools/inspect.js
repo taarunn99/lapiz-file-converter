@@ -50,8 +50,13 @@ function rowsFor(info, units) {
   const len = (label, v, help) => { if (v == null || !isFinite(v)) return; const f = fmtLength(v, units, sp); rows.push({ label, value: f.main, sub: f.metric, help, big: true }); };
   const area = (label, v) => { if (v == null || !isFinite(v)) return; const f = fmtArea(v, units, sp); rows.push({ label, value: f.main, sub: f.metric, big: true }); };
   if (g.text != null && g.text !== '') rows.push({ label: 'Text', value: g.text, text: true });
+  // a dimension: the value AutoCAD stored when it was drawn
+  if (g.measurement != null && isFinite(g.measurement)) {
+    if (g.angleDeg != null) rows.push({ label: 'Measured angle', value: fmtNum(g.angleDeg, 4) + '°', big: true });
+    else len('Measured value', g.measurement, 'The value AutoCAD stored for this dimension');
+  }
   if (g.area != null) area('Area', g.area);
-  if (g.length != null) len(g.closed || info.type === 'CIRCLE' ? 'Length all round' : 'Length', g.length);
+  if (g.length != null && g.measurement == null) len(g.closed || info.type === 'CIRCLE' ? 'Length all round' : 'Length', g.length);
   if (g.perimeter != null && g.perimeter !== g.length) len('Perimeter', g.perimeter);
   if (g.radius != null) len('Radius', g.radius);
   if (g.diameter != null) len('Diameter', g.diameter);
@@ -81,7 +86,8 @@ function renderInfo(ctx, box, info) {
   if (rows.length) {
     html += '<dl class="in-rows">' + rows.map(r => `<div class="in-row${r.big ? ' big' : ''}${r.small ? ' small' : ''}"><dt>${esc(r.label)}</dt><dd>${r.text ? `<span class="in-text">${esc(r.value)}</span>` : esc(r.value)}${r.sub ? `<span class="in-sub">${esc(r.sub)}</span>` : ''}</dd></div>`).join('') + '</dl>';
   }
-  if (info.exact === false || info.note) html += `<p class="tp-note warn">${iconHTML('info')} ${esc(info.note || 'This value is approximate.')}</p>`;
+  if (info.note || info.err) html += `<p class="tp-note warn">${iconHTML('info')} ${esc(info.note || info.err)}</p>`;
+  else if (info.exact === false && rows.some(r => r.big)) html += `<p class="tp-note warn">${iconHTML('info')} These sizes are approximate (worked out from the curve as drawn).</p>`;
   // block
   const ins = info.insert;
   if (ins) {
@@ -92,7 +98,7 @@ function renderInfo(ctx, box, info) {
   if (info.blockPath && info.blockPath.length > 1) html += `<p class="tp-note">Inside: ${info.blockPath.map(b => esc(b.name)).join(' › ')}</p>`;
   // layer and look
   html += `<dl class="in-rows in-look">
-    <div class="in-row"><dt>Layer</dt><dd class="in-layer"><span class="in-lname">${esc(info.layer || '0')}</span></dd></div>
+    <div class="in-row"><dt>Layer</dt><dd class="in-layer"><span class="in-lname">${esc(info.layer || '0')}</span>${info.effectiveLayer && info.effectiveLayer !== info.layer ? `<span class="in-sub">shown with the symbol's layer ${esc(info.effectiveLayer)}</span>` : ''}</dd></div>
     ${col.text ? `<div class="in-row"><dt>Colour</dt><dd>${col.css ? `<span class="tp-swatch" style="background:${col.css}"></span>` : ''}${esc(col.text)}</dd></div>` : ''}
     ${info.linetype ? `<div class="in-row"><dt>Line style</dt><dd>${esc(/^continuous$/i.test(info.linetype) ? 'Solid' : info.linetype === 'ByLayer' ? 'From its layer' : info.linetype)}</dd></div>` : ''}
     ${info.lineweightMM != null && info.lineweightMM >= 0 ? `<div class="in-row"><dt>Line thickness</dt><dd>${fmtNum(info.lineweightMM, 2)} mm when printed</dd></div>` : ''}
@@ -110,9 +116,10 @@ function renderInfo(ctx, box, info) {
   ${info.handle ? `<p class="in-handle">AutoCAD handle ${esc(info.handle)}</p>` : ''}`;
   box.innerHTML = html;
   const canLayers = typeof ctx.engine.setLayerOverrides === 'function';
-  box.querySelector('.in-actions').hidden = !canLayers || !info.layer;
-  box.querySelector('.in-hide').onclick = () => { setLayerVisible(ctx, info.layer, false); clear(ctx); ctx.ui.toast(`Layer ${info.layer} is hidden. Show it again in Layers.`); };
-  box.querySelector('.in-only').onclick = () => { isolateLayer(ctx, info.layer); ctx.ui.toast(`Only layer ${info.layer} is shown. Tap Show all in Layers to bring the rest back.`); };
+  const lay = info.effectiveLayer || info.layer;
+  box.querySelector('.in-actions').hidden = !canLayers || !lay;
+  box.querySelector('.in-hide').onclick = () => { setLayerVisible(ctx, lay, false); clear(ctx); ctx.ui.toast(`Layer ${lay} is hidden. Show it again in Layers.`); };
+  box.querySelector('.in-only').onclick = () => { isolateLayer(ctx, lay); ctx.ui.toast(`Only layer ${lay} is shown. Tap Show all in Layers to bring the rest back.`); };
   box.querySelector('.in-copy').onclick = async () => {
     const lines = [title, ...rows.map(r => `${r.label}: ${r.value}${r.sub ? ' (' + r.sub + ')' : ''}`), `Layer: ${info.layer}`, col.text ? 'Colour: ' + col.text : '', ins && ins.attributes && ins.attributes.length ? ins.attributes.map(a => `${a.tag}: ${a.value}`).join('\n') : ''].filter(Boolean);
     try { await navigator.clipboard.writeText(lines.join('\n')); ctx.ui.toast('Details copied.', false, 'ok'); } catch (e) { ctx.ui.toast('Copying is not allowed in this browser.', true); }
