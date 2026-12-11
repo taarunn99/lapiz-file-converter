@@ -309,6 +309,9 @@ export function findText(doc, scene, fonts, query, o = {}) {
           const box = [W(a0, 0), W(a1, 0), W(a1, h), W(a0, h)].map(w => part.P(w[0], w[1], w[2]));
           const cx = (box[0][0] + box[2][0]) / 2, cy = (box[0][1] + box[2][1]) / 2;
           const p = line.p;
+          // render.js does not draw text smaller than 0.01 mm (em) on the sheet
+          const e0 = part.P(p.org[0], p.org[1], p.org[2]), e1 = part.P(p.org[0] + p.ay[0], p.org[1] + p.ay[1], p.org[2] + p.ay[2]);
+          if (Math.hypot(e1[0] - e0[0], e1[1] - e0[1]) < 0.01) continue;
           if (!partShows(part, p, cx, cy)) continue;
           const hk = p.handle != null ? String(p.handle).toUpperCase() : null;
           const ent = hk ? own.byHandle.get(hk) : null;
