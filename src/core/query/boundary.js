@@ -802,22 +802,17 @@ function* traceView(ix, vi, xmm, ymm, opts) {
   const bx = [Infinity, Infinity, -Infinity, -Infinity];
   for (const p of poly) { if (p[0] < bx[0]) bx[0] = p[0]; if (p[1] < bx[1]) bx[1] = p[1]; if (p[0] > bx[2]) bx[2] = p[0]; if (p[1] > bx[3]) bx[3] = p[1]; }
   if (cap && (bx[0] < cap[0] || bx[1] < cap[1] || bx[2] > cap[2] || bx[3] > cap[3])) return { v, vi, q, none: true };
-  // the lines of the outline, and the lines inside it (islands)
-  const set = new Set(w.used);
-  const cs = W.cs, ti = now();
-  for (let j = Math.floor((bx[1] - eps) / cs); j <= Math.floor((bx[3] + eps) / cs); j++) {
-    for (let i = Math.floor((bx[0] - eps) / cs); i <= Math.floor((bx[2] + eps) / cs); i++) {
-      for (const k of W.cell(i, j)) {
-        if (set.has(k)) continue;
-        const e = W.edges[k], b = e.box;
-        if (b[0] < bx[0] - eps || b[1] < bx[1] - eps || b[2] > bx[2] + eps || b[3] > bx[3] + eps) continue;
-        if (pointInPoly(poly, e.pa[0], e.pa[1])) set.add(k);
-      }
-    }
-    if (((j - bx[1]) & 7) === 0) yield;
+  // Every line reaching into the outline's box (a little larger): the face is computed exactly from these, and kept
+  // only if it lies clearly inside that box (then no line outside the box can change it), whatever the walk did.
+  const m = Math.max(4 * W.cs, 0.02 * Math.max(bx[2] - bx[0], bx[3] - bx[1]));
+  const gb = [bx[0] - m, bx[1] - m, bx[2] + m, bx[3] + m];
+  const set = new Set(), cs = W.cs, ti = now();
+  for (let j = Math.floor(gb[1] / cs); j <= Math.floor(gb[3] / cs); j++) {
+    for (let i = Math.floor(gb[0] / cs); i <= Math.floor(gb[2] / cs); i++) for (const k of W.cell(i, j)) set.add(k);
+    if ((j & 7) === 0) yield;
   }
   const edges = [...set].map(k => ({ ...W.edges[k] }));
-  if (prof) prof.push(['inside', now() - ti, edges.length]);
+  if (prof) prof.push(['box of the outline', now() - ti, edges.length]);
   const ta = prof ? now() : 0;
   const A = yield* arrange(edges, eps, info);
   const T = topology(A);
@@ -825,8 +820,11 @@ function* traceView(ix, vi, xmm, ymm, opts) {
   const cand = T.cycles.filter(c => c.area > eps * c.perimeter * 4 && boxHas(c.box, 0, 0)).sort((a, b) => a.area - b.area);
   let Fo = null;
   for (const c of cand) if (pointInPoly(polyOf(T, c, ptol), 0, 0)) { Fo = c; break; }
-  if (!Fo || Math.abs(Fo.area - w.area) > 1e-6 * Math.abs(w.area)) {
-    if (prof) prof.push(['walk and exact faces differ: search box used', Fo ? Fo.area : null, w.area]);
+  const m8 = eps * 8;
+  // the cells cover gb completely, so lines outside them lie wholly outside gb
+  const inside = Fo && Fo.box[0] > gb[0] + m8 && Fo.box[1] > gb[1] + m8 && Fo.box[2] < gb[2] - m8 && Fo.box[3] < gb[3] - m8;
+  if (!inside || Math.abs(Fo.area - w.area) > 1e-6 * Math.abs(w.area)) {
+    if (prof) prof.push(['walk and exact face differ: search box used', Fo ? Fo.area : null, w.area]);
     return yield* traceViewBox(ix, vi, xmm, ymm, opts);
   }
   return { v, vi, q, T, Fo, info, eps, ptol, rounds: 1, pieces: T.pieces.length, steps: W.steps };
