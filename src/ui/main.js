@@ -198,7 +198,10 @@ function offerReopen(rec) {
 }
 
 // ---------- documents ----------
+let toolHostModule = null;
+const loadToolHost = () => toolHostModule ? Promise.resolve(toolHostModule) : import('./tools/host.js').then((m) => (toolHostModule = m));
 function openDoc(name, bytes, save) {
+  loadToolHost().catch(() => {}); // fetched while the drawing is read
   const id = 'd' + Math.random().toString(36).slice(2, 9);
   const rec = { id, name, bytes, doc: null, viewer: null, sheetIdx: 0, colorMode: 'auto', modelPaper: 'auto', v3d: null, show3d: false };
   rec.el = $('#tplPanel').content.firstElementChild.cloneNode(true);
@@ -243,6 +246,8 @@ function closeDoc(rec) {
   if (fullRec === rec) exitFull();
   if (rec.loader) { rec.loader.destroy(); rec.loader = null; }
   if (rec.busyLoader) { rec.busyLoader.destroy(); rec.busyLoader = null; }
+  rec.closed = true;
+  if (rec.tools) { rec.tools.destroy(); rec.tools = null; }
   if (rec.viewer) rec.viewer.destroy();
   if (rec.v3d) rec.v3d.dispose();
   rec.tab.remove();
@@ -404,6 +409,17 @@ function setupViewer(rec) {
     onZoom: (p) => { $('.zoom', el).textContent = p + '%'; },
     onFrame: () => { if (rec.onFirstFrame) rec.onFirstFrame(); },
   });
+  // drawing tools (inspect, measure, markup, layers, find, blocks, scale): loaded while the first drawing is read,
+  // so they are usually ready before the sheet is first drawn (the first fit then leaves room for the tool bar)
+  const startTools = (m) => {
+    if (rec.closed || rec.tools) return null;
+    rec.tools = m.createToolHost({ rec, engine, stage: $('.stage', el), canvas, viewer: rec.viewer, toast, selectSheet: (i) => selectSheet(rec, i) });
+    if (rec.show3d) rec.tools.show(false); else rec.tools.setSheet(rec.sheetIdx);
+    return rec.tools;
+  };
+  if (toolHostModule) { try { startTools(toolHostModule); } catch (e) { console.error(e); } }
+  else loadToolHost().then((m) => { if (startTools(m) && rec.viewer && rec.viewer.atFit) rec.viewer.fit(); })
+    .catch((e) => { console.error(e); if (isChunkError(e)) toast(UPDATED_MESSAGE, true); });
   // the move and zoom hint steps aside once the sheet has been touched
   $('.stage', el).addEventListener('pointerdown', () => $('.stage', el).classList.add('touched'), { once: true });
   // keyboard: arrows move, + and - zoom, F or 0 fits
@@ -469,6 +485,7 @@ function currentSheet(rec) { return rec.doc && rec.doc.sheets ? rec.doc.sheets[r
 function selectSheet(rec, i) {
   const el = rec.el;
   rec.sheetIdx = i; rec.show3d = false;
+  if (rec.tools) { rec.tools.show(true); rec.tools.setSheet(i); }
   [...$('.sheet-tabs', el).children].forEach((b, k) => { b.classList.toggle('active', k === i); b.setAttribute('aria-selected', String(k === i)); });
   showActiveTab(el);
   $('.view2d', el).classList.remove('hidden');
@@ -484,6 +501,7 @@ function selectSheet(rec, i) {
 async function show3D(rec) {
   const el = rec.el;
   rec.show3d = true;
+  if (rec.tools) rec.tools.show(false);
   const tabs = [...$('.sheet-tabs', el).children];
   tabs.forEach(b => { const on = b.classList.contains('t3d'); b.classList.toggle('active', on); b.setAttribute('aria-selected', String(on)); });
   showActiveTab(el);
@@ -580,7 +598,8 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && fullRec 
 async function runExport(rec, kind) {
   const base = safeName(rec.name);
   const s = currentSheet(rec);
-  const opts = { colorMode: rec.colorMode, modelPaper: rec.modelPaper };
+  // view options the person chose with the tools (hidden layers, markups) go into the files too
+  const opts = { colorMode: rec.colorMode, modelPaper: rec.modelPaper, ...(rec.tools ? rec.tools.exportOptions() : {}) };
   const labels = { pdfAll: 'Making the PDF', pdfOne: 'Making the PDF', png: 'Making the PNG picture', glb: 'Making the 3D model', pdf3d: 'Making the 3D PDF' };
   const dpi = parseInt($('.dpi', rec.el).value, 10) || 300;
   const taskKind = kind === 'png' ? 'png' + dpi : kind;

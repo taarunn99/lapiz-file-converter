@@ -1,0 +1,159 @@
+/* Drawing tools: tool bar, tool hint, tool panel and the scale readout, all inside the .stage (so they work in
+   full screen too). Computers: a rail of tools down the left side and a panel on the right. Phones (a stage
+   narrower than 700 px): a tool bar along the bottom, within thumb reach, and the panel as a bottom sheet. */
+
+.stage.has-tools { --tb-btn: 54px; --tb-rail: 72px; --tb-bottom: 60px; --tp-w: 344px; }
+.tool-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; }
+.view2d.hidden ~ .tool-overlay, .view2d.hidden ~ .sheet-error { display: none; }
+.stage.has-tools.tools-off .tbar, .stage.has-tools.tools-off .tbar-hint, .stage.has-tools.tools-off .tpanel,
+.stage.has-tools.tools-off .tbar-widgets { display: none !important; }
+.stage.has-tools .stage-hint { display: none; }
+.stage.has-tools[data-tool="inspect"] .view2d, .stage.has-tools[data-tool="find"] .view2d,
+.stage.has-tools[data-tool="blocks"] .view2d { cursor: default; }
+.stage.has-tools[data-tool="measure"] .view2d, .stage.has-tools[data-tool="markup"] .view2d { cursor: crosshair; }
+.stage.has-tools .view2d.dragging { cursor: grabbing; }
+
+/* ---------- tool bar ---------- */
+.tbar {
+  position: absolute; z-index: 5; left: 12px; top: 12px;
+  display: flex; flex-direction: column; gap: 2px; padding: 4px; width: var(--tb-rail);
+  background: rgba(255, 255, 255, .97); border: 1px solid var(--line-2); border-radius: 16px;
+  box-shadow: 0 10px 28px -16px rgba(23, 32, 54, .5);
+}
+.tbar-btn {
+  font: inherit; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+  width: 100%; height: var(--tb-btn); min-height: 44px; padding: 4px 2px; border: 0; border-radius: 12px;
+  background: transparent; color: var(--ink-2); cursor: pointer;
+  font-size: 11.5px; font-weight: 600; line-height: 1.1; letter-spacing: .005em;
+  transition: background-color .12s ease, color .12s ease;
+}
+.tbar-btn .ico { width: 22px; height: 22px; stroke-width: 1.7; }
+.tbar-btn span { white-space: nowrap; }
+.tbar-btn:hover { background: var(--blue-50); color: var(--ink); }
+.tbar-btn[aria-pressed="true"] { background: var(--blue); color: #fff; }
+.tbar-btn[aria-pressed="true"]:hover { background: var(--blue-hover); }
+.tbar-btn:focus-visible { outline-offset: -2px; outline-color: var(--gold); }
+/* a short sheet (phone held sideways): smaller buttons, labels kept */
+.stage.has-tools.tools-short { --tb-btn: 44px; }
+.stage.has-tools.tools-short .tbar-btn .ico { width: 19px; height: 19px; }
+.stage.has-tools.tools-short .tbar-btn { font-size: 10.5px; gap: 1px; }
+
+/* one line telling what the active tool does */
+.tbar-hint {
+  position: absolute; z-index: 4; top: 14px; left: calc(var(--tb-rail) + 24px); right: 24px; margin: 0 auto; width: max-content;
+  max-width: calc(100% - var(--tb-rail) - 48px); pointer-events: none;
+  font-size: 13px; line-height: 1.35; color: #fff; background: rgba(23, 32, 54, .86);
+  border-radius: 999px; padding: 7px 14px; text-align: center;
+  opacity: 0; transform: translateY(-4px); transition: opacity .2s ease, transform .2s ease;
+}
+.tbar-hint.on { opacity: 1; transform: none; }
+.stage.panel-open:not(.tools-compact) .tbar-hint { right: calc(var(--tp-w) + 24px); max-width: calc(100% - var(--tb-rail) - var(--tp-w) - 60px); }
+
+/* readouts (scale) at the bottom left, beside the rail */
+.tbar-widgets {
+  position: absolute; z-index: 4; left: calc(var(--tb-rail) + 24px); bottom: 12px;
+  display: flex; align-items: flex-end; gap: 8px; pointer-events: none; max-width: calc(100% - var(--tb-rail) - 180px);
+}
+.tbar-widgets > * { pointer-events: auto; }
+
+/* buttons on the sheet (Fit, full screen) stay clear of the panel */
+.stage.has-tools.panel-open:not(.tools-compact) .stage-ctl { right: calc(var(--tp-w) + 24px); }
+
+/* ---------- tool panel ---------- */
+.tpanel {
+  position: absolute; z-index: 6; top: 12px; right: 12px; bottom: 12px; width: var(--tp-w); max-width: calc(100% - var(--tb-rail) - 36px);
+  display: flex; flex-direction: column; min-height: 0;
+  background: var(--surface); border: 1px solid var(--line-2); border-radius: 16px;
+  box-shadow: 0 18px 40px -22px rgba(23, 32, 54, .55);
+  animation: tp-in .18s ease-out;
+}
+.tpanel[hidden] { display: none; }
+@keyframes tp-in { from { opacity: 0; transform: translateX(10px); } }
+.tpanel-grab { display: none; }
+.tpanel-head { display: flex; align-items: center; gap: 10px; padding: 12px 10px 4px 14px; }
+.tpanel-ico { width: 32px; height: 32px; border-radius: 10px; display: grid; place-items: center; background: var(--blue-50); color: var(--blue); flex: none; }
+.tpanel-ico .ico { width: 19px; height: 19px; }
+.tpanel-title { flex: 1; min-width: 0; font-family: var(--display); font-weight: 600; font-size: 16px; letter-spacing: -.005em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tpanel-x { width: 40px; height: 40px; flex: none; border: 0; border-radius: 10px; background: transparent; color: var(--ink-2); display: grid; place-items: center; cursor: pointer; }
+.tpanel-x:hover { background: var(--blue-50); color: var(--ink); }
+.tpanel-hint { padding: 0 16px 8px 56px; font-size: 13px; color: var(--ink-2); line-height: 1.4; }
+.tpanel-body { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 4px 14px 14px; -webkit-overflow-scrolling: touch; }
+.tpanel-content { display: flex; flex-direction: column; gap: 10px; }
+
+/* ---------- phones: bottom tool bar and bottom sheet ---------- */
+.stage.has-tools.tools-compact .tbar {
+  left: 0; right: 0; top: auto; bottom: 0; width: auto; flex-direction: row; gap: 0;
+  padding: 4px 4px calc(4px + var(--safe-b, 0px)); border-radius: 0; border-width: 1px 0 0; box-shadow: 0 -6px 18px -14px rgba(23, 32, 54, .5);
+}
+.stage.has-tools.tools-compact .tbar-btn { flex: 1 1 auto; width: auto; min-width: 0; height: 52px; font-size: 11px; letter-spacing: -.01em; padding: 4px 1px; }
+.stage.has-tools.tools-compact .tbar-btn .ico { width: 22px; height: 22px; }
+.stage.has-tools.tools-compact .tbar-btn span { overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.stage.has-tools.tools-compact .tbar-hint { left: 12px; right: 12px; top: 10px; max-width: calc(100% - 24px); }
+.stage.has-tools.tools-compact .tbar-widgets { left: 10px; bottom: calc(var(--tb-bottom) + var(--safe-b, 0px) + 10px); max-width: calc(100% - 140px); }
+.stage.has-tools.tools-compact .stage-ctl { bottom: calc(var(--tb-bottom) + var(--safe-b, 0px) + 10px); right: 10px; }
+.stage.has-tools.tools-compact .tpanel {
+  left: 0; right: 0; top: auto; bottom: calc(var(--tb-bottom) + var(--safe-b, 0px)); width: auto; max-width: none;
+  height: min(52%, 460px); border-radius: 18px 18px 0 0; border-width: 1px 0 0;
+  box-shadow: 0 -12px 30px -18px rgba(23, 32, 54, .55); animation: tp-up .2s ease-out;
+  transition: height .2s ease;
+}
+.stage.has-tools.tools-compact .tpanel[data-size="full"] { height: calc(100% - var(--tb-bottom) - var(--safe-b, 0px) - 8px); }
+@keyframes tp-up { from { transform: translateY(24px); opacity: 0; } }
+.stage.has-tools.tools-compact .tpanel-grab {
+  display: grid; place-items: center; width: 100%; height: 22px; margin: 0; padding: 0; border: 0; background: transparent; cursor: grab; touch-action: none; flex: none;
+}
+.stage.has-tools.tools-compact .tpanel-grab span { width: 44px; height: 5px; border-radius: 3px; background: var(--line-2); }
+.stage.has-tools.tools-compact .tpanel-head { padding-top: 0; }
+.stage.has-tools.tools-compact .tpanel-x { width: 44px; height: 44px; }
+.stage.has-tools.tools-compact.panel-open .tbar-widgets, .stage.has-tools.tools-compact.panel-open .stage-ctl { visibility: hidden; }
+.stage.is-full.has-tools { --safe-b: env(safe-area-inset-bottom); }
+.stage.is-full.has-tools.tools-compact .tbar-hint { top: calc(54px + env(safe-area-inset-top)); }
+.stage.is-full.has-tools:not(.tools-compact) .tbar { top: calc(56px + env(safe-area-inset-top)); left: calc(12px + env(safe-area-inset-left)); }
+
+/* ---------- panel parts used by the tools ---------- */
+.tp-search { position: relative; display: flex; align-items: center; }
+.tp-search .ico { position: absolute; left: 11px; width: 18px; height: 18px; color: var(--ink-2); pointer-events: none; }
+.tp-search input {
+  width: 100%; font: inherit; font-size: 16px; color: var(--ink); min-height: 44px;
+  padding: 8px 12px 8px 38px; border: 1px solid var(--line-2); border-radius: 12px; background: var(--surface);
+  -webkit-appearance: none; appearance: none;
+}
+.tp-search input:focus { border-color: var(--blue); outline: 2px solid var(--blue-100); outline-offset: 0; }
+.tp-search input::-webkit-search-cancel-button { cursor: pointer; }
+.tp-seg { display: flex; padding: 3px; gap: 3px; background: var(--bg); border: 1px solid var(--line); border-radius: 12px; }
+.tp-seg button {
+  flex: 1; font: inherit; font-size: 13.5px; font-weight: 500; color: var(--ink-2); min-height: 38px; border: 0; border-radius: 9px;
+  background: transparent; cursor: pointer; padding: 4px 8px;
+}
+.tp-seg button[aria-pressed="true"] { background: var(--surface); color: var(--blue); font-weight: 600; box-shadow: 0 1px 3px rgba(23, 32, 54, .14); }
+.tp-row-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.tp-row-actions .btn { flex: 1 1 auto; min-height: 40px; }
+.tp-note { font-size: 13px; color: var(--ink-2); line-height: 1.45; }
+.tp-note.warn { color: var(--gold-ink); background: var(--gold-50); border: 1px solid var(--gold-100); border-radius: 10px; padding: 8px 10px; }
+.tp-empty { display: flex; flex-direction: column; align-items: center; gap: 8px; text-align: center; padding: 24px 8px; color: var(--ink-2); font-size: 14px; }
+.tp-empty .ico { width: 30px; height: 30px; color: var(--blue-200); stroke-width: 1.5; }
+.tp-empty strong { color: var(--ink); font-weight: 600; }
+.tp-count-line { font-size: 13px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.tp-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; }
+.tp-list > li { border-top: 1px solid var(--line); }
+.tp-list > li:first-child { border-top: 0; }
+.tp-group-h {
+  position: sticky; top: -4px; z-index: 1; display: flex; align-items: center; gap: 6px; padding: 10px 2px 6px;
+  font-size: 12.5px; font-weight: 600; color: var(--ink-2); background: var(--surface);
+}
+.tp-group-h .ico { width: 16px; height: 16px; }
+.tp-pill { font-size: 12px; font-weight: 600; color: var(--blue); background: var(--blue-50); border-radius: 999px; padding: 1px 8px; font-variant-numeric: tabular-nums; }
+.tp-kbd { font: inherit; font-size: 11.5px; color: var(--ink-2); border: 1px solid var(--line-2); border-bottom-width: 2px; border-radius: 5px; padding: 0 5px; }
+.tp-swatch { width: 18px; height: 18px; border-radius: 5px; flex: none; border: 1px solid rgba(23, 32, 54, .25); }
+.tp-icon-btn {
+  width: 44px; height: 44px; flex: none; display: grid; place-items: center; border: 0; border-radius: 10px; background: transparent;
+  color: var(--ink-2); cursor: pointer;
+}
+.tp-icon-btn:hover { background: var(--blue-50); color: var(--ink); }
+.tp-icon-btn .ico { width: 20px; height: 20px; }
+.tp-icon-btn[aria-pressed="false"] { color: #9aa5bd; }
+
+@media (prefers-reduced-motion: reduce) {
+  .tpanel, .stage.has-tools.tools-compact .tpanel { animation: none; transition: none; }
+  .tbar-hint { transition: none; }
+}

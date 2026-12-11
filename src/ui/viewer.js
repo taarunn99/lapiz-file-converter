@@ -82,8 +82,11 @@ export class SheetViewer {
     const W = this.canvas.width, H = this.canvas.height;
     if (!W || !H || !w || !h) return null;
     const m = 24 * this.dpr;
-    const s = Math.max(1e-4, Math.min((W - 2 * m) / w, (H - 2 * m) / h));
-    return { s, x: (W - w * s) / 2, y: (H - h * s) / 2 };
+    // parts of the canvas covered by tool bars and panels (CSS px), set by the tool host
+    const ins = this.fitInsets ? this.fitInsets() : null;
+    const L = ins ? ins.left * this.dpr : 0, T = ins ? ins.top * this.dpr : 0, R = ins ? ins.right * this.dpr : 0, B = ins ? ins.bottom * this.dpr : 0;
+    const s = Math.max(1e-4, Math.min((W - L - R - 2 * m) / w, (H - T - B - 2 * m) / h));
+    return { s, x: L + (W - L - R - w * s) / 2, y: T + (H - T - B - h * s) / 2 };
   }
   fit() {
     const st = this.fitState();
@@ -147,6 +150,7 @@ export class SheetViewer {
   // During a gesture: previews, or low density redraws when those are fast; the sharp redraw comes at the end.
   schedule(immediate = false) {
     this.onZoom(this.zoomPercent());
+    if (this.onView) this.onView(); // tools redraw their overlay on every view change (never the drawing)
     if (this.rafId) cancelAnimationFrame(this.rafId);
     this.rafId = requestAnimationFrame(() => {
       this.rafId = 0;
@@ -245,7 +249,7 @@ export class SheetViewer {
       this.zoomBy(f, (e.clientX - r.left) * this.dpr, (e.clientY - r.top) * this.dpr);
     };
     this._down = (e) => {
-      c.setPointerCapture(e.pointerId);
+      try { c.setPointerCapture(e.pointerId); } catch (err) { /* the press already ended */ }
       this._stopMotion();
       this.pointerType = e.pointerType;
       this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, t0: performance.now() });
@@ -331,6 +335,11 @@ export class SheetViewer {
     c.removeEventListener('dblclick', this._dbl);
     c.removeEventListener('gesturestart', this._gest);
     c.removeEventListener('gesturechange', this._gest);
+  }
+  // A press that a tool owned becomes the sheet's (a second finger landed: pinch with both).
+  adoptPointer(pointerId, clientX, clientY, pointerType) {
+    if (this.pointers.has(pointerId)) return;
+    this._down({ pointerId, clientX, clientY, pointerType });
   }
   _pinchInfo() {
     const [a, b] = [...this.pointers.values()];
