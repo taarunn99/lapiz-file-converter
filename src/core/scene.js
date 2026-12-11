@@ -473,7 +473,21 @@ export function buildDrawing(db, fonts, extra = {}) {
     const lineGap = baseH * lsK * spacingF;
     const ys = []; let y = 0;
     lines.forEach((ln, i) => { if (i === 0) y = -ln.h * capF; else y -= Math.max(lineGap, ln.h * lsK * spacingF); ys.push(y); });
-    const maxW = Math.max(...lines.map(l => l.width), 0);
+    // AutoCAD lines up an MTEXT line by its visible characters: spaces at the end of a line stay in the text but do not
+    // count for centre and right alignment (Autodesk forum "Space at end of line in MTEXT"; R08 door schedule
+    // "90 Min." + 14 spaces stays centred in its Fire rating column)
+    const visW = (ln) => {
+      let w = ln.width;
+      for (let k = ln.items.length - 1; k >= 0; k--) {
+        const it = ln.items[k];
+        if (it.stack || !it.str || !/\s$/.test(it.str)) break;
+        const t = it.str.replace(/\s+$/, '');
+        w = it.x + (t ? textWidth(t, it.font, it.h, it.wf) : 0);
+        if (t) break;
+      }
+      return w;
+    };
+    const maxW = Math.max(...lines.map(l => visW(l)), 0);
     const ap = e.attachmentPoint || 1;
     const col = (ap - 1) % 3, row = Math.floor((ap - 1) / 3);
     const refW = boxW || maxW;
@@ -513,7 +527,7 @@ export function buildDrawing(db, fonts, extra = {}) {
       let lx = 0;
       const al = ln.align || (col === 0 ? 'l' : col === 1 ? 'c' : 'r');
       // centre / right within the paragraph's indents (x0 = start of this line, rind = right indent)
-      const x0 = ln.x0 || 0, cw = ln.width - x0, rlim = refW - (ln.rind || 0);
+      const x0 = ln.x0 || 0, cw = visW(ln) - x0, rlim = refW - (ln.rind || 0);
       if (al === 'c') lx = (rlim - x0 - cw) / 2; else if (al === 'r') lx = rlim - x0 - cw;
       for (const it of ln.items) {
         const c = it.color ? (it.color.aci != null ? (it.color.aci === 0 ? ctx.byBlock.color : it.color.aci === 256 ? props.color : { rgb: ACI[it.color.aci] || ACI[7], aci: it.color.aci }) : { rgb: rgbInt(it.color.rgb), aci: null }) : props.color;
