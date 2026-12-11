@@ -409,7 +409,7 @@ function readCount(s) {
     if (l.error) return { kind: 'Count', big: '0 nos', lines: [], acc: { exact: false, text: l.error }, qty: NaN };
     const lines = [['Whole drawing', C.fmt(l.total, 0) + ' nos']];
     if (l.layers && l.layers.length) lines.push(['Layer', l.layers.slice(0, 3).join(', ')]);
-    return { kind: 'All "' + l.name + '" on this sheet', big: C.fmt(l.sheet, 0) + ' nos', lines,
+    return { kind: 'All "' + l.name + '" on this sheet', big: C.fmt(l.sheet, 0) + ' nos', lines, alts: l.alts,
       acc: { exact: true, text: 'Counted from the drawing, including copies inside other blocks.' },
       qty: l.sheet, unit: 'nos', exact: true, note: l.sheet !== l.total ? 'Other sheets show more of them. The whole drawing count is ' + l.total + '.' : null, complete: true };
   }
@@ -590,27 +590,42 @@ async function pickArc(s, ev) {
   }
   ctx.ui.toast('No arc or circle there. ' + verb() + ' right on the curved line.');
 }
+// Blocks the tapped object is part of, the symbol itself first (innermost), then the bigger blocks around it.
+// Drawings often keep the whole plan in one block (a bound xref): counting that outer block would give 1.
+function blockChain(info) {
+  const chain = (info.blockPath || []).map(b => b.name).reverse();
+  if (info.type === 'ATTRIB' && info.insert && info.insert.name) { const i = chain.indexOf(info.insert.name); if (i > 0) chain.splice(i, 1); if (i !== 0) chain.unshift(info.insert.name); }
+  if (!chain.length && info.insert && info.insert.name) chain.push(info.insert.name);
+  return chain.filter((n, i) => n && chain.indexOf(n) === i);
+}
+async function countName(s, blockName, chain, polys) {
+  const ctx = s.ctx;
+  const here = await ctx.engine.countBlocks(ctx.doc, { sheetIdx: ctx.sheetIdx });
+  const all = await ctx.engine.countBlocks(ctx.doc, { sheetIdx: null });
+  // dynamic blocks: references are *U copies, counted under the block's own name (variants)
+  const match = (e) => e && (e.name === blockName || e.displayName === blockName || (Array.isArray(e.names) && e.names.includes(blockName)) || (Array.isArray(e.variants) && e.variants.includes(blockName)));
+  const a = (here || []).find(match), b = (all || []).find(match);
+  const label = (n) => { const r = (all || []).find(e => e && (e.name === n || (Array.isArray(e.variants) && e.variants.includes(n)))); return (r && r.displayName) || n; };
+  const name = (a && a.displayName) || (b && b.displayName) || blockName;
+  return { name, sheet: a ? a.count : 0, total: b ? b.count : (a ? a.count : 0), layers: (a && a.layers) || [], polys, blockName,
+    chain, alts: chain.filter(n => n !== blockName).map(n => ({ name: n, label: label(n) })) };
+}
 async function countLike(s, ev) {
   const ctx = s.ctx;
   const { ix, list } = await hits(s, ev, ev.pointerType === 'mouse' ? 10 : 24);
   let ins = null, hitId = null;
   if (ix) for (const h of list) {
     const info = infoOf(s, ix, h.id);
-    const nm = info && ((info.insert && info.insert.name) || (info.blockPath && info.blockPath.length && info.blockPath[0].name));
-    if (nm) { ins = { name: nm, info }; hitId = h.id; break; }
+    const chain = info ? blockChain(info) : [];
+    if (chain.length) { ins = { name: chain[0], chain, info }; hitId = h.id; break; }
   }
   if (!ins) { ctx.ui.toast('That is not a symbol (block). ' + verb() + ' on a drain or other symbol, or use Tap each one.'); return; }
   if (!ctx.engine.countBlocks) { ctx.ui.toast('Counting symbols is not available in this version of the page.'); return; }
   s.busy = 'Counting'; renderActions(s);
   try {
-    const here = await ctx.engine.countBlocks(ctx.doc, { sheetIdx: ctx.sheetIdx });
-    const all = await ctx.engine.countBlocks(ctx.doc, { sheetIdx: null });
-    const match = (e) => e && (e.name === ins.name || e.displayName === ins.name || (Array.isArray(e.names) && e.names.includes(ins.name)));
-    const a = (here || []).find(match), b = (all || []).find(match);
     let polys = [];
     try { polys = capPolys((await ix.outline(hitId)) || [], 4000); } catch (e) { polys = []; }
-    const name = (a && a.displayName) || (b && b.displayName) || ins.name;
-    s.like = { name, sheet: a ? a.count : 0, total: b ? b.count : (a ? a.count : 0), layers: (a && a.layers) || [], polys, blockName: ins.name };
+    s.like = await countName(s, ins.name, ins.chain, polys);
   } catch (e) { console.error(e); s.like = { error: 'The symbols could not be counted.' }; }
   s.busy = '';
   await recompute(s, false);
@@ -838,6 +853,12 @@ function panel(box, ctx) {
     if (s.result || canUndo(s)) { resetCurrent(s); renderAll(s); hint(s); ctx.viewer.requestOverlay(); }
   }));
   root.querySelector('.ms-save-btn').addEventListener('click', () => openSave(s, 'main'));
+  root.querySelector('.ms-read').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-like]');
+    if (!b || !s.like || !s.like.chain) return;
+    const l = s.like;
+    queue(s, async () => { s.busy = 'Counting'; renderActions(s); try { s.like = await countName(s, b.dataset.like, l.chain, l.polys); } catch (err) { console.error(err); } s.busy = ''; await recompute(s, false); });
+  });
   const list = root.querySelector('.ms-list');
   list.addEventListener('click', (e) => onListClick(s, e));
   list.addEventListener('change', (e) => { if (e.target.classList.contains('ms-show')) { s.takeoff.showOnDrawing = e.target.checked; s.takeoff.save(); } });
@@ -901,6 +922,7 @@ function renderReadout(s) {
   else if (r.acc && r.acc.exact && r.acc.text) h += `<p class="ms-why">${esc(r.acc.text)}</p>`;
   if (r.warning) h += `<div class="ms-warn" role="alert">${esc(r.warning)}</div>`;
   if (r.note) h += `<p class="tp-note" style="margin-top:8px">${esc(r.note)}</p>`;
+  if (r.alts && r.alts.length) h += `<p class="tp-note" style="margin-top:8px">This symbol is part of a bigger block. To count the bigger one instead, tap its name:</p><div class="ms-cats">${r.alts.map(a => `<button type="button" class="ms-cat" data-like="${esc(a.name)}">${esc(a.label)}</button>`).join('')}</div>`;
   box.innerHTML = h;
 }
 function renderActions(s) {
