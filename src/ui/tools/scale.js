@@ -146,7 +146,7 @@ function openDetails(ctx) {
   let html = `<div class="sd-units"><span class="sd-big">Units: ${esc(u.long)}</span><p class="tp-note">${unitLine}</p></div>`;
   if (info && info.kind === 'layout') {
     const vps = (info.viewports || []).filter(v => v.on !== false);
-    html += `<p class="tp-count-line">${vps.length ? `This sheet shows the drawing through ${vps.length} ${vps.length === 1 ? 'view' : 'views'} (viewports). Each view has its own scale. Tap one to see it.` : 'This sheet has no views of the drawing: everything on it is drawn on the paper at real size.'}</p>`;
+    html += `<p class="tp-count-line">${vps.length ? (vps.length === 1 ? 'This sheet shows the drawing through 1 view (viewport). Tap it to see where it is.' : `This sheet shows the drawing through ${vps.length} views (viewports). Each view has its own scale. Tap one to see where it is.`) : 'This sheet has no views of the drawing: everything on it is drawn on the paper at real size.'}</p>`;
     html += '<ul class="tp-list sd-vps">' + vps.map((v, i) => {
       const sc = scaleOf(v, unitsOf(ctx));
       const head = sc.standard || v.perspective ? sc.text : 'Not a standard scale';
