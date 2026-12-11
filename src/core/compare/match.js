@@ -107,20 +107,26 @@ export function* matchPieces(A, B, tol, slice) {
     const l = grid.get(k);
     if (l) l.push(b); else grid.set(k, [b]);
   }
+  // Two passes: identical objects can stand on top of each other (a text and the same text inside a block). First a
+  // piece is paired only with a piece held the same way (same kind of top level object, block name and nesting
+  // depth); then what is left is paired with any piece that looks the same.
   let same = 0;
-  for (let i = 0; i < A.length; i++) {
-    if (slice && (i & 255) === 255 && slice.due()) yield 0.5 + 0.5 * i / A.length;
-    const a = A[i];
-    a.match = null;
-    const [ix, iy] = cellOf(a);
-    const id = ids.get(a.tok);
-    if (id === undefined) continue; // no piece of B looks like it
-    search: for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
-      const l = grid.get(id + ':' + (ix + dx) + ',' + (iy + dy));
-      if (!l) continue;
-      for (const b of l) {
-        if (b.match) continue;
-        if (samePiece(a, b, tol)) { a.match = b; b.match = a; same++; break search; }
+  for (const a of A) a.match = null;
+  for (let pass = 0; pass < 2; pass++) {
+    for (let i = 0; i < A.length; i++) {
+      if (slice && (i & 255) === 255 && slice.due()) yield 0.5 + 0.25 * pass + 0.25 * i / A.length;
+      const a = A[i];
+      if (a.match) continue;
+      const id = ids.get(a.tok);
+      if (id === undefined) continue; // no piece of B looks like it
+      const [ix, iy] = cellOf(a);
+      search: for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
+        const l = grid.get(id + ':' + (ix + dx) + ',' + (iy + dy));
+        if (!l) continue;
+        for (const b of l) {
+          if (b.match || (pass === 0 && b.holder !== a.holder)) continue;
+          if (samePiece(a, b, tol)) { a.match = b; b.match = a; same++; break search; }
+        }
       }
     }
   }

@@ -249,6 +249,8 @@ export function* collectPieces(prims, space, env, slice) {
       const layer = a ? (a.layerChain && a.layerChain.length ? a.layerChain[a.layerChain.length - 1] : (a.ins.layer || '0'))
         : (p.layers && p.layers.length ? p.layers[p.layers.length - 1] : '0');
       pc = { space, ent, top, type: ent ? String(ent.type || '') : p.t.toUpperCase(), layer: String(layer), prims: [], sig: null, box: null, match: null, id: pieces.length };
+      // what holds it: the kind of top level object, its block name and the nesting depth (to prefer like partners)
+      pc.holder = (top ? String(top.type || '') + '|' + (top.type === 'INSERT' ? String(top.name || '') : '') : '') + '|' + ((p.cx && p.cx.depth) || 0);
       m.set(k1, pc);
       pieces.push(pc);
     }
