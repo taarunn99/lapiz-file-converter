@@ -7,6 +7,7 @@ import { mapCurve, curveLength, pointAt, range, startPoint, endPoint, isCircle, 
 import { nearest, perpFeet, intersect, pointInPoly, polygonOf, distToPoly } from './ops2d.js';
 import { sheetToView, worldToView, viewContains, isPlan, viewsAt, pointThrough, pickView } from './sheetinfo.js';
 import { apply, mmul, ocsMatrix } from '../math3.js';
+import { traceGen, runSync, runSliced } from './boundary.js';
 
 const ANNO = new Set(['DIMENSION', 'ACAD_TABLE', 'TABLE', 'MULTILEADER']);
 const POINT_KINDS = ['endpoint', 'intersection', 'midpoint', 'center', 'quadrant', 'node', 'insertion'];
@@ -472,8 +473,11 @@ export class QueryIndex {
     return out;
   }
 
-  // smallest closed object or hatch that contains the point
-  areaAt(xmm, ymm) {
+  // smallest closed object or hatch that contains the point; where there is none (or it is far bigger than the
+  // region the lines around the point enclose), the region traced from those lines (boundary.js, method:'boundary').
+  // opts: { boundary: false (closed objects only), sliced: true (returns a Promise, works in time slices),
+  //         islands: 'outer'|'normal'|'ignore' }
+  areaAt(xmm, ymm, opts = {}) {
     let best = null;
     // Inside a view of the model only the model counts (as in AutoCAD, where you work inside the viewport): a
     // paper-space outline around the view (a frame, a title block box) is not the room you tapped.
@@ -492,9 +496,28 @@ export class QueryIndex {
       const rank = g.geom.area * v.s * v.s;
       if (!best || best.noArea || rank < best.rank) best = { rank, id, area: g.geom.area, perimeter: g.geom.perimeter != null ? g.geom.perimeter : g.geom.length, units: v.space === 'paper' ? v.unitsName : this.doc.units.name, exact: g.exact !== false, err: g.err || 0, note: g.note || null, type: G.ent && G.ent.type, space: v.space, viewportId: v.id };
     }
+    const rank = best ? best.rank : null;
     if (best) delete best.rank;
-    return best;
+    if (opts.boundary === false) return best;
+    const g = withBoundary(this, best, rank, xmm, ymm, opts);
+    return opts.sliced ? runSliced(g) : runSync(g);
   }
+}
+
+// A closed object around the point is the answer unless the lines inside it close a region less than half its size
+// (for example a building outline or a floor hatch around a room): then the room is, and the object is offered as
+// .alternative (and the other way round when they differ).
+function* withBoundary(ix, best, rank, xmm, ymm, opts) {
+  if (!best || best.noArea) {
+    const b = yield* traceGen(ix, xmm, ymm, opts);
+    return b && !b.gap ? b : (best || b);
+  }
+  const k = best.id * 4, B = ix.box;
+  const b = yield* traceGen(ix, xmm, ymm, { ...opts, capSheet: [B[k], B[k + 1], B[k + 2], B[k + 3]] });
+  if (!b || b.gap) return best;
+  if (b.sheetArea < 0.5 * rank) return { ...b, alternative: best };
+  if (!(Math.abs(b.area - best.area) <= 1e-9 * best.area)) best.alternative = b;
+  return best;
 }
 
 function inRange(c, t) {
