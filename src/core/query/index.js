@@ -75,6 +75,11 @@ export class QueryIndex {
       const P = (x, y, z) => { const X = A[0] * x + A[1] * y + A[2] * z + T[0], Y = A[3] * x + A[4] * y + A[5] * z + T[1]; if (X < bx0) bx0 = X; if (X > bx1) bx1 = X; if (Y < by0) by0 = Y; if (Y > by1) by1 = Y; };
       const flush = () => {
         if (id < 0) return;
+        // a dimension's definition points can lie well away from the lines it draws: the object's box must hold
+        // them, or a snap zoomed in on a definition point would not find the dimension
+        if (curKey0 && curKey0.type === 'DIMENSION') {
+          try { for (const w of entityGeometry(curKey0, (curKey1 && curKey1.M) || [1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0], { lite: true }).nodes) P(w[0], w[1], w[2] || 0); } catch (e) { /* keep the drawn box */ }
+        }
         const b = this.box, k = id * 4;
         b[k] = bx0; b[k + 1] = by0; b[k + 2] = bx1; b[k + 3] = by1;
         // not visible in this view: drop it

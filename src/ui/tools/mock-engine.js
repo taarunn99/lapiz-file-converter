@@ -91,7 +91,7 @@ export function createMockEngine(engine) {
     const base = { e, space, layer: e.layer || '0', type: e.type, handle: e.handle };
     switch (e.type) {
       case 'LINE': return { ...base, pts: [P(e.startPoint), P(e.endPoint)] };
-      case 'LWPOLYLINE': { const v = (e.vertices || []).map(P); const closed = !!(e.flag & 1) || !!(e.flag & 0x200); if (closed && v.length) v.push(v[0]); return v.length ? { ...base, pts: v, closed } : null; }
+      case 'LWPOLYLINE': { const v = (e.vertices || []).map(P); const closed = !!(e.flag & 0x200); if (closed && v.length) v.push(v[0]); return v.length ? { ...base, pts: v, closed } : null; }
       case 'CIRCLE': { const c = P(e.center), r = e.radius; const v = []; for (let i = 0; i <= 48; i++) v.push([c[0] + r * Math.cos(i / 48 * 2 * Math.PI), c[1] + r * Math.sin(i / 48 * 2 * Math.PI)]); return { ...base, pts: v, circle: { c, r }, closed: true }; }
       case 'ARC': { const c = P(e.center), r = e.radius, a0 = e.startAngle, a1 = e.endAngle > a0 ? e.endAngle : e.endAngle + 2 * Math.PI; const v = []; for (let i = 0; i <= 24; i++) { const a = a0 + (a1 - a0) * i / 24; v.push([c[0] + r * Math.cos(a), c[1] + r * Math.sin(a)]); } return { ...base, pts: v, arc: { c, r, a0, a1 } }; }
       case 'TEXT': case 'MTEXT': { const p = P(e.startPoint || e.insertionPoint); if (!p) return null; const h = e.textHeight || 2.5; const t = String(e.text || '').replace(/\\[A-Za-z][^;\\]*;|[{}]|\\P/g, ' ').replace(/\s+/g, ' ').trim(); const w = h * 0.6 * Math.max(1, Math.min(t.length, 60)); return { ...base, text: t, pts: [p, [p[0] + w, p[1]], [p[0] + w, p[1] + h], [p[0], p[1] + h], p], h }; }

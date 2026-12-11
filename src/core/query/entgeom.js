@@ -4,7 +4,7 @@ import { apply, applyDir, applyP, mmul, ocsMatrix, vnorm, vcross } from '../math
 import { makeNurbs, mapCurve, curveLength, chainArea, startPoint, endPoint, isCircle, principal, TAU, V, pointAt, range } from './curves.js';
 import { interpolateFitSpline } from '../spline.js';
 import { decodeTextCodes, parseMText } from '../text.js';
-import { polygonOf, pointInPoly, intersect } from './ops2d.js';
+import { polygonOf, pointInPoly, intersect, distToPoly } from './ops2d.js';
 
 const P3 = (p) => (p ? [p.x || 0, p.y || 0, p.z || 0] : [0, 0, 0]);
 const deg = (r) => r * 180 / Math.PI;
@@ -164,6 +164,9 @@ export function selfIntersects(curves, closed) {
     return b;
   });
   const tol = Math.max(1e-12, size * 1e-9);
+  // an open outline drawn back to its start point is a ring: its last and first sides meet there, which is not a
+  // crossing (AutoCAD gives such a polyline its area)
+  if (!closed) { const e = endPoint(c2[n - 1]), s0 = startPoint(c2[0]); if (Math.hypot(e[0] - s0[0], e[1] - s0[1]) <= tol * 10) closed = true; }
   const order = boxes.map((b, i) => i).sort((i, j) => boxes[i][0] - boxes[j][0]);
   for (let ii = 0; ii < n; ii++) {
     const i = order[ii], bi = boxes[i];
@@ -223,12 +226,36 @@ export function hatchArea(e, loops) {
   const polys = info.map(x => polygonOf(x.l.curves.map(c => mapCurve(c, [fx[0], fy[0], 0, fx[1], fy[1], 0, fx[2], fy[2], 0, 0, 0, 0])), 12));
   let value = 0, err = 0, exact = true, perimeter = 0;
   const pb = polys.map(P => { const b = [Infinity, Infinity, -Infinity, -Infinity]; for (const q of P) { if (q[0] < b[0]) b[0] = q[0]; if (q[1] < b[1]) b[1] = q[1]; if (q[0] > b[2]) b[2] = q[0]; if (q[1] > b[3]) b[3] = q[1]; } return b; });
+  // Test points of each loop, exact ones first: ends and middles of straight sides lie exactly on the loop (and
+  // exactly on a side another loop shares), points on curved sides come next.
+  const diag = Math.hypot(...[0, 1].map(k => Math.max(...pb.map(b => b[k + 2])) - Math.min(...pb.map(b => b[k])))) || 1;
+  const testPts = info.map(x => {
+    const lin = [], cur = [];
+    for (const c of x.l.curves) {
+      const [r0, r1] = range(c);
+      const ps = [pointAt(c, r0), pointAt(c, (r0 + r1) / 2), pointAt(c, r0 + (r1 - r0) / 3)].map(to2);
+      (c.k === 'L' ? lin : cur).push(...ps);
+    }
+    return [lin, cur];
+  });
+  // Is loop i inside loop j? Loops of a hatch do not cross, so the first test point clearly inside or clearly
+  // outside j decides; points on j's outline (a shared side) say nothing. A point in the middle of a side that
+  // lies on another loop's side used to count as inside or outside by chance.
+  const inside = (i, j) => {
+    const P = polys[j], b = pb[j];
+    for (const [pts, eps] of [[testPts[i][0], 1e-9 * diag], [testPts[i][1], 1e-4 * diag]]) {
+      for (const q of pts) {
+        if (q[0] < b[0] - eps || q[0] > b[2] + eps || q[1] < b[1] - eps || q[1] > b[3] + eps) return false;
+        if (distToPoly(P, q[0], q[1]) <= eps) continue;
+        return pointInPoly(P, q[0], q[1]);
+      }
+    }
+    // every test point is on j's outline: the same loop twice (counted as nested, so the two cancel)
+    return i > j;
+  };
   info.forEach((x, i) => {
-    // depth: loops that contain a point of this loop (the middle of its first curve)
-    const c0 = x.l.curves[0], [r0, r1] = range(c0);
-    const q = to2(pointAt(c0, (r0 + r1) / 2));
     let depth = 0;
-    polys.forEach((P, j) => { const b = pb[j]; if (j !== i && q[0] >= b[0] && q[0] <= b[2] && q[1] >= b[1] && q[1] <= b[3] && pointInPoly(P, q[0], q[1])) depth++; });
+    polys.forEach((P, j) => { if (j !== i && inside(i, j)) depth++; });
     value += (depth % 2 ? -1 : 1) * x.a.value;
     if (!x.a.exact || !x.l.exact) exact = false;
     err += x.a.err || 0;
@@ -325,7 +352,8 @@ export function entityGeometry(e, M, ctx = {}) {
         const m = Mo();
         let verts = e.vertices || [];
         if (t === 'POLYLINE2D' && (flag & 4)) verts = verts.filter(v => !(v.flag & 16));
-        const closed = t === 'LWPOLYLINE' ? !!(flag & 0x200) || !!(flag & 1) : !!(flag & 1);
+        // LWPOLYLINE: bit 512 is closed; bit 1 only says an extrusion is stored (LibreDWG gives DXF files the same bits)
+        const closed = t === 'LWPOLYLINE' ? !!(flag & 0x200) : !!(flag & 1);
         const z = e.elevation || (t === 'POLYLINE2D' && verts[0] && verts[0].z) || 0;
         polyInto(g, verts, closed, m, z, (a) => a.bulge || 0, lite);
         if (verts.some(v => (v.startWidth || 0) > 0 || (v.endWidth || 0) > 0) || e.constantWidth > 0) g.note = 'Measured along the centre line of the wide polyline.';
