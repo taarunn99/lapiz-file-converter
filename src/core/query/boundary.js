@@ -268,6 +268,18 @@ function* arrange(edges, eps, info) {
   const vid = new Int32Array(2 * m).fill(-1), vx = [], vy = [];
   for (let k = 0; k < 2 * m; k++) { const r = find(k); if (vid[r] < 0) { vid[r] = vx.length; vx.push(px[r]); vy.push(py[r]); } vid[k] = vid[r]; }
   yield;
+  // pieces about as short as the tolerance (where three lines nearly meet, they leave a crumb of a triangle) are
+  // shrunk to a point: their directions are not reliable, and the order of lines around a point must be
+  const vp = new Int32Array(vx.length); for (let i = 0; i < vx.length; i++) vp[i] = i;
+  const vf = (x) => { while (vp[x] !== x) { vp[x] = vp[vp[x]]; x = vp[x]; } return x; };
+  let shrunk = 0;
+  for (let i = 0; i < m; i++) {
+    const p = pieces[i], u = vid[2 * i], w = vid[2 * i + 1];
+    if (u === w) continue;
+    const L = p.k === 'L' ? Math.hypot(p.b[0] - p.a[0], p.b[1] - p.a[1]) : Math.max(Math.hypot(p.u[0], p.u[1]), Math.hypot(p.v[0], p.v[1])) * Math.abs(p.t1 - p.t0);
+    if (L <= 4 * eps) { const a = vf(u), b = vf(w); if (a !== b) { vp[b] = a; shrunk++; } }
+  }
+  if (shrunk) for (let k = 0; k < 2 * m; k++) vid[k] = vf(vid[k]);
   // repeated pieces (the same line drawn twice, overlapping lines after splitting) are kept once
   const seen = new Map(), P = [];
   for (let i = 0; i < m; i++) {
