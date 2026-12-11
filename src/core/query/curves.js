@@ -198,11 +198,8 @@ export function curveLength(c) {
   if (c.k === 'A') {
     const sweep = Math.abs(c.t1 - c.t0);
     if (isCircle(c)) return { value: len(c.u) * sweep, exact: true, err: 0 };
-    // elliptical: |r'(t)| integrated; the integrand is smooth, split at quarter turns
-    const br = [c.t0]; const n = Math.max(1, Math.ceil(sweep / (Math.PI / 2)));
-    for (let i = 1; i <= n; i++) br.push(c.t0 + (c.t1 - c.t0) * i / n);
-    const r = integrate((t) => len(derivAt(c, t)), br);
-    return { value: Math.abs(r.value), exact: false, err: r.err };
+    // elliptical: incomplete elliptic integral of the second kind (Carlson), to machine precision
+    return { value: Math.abs(ellipseArcLen(c, c.t0, c.t1)), exact: true, err: 0, method: 'elliptic integral' };
   }
   const r = integrate((t) => len(derivAt(c, t)), c.k === 'N' ? splitBreaks(breaks(c), 2) : splitBreaks([c.a, c.b], 16));
   return { value: Math.abs(r.value), exact: false, err: r.err };
@@ -214,6 +211,7 @@ export function lengthTo(c, t) {
   c = local(c);
   if (c.k === 'L') return len(sub(c.b, c.a)) * t;
   if (c.k === 'A' && isCircle(c)) return len(c.u) * Math.abs(t - a);
+  if (c.k === 'A') return Math.abs(ellipseArcLen(c, a, t));
   return Math.abs(integrate((x) => len(derivAt(c, x)), [a, t], 1e-14).value);
 }
 // Parameter at arc length s from the start (Newton on lengthTo).
@@ -305,4 +303,53 @@ export function sampleCurve(c, n = 16) {
     for (let j = i ? 1 : 0; j <= n; j++) { const t = br[i] + (br[i + 1] - br[i]) * j / n; const p = pointAt(c, t); out.push([t, p[0], p[1], p[2] || 0]); }
   }
   return out;
+}
+
+// ---------- elliptic integrals (Carlson's symmetric forms; B. C. Carlson, Numer. Algorithms 10, 1995) ----------
+function carlsonRF(x, y, z) {
+  for (let i = 0; i < 200; i++) {
+    const lam = Math.sqrt(x * y) + Math.sqrt(y * z) + Math.sqrt(z * x);
+    x = (x + lam) / 4; y = (y + lam) / 4; z = (z + lam) / 4;
+    const mu = (x + y + z) / 3, e = Math.max(Math.abs(x - mu), Math.abs(y - mu), Math.abs(z - mu)) / mu;
+    if (e < 1e-4) {
+      const X = 1 - x / mu, Y = 1 - y / mu, Z = 1 - z / mu, E2 = X * Y - Z * Z, E3 = X * Y * Z;
+      return (1 - E2 / 10 + E3 / 14 + E2 * E2 / 24 - 3 * E2 * E3 / 44) / Math.sqrt(mu);
+    }
+  }
+  return NaN;
+}
+function carlsonRD(x, y, z) {
+  let sum = 0, f = 1;
+  for (let i = 0; i < 200; i++) {
+    const lam = Math.sqrt(x * y) + Math.sqrt(y * z) + Math.sqrt(z * x);
+    sum += f / (Math.sqrt(z) * (z + lam));
+    f /= 4;
+    x = (x + lam) / 4; y = (y + lam) / 4; z = (z + lam) / 4;
+    const mu = (x + y + 3 * z) / 5, e = Math.max(Math.abs(x - mu), Math.abs(y - mu), Math.abs(z - mu)) / mu;
+    if (e < 1e-4) {
+      const X = 1 - x / mu, Y = 1 - y / mu, Z = 1 - z / mu;
+      const ea = X * Y, eb = Z * Z, ec = ea - eb, ed = ea - 6 * eb, ee = ed + ec + ec;
+      const s1 = ed * (-3 / 14 + 9 / 88 * ed - 9 / 52 * Z * ee);
+      const s2 = Z * (ee / 6 + Z * (-9 / 22 * ec + Z * 3 / 26 * ea));
+      return 3 * sum + f * (1 + s1 + s2) / (mu * Math.sqrt(mu));
+    }
+  }
+  return NaN;
+}
+// E(phi | m) for any real phi
+export function ellipticE(phi, m) {
+  const k = Math.round(phi / Math.PI), p = phi - k * Math.PI;
+  const s = Math.sin(p), c = Math.cos(p), q = 1 - m * s * s;
+  const part = s * carlsonRF(c * c, q, 1) - (m / 3) * s * s * s * carlsonRD(c * c, q, 1);
+  const full = k ? 2 * k * (carlsonRF(0, 1 - m, 1) - (m / 3) * carlsonRD(0, 1 - m, 1)) : 0;
+  return full + part;
+}
+// Length of an elliptical arc c + u cos t + v sin t from t = a to t = b (signed by b - a).
+function ellipseArcLen(c, a, b) {
+  const pa = principal(c);
+  if (!(pa.a > 0)) return 0;
+  const m = 1 - (pa.b / pa.a) * (pa.b / pa.a);
+  // with t' = t - ta (from the major axis) the speed is A sqrt(1 - m cos^2 t'); theta = t' - pi / 2
+  const th = (t) => t - pa.ta - Math.PI / 2;
+  return pa.a * (ellipticE(th(b), m) - ellipticE(th(a), m));
 }

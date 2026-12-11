@@ -176,12 +176,12 @@ export function selfIntersects(curves, closed) {
       const A = c2[lo], B = c2[hi];
       if (A.k === 'L' && B.k === 'L' && collinearOverlap(A, B, tol)) return true;
       let xs; try { xs = intersect(A, B); } catch (e) { xs = []; }
+      // shared ends: the end of lo meets the start of hi, and (closing) the end of the last meets the start of the first
+      const shared = [];
+      if (hi === lo + 1) shared.push(endPoint(A));
+      if (closed && lo === 0 && hi === n - 1) shared.push(startPoint(A));
       for (const r of xs) {
-        if (adj) {
-          // the shared end: the end of lo meets the start of hi (or, closing, the end of hi meets the start of lo)
-          const sh = hi === lo + 1 ? endPoint(A) : startPoint(A);
-          if (Math.hypot(r.p[0] - sh[0], r.p[1] - sh[1]) <= tol * 10) continue;
-        }
+        if (adj && shared.some(sh => Math.hypot(r.p[0] - sh[0], r.p[1] - sh[1]) <= tol * 10)) continue;
         return true;
       }
     }
@@ -589,6 +589,7 @@ export function dimensionMeasure(e, M = null) {
     kind = 'angular';
     // first line 13-14, second line 15-10 (DXF); the measured angle is the one between the lines, at the arc point side
     const d1 = V.sub(p14, p13), d2 = V.sub(p10, p15);
+    if (!(V.len(d1) > 0) || !(V.len(d2) > 0)) return { kind, value: null, stored, points: pts, unread: true }; // first line not read (13 = 14)
     const ang = Math.acos(Math.max(-1, Math.min(1, V.dot(d1, d2) / (V.len(d1) * V.len(d2)))));
     value = ang;
     if (stored != null && Math.abs(Math.PI - ang - stored) < Math.abs(ang - stored)) value = Math.PI - ang; // supplementary side

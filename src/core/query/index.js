@@ -293,8 +293,15 @@ export class QueryIndex {
           let m, exact = true;
           if (c.k === 'L') m = [(c.a[0] + c.b[0]) / 2, (c.a[1] + c.b[1]) / 2, ((c.a[2] || 0) + (c.b[2] || 0)) / 2];
           else if (c.k === 'A' && isCircle(c)) m = pointAt(c, (ta + tb) / 2);
-          else { const L = curveLength(c); m = pointAt(c, paramAtLength(c, L.value / 2, L.value)); exact = false; }
-          add(id, G, 'midpoint', m, { exact });
+          else if (c.k === 'A') { const L = curveLength(c); m = pointAt(c, paramAtLength(c, L.value / 2, L.value)); }
+          else {
+            // splines: only when a rough midpoint (from samples) is near the cursor, then the exact one
+            const S = sampleCurve(c2, 16); let tot = 0; const acc = [0];
+            for (let k = 1; k < S.length; k++) { tot += Math.hypot(S[k][1] - S[k - 1][1], S[k][2] - S[k - 1][2]); acc.push(tot); }
+            let k = acc.findIndex(x => x >= tot / 2); if (k < 0) k = S.length - 1;
+            if (Math.hypot(S[k][1] - q[0], S[k][2] - q[1]) <= 3 * tol + (acc[k] - (acc[k - 1] || 0))) { const L = curveLength(c); m = pointAt(c, paramAtLength(c, L.value / 2, L.value)); exact = false; }
+          }
+          if (m) add(id, G, 'midpoint', m, { exact });
         }
         if (c.k === 'A') {
           if (modes.has('center')) add(id, G, 'center', c.c);
@@ -436,8 +443,11 @@ export class QueryIndex {
       if (!ins || !this.visible(G, q)) continue;
       const g = this.full(G);
       if (g.geom.area == null) { if (!best) best = { id, area: null, perimeter: null, units: null, exact: false, note: g.note, type: G.ent && G.ent.type, space: v.space, viewportId: v.id, noArea: true }; continue; }
-      if (!best || best.noArea || g.geom.area < best.area) best = { id, area: g.geom.area, perimeter: g.geom.perimeter != null ? g.geom.perimeter : g.geom.length, units: v.space === 'paper' ? v.unitsName : this.doc.units.name, exact: g.exact !== false, err: g.err || 0, note: g.note || null, type: G.ent && G.ent.type, space: v.space, viewportId: v.id };
+      // the smallest on the sheet (areas of different views and paper space compared in sheet mm2)
+      const rank = g.geom.area * v.s * v.s;
+      if (!best || best.noArea || rank < best.rank) best = { rank, id, area: g.geom.area, perimeter: g.geom.perimeter != null ? g.geom.perimeter : g.geom.length, units: v.space === 'paper' ? v.unitsName : this.doc.units.name, exact: g.exact !== false, err: g.err || 0, note: g.note || null, type: G.ent && G.ent.type, space: v.space, viewportId: v.id };
     }
+    if (best) delete best.rank;
     return best;
   }
 }
