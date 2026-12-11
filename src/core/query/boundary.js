@@ -868,7 +868,12 @@ function splineFix(T, c) {
     const C = x.p.src, a = first.a, b = last.b;
     const lo = Math.min(a, b), hi = Math.max(a, b);
     if (hi > lo) {
-      const I = integrate((t) => { const p = pointAt(C, t), d = derivAt(C, t); return 0.5 * (p[0] * d[1] - p[1] * d[0]); }, [lo, lo + (hi - lo) / 2, hi], 1e-13).value * (b >= a ? 1 : -1);
+      // integrated span by span (between the spline's knots), so the adaptive rule never misses a turn of the curve
+      const br = [lo];
+      if (C.k === 'N') { for (const u of C.U) if (u > br[br.length - 1] && u < hi) br.push(u); }
+      else for (let k = 1; k < 16; k++) br.push(lo + (hi - lo) * k / 16);
+      br.push(hi);
+      const I = integrate((t) => { const p = pointAt(C, t), d = derivAt(C, t); return 0.5 * (p[0] * d[1] - p[1] * d[0]); }, br, 1e-13).value * (b >= a ? 1 : -1);
       const ue = first.e & 1 ? first.p.vb : first.p.va, we = last.e & 1 ? last.p.va : last.p.vb;
       const U = [T.vx[ue], T.vy[ue]], W = [T.vx[we], T.vy[we]];
       area += 0.5 * cr(U, pointAt(C, a)) + I + 0.5 * cr(pointAt(C, b), W) - chord;
