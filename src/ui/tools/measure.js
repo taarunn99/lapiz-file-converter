@@ -34,6 +34,8 @@ const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '
 const SNAP_ALL = ['endpoint', 'midpoint', 'center', 'quadrant', 'node', 'insertion', 'intersection', 'perpendicular', 'nearest'];
 const SNAP_COUNT = ['insertion', 'center', 'node', 'endpoint'];
 const DOUBLE_MS = 330, DOUBLE_PX = 26;
+// Phones: a finger that moves before it has held still this long moves the drawing; held still, it shows the magnifier.
+const HOLD_MS = 250, DRAG_PX = 10;
 
 // ---------- per drawing state ----------
 const states = new WeakMap();
@@ -1270,8 +1272,13 @@ function onPointer(ev, ctx) {
     case 'down': {
       if (touchy) {
         if (needsUnits(s) || (ev.button != null && ev.button > 0)) return false;
-        s.press = { id: ev.id, sx: ev.sx, sy: ev.sy, t0: performance.now() };
-        loupeAt(s, ev);
+        // a quick tap places a point; a finger that holds still shows the magnifier first; a finger that drags
+        // straight away moves the drawing (handed back to the sheet), so it never drops a stray point
+        const canPan = !!(ctx.host && ctx.host.releasePress);
+        clearTimeout(s.holdT);
+        s.press = { id: ev.id, sx: ev.sx, sy: ev.sy, t0: performance.now(), held: !canPan, ev };
+        if (canPan) s.holdT = setTimeout(() => { const p = s.press; if (p && p.id === ev.id && !p.held) { p.held = true; loupeAt(s, p.ev); } }, HOLD_MS);
+        else loupeAt(s, ev);
         return true;
       }
       // the second click of a double click finishes; owning it keeps the sheet from moving
@@ -1280,13 +1287,21 @@ function onPointer(ev, ctx) {
       return false;
     }
     case 'move':
-      if (s.press && ev.id === s.press.id) { loupeAt(s, ev); return true; }
+      if (s.press && ev.id === s.press.id) {
+        const p = s.press;
+        if (p.held) { loupeAt(s, ev); return true; }
+        p.ev = ev;
+        if (Math.hypot(ev.sx - p.sx, ev.sy - p.sy) > DRAG_PX && ctx.host.releasePress(ev.id)) { clearTimeout(s.holdT); s.press = null; }
+        return true;
+      }
       return s.ownDbl;
     case 'cancel':
+      clearTimeout(s.holdT);
       if (s.press) { s.press = null; endLoupe(s); if (s.result && s.result.live) recompute(s, false); }
       s.ownDbl = false; return true;
     case 'up': {
       if (s.press && ev.id === s.press.id) {
+        clearTimeout(s.holdT);
         s.press = null;
         endLoupe(s);
         const now = performance.now(), l = s.lastTap;

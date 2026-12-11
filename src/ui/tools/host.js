@@ -701,7 +701,16 @@ export function createToolHost(opts) {
     }
     return out;
   }
-  const host = { ctx, ready, activate, exportOptions, setSheet, show, destroy, requestOverlay, get active() { return active.id; }, closePanel: () => closePanel(false),
+  // A tool hands a press it owns back to the sheet (a finger that starts to drag pans the drawing): the sheet
+  // takes it from where the finger went down, so the drawing follows the finger. No tap is sent for it.
+  function releasePress(id) {
+    const p = presses.get(id);
+    if (!p || !p.owned) return false;
+    p.owned = false; p.moved = true;
+    if (viewer.adoptPointer) viewer.adoptPointer(id, p.x0, p.y0, p.type);
+    return true;
+  }
+  const host = { ctx, ready, activate, exportOptions, setSheet, show, destroy, requestOverlay, releasePress, get active() { return active.id; }, closePanel: () => closePanel(false),
     // phones: the bottom sheet's height ('peek' | 'half' | 'full'); panelReady: resolves when the open panel's content is built
     get panelSize() { return panel.hidden ? null : panelSize; }, setPanelSize: (s) => { if (!panel.hidden) setSize(s); },
     get panelReady() { return new Promise((res) => whenBuilt(res)); } };

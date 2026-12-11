@@ -151,8 +151,18 @@ export function drawLoupe(g, V, L, kind, label) {
   const R = 58, Z = 2.5, d = V.dpr || 1;
   const W = g.canvas.width / d, H = g.canvas.height / d;
   const c = L.p ? V.sheetToScreen(L.p.xmm, L.p.ymm) : { x: L.sx, y: L.sy };
-  let cx = Math.max(R + 6, Math.min(W - R - 6, L.sx)), cy = L.sy - 118;
-  if (cy - R < 6) cy = Math.min(H - R - 6, L.sy + 118);
+  // keep it in the part of the drawing that is not under the panel (on phones the panel covers the lower half):
+  // above the finger, else below it, else beside it
+  const vr = V.visibleRect ? V.visibleRect() : null;
+  const top = (vr ? Math.max(0, vr.y0) : 0) + 6, bot = (vr ? Math.min(H, vr.y1) : H) - 6;
+  const left = (vr ? Math.max(0, vr.x0) : 0) + 6, right = (vr ? Math.min(W, vr.x1) : W) - 6;
+  const below = label ? 30 : 0; // the label under the loupe
+  const clampX = (x) => Math.max(left + R, Math.min(right - R, x));
+  let cx = clampX(L.sx), cy = L.sy - 118;
+  if (cy - R < top) {
+    cy = L.sy + 118;
+    if (cy + R + below > bot) { cy = Math.max(top + R, Math.min(bot - R - below, L.sy)); cx = clampX(L.sx > (left + right) / 2 ? L.sx - 118 : L.sx + 118); }
+  }
   g.save();
   g.beginPath(); g.arc(cx, cy, R, 0, Math.PI * 2);
   g.shadowColor = 'rgba(23,32,54,.35)'; g.shadowBlur = 14; g.shadowOffsetY = 3;
