@@ -3,7 +3,8 @@
 // routing of pointer and key events to the active tool. One host per open drawing.
 //
 // A tool module default-exports:
-//   { id, label, icon, hint?, key?, kind?: 'pointer'|'panel', always?,
+//   { id, label, icon, hint?, key?, kind?: 'pointer'|'panel', always? (draws its overlay and hears sheet changes before
+//     it was first used, e.g. saved markups),
 //     init?(ctx), panel?(container, ctx) -> cleanup, activate(ctx), deactivate(ctx),
 //     onPointer(ev, ctx) -> boolean, drawOverlay(g, ctx), onKey?(e, ctx) -> boolean, onSheet?(ctx), onView?(ctx),
 //     mount?(container, ctx) -> cleanup   (always-on widgets such as the scale readout),
@@ -172,7 +173,7 @@ export function createToolHost(opts) {
     g.clearRect(0, 0, W, H);
     if (!viewer.state) return;
     const d = viewer.dpr;
-    const order = [...widgets, ...tools.filter(t => t !== active && started.has(t)), active];
+    const order = [...widgets, ...tools.filter(t => t !== active && (started.has(t) || t.always)), active];
     for (const t of order) {
       if (!t || typeof t.drawOverlay !== 'function') continue;
       g.save();
@@ -483,7 +484,7 @@ export function createToolHost(opts) {
   }
   function setSheet() {
     cancelPresses();
-    for (const t of [...widgets, ...tools]) if (t.onSheet && (started.has(t) || widgets.includes(t))) { try { t.onSheet(ctx); } catch (e) { console.error(t.id, e); } }
+    for (const t of [...widgets, ...tools]) if (t.onSheet && (started.has(t) || t.always || widgets.includes(t))) { try { t.onSheet(ctx); } catch (e) { console.error(t.id, e); } }
     requestOverlay();
     if (sheetWait) { const r = sheetWait; sheetWait = null; requestAnimationFrame(() => requestAnimationFrame(r)); }
   }
