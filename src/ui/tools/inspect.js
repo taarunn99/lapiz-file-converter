@@ -99,7 +99,7 @@ function renderInfo(ctx, box, info) {
   // layer and look
   html += `<dl class="in-rows in-look">
     <div class="in-row"><dt>Layer</dt><dd class="in-layer"><span class="in-lname" title="${esc(info.layer || '0')}">${esc(layerShortName(info.layer || '0'))}</span>${info.effectiveLayer && info.effectiveLayer !== info.layer ? `<span class="in-sub">shown with the symbol's layer ${esc(info.effectiveLayer)}</span>` : ''}</dd></div>
-    ${col.text ? `<div class="in-row"><dt>Colour</dt><dd>${col.css ? `<span class="tp-swatch" style="background:${col.css}"></span>` : ''}${esc(col.text)}</dd></div>` : ''}
+    ${col.text ? `<div class="in-row"><dt>Colour</dt><dd>${col.css ? `<span class="tp-swatch" data-css="background:${col.css}"></span>` : ''}${esc(col.text)}</dd></div>` : ''}
     ${info.linetype ? `<div class="in-row"><dt>Line style</dt><dd>${esc(/^continuous$/i.test(info.linetype) ? 'Solid' : info.linetype === 'ByLayer' ? 'From its layer' : info.linetype)}</dd></div>` : ''}
     ${info.lineweightMM != null && info.lineweightMM >= 0 ? `<div class="in-row"><dt>Line thickness</dt><dd>${fmtNum(info.lineweightMM, 2)} mm when printed</dd></div>` : ''}
     <div class="in-row small"><dt>Where</dt><dd>${esc(where)}</dd></div>

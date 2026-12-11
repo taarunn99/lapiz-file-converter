@@ -1,10 +1,12 @@
 import { loadEngine } from './engine-loader.js';
+import { startInlineCss } from './inlinecss.js';
 import { SheetViewer } from './viewer.js';
 import { saveFile, listFiles, getFile, removeFile, clearFiles } from './history.js';
 import { createLoader, estimateOpenMs, learnOpenMs, estimateTaskMs, learnTaskMs } from './loader.js';
 import { mountPrint } from './print.js';
 
 const $ = (s, r = document) => r.querySelector(s);
+startInlineCss(); // tools' data-css styles under the site's Content Security Policy
 const drop = $('#drop'), fileInput = $('#file');
 const docsEl = $('#docs'), docTabs = $('#docTabs'), docPanel = $('#docPanel');
 const recentList = $('#recentList');

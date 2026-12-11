@@ -559,7 +559,7 @@ function refreshPanel(ctx) {
   for (const it of list.slice().reverse()) {
     const li = document.createElement('li');
     const kindIcon = TOOLS.find(t => t.id === it.kind);
-    li.innerHTML = `<button type="button" class="mk-li${it.id === s.sel ? ' on' : ''}" data-id="${esc(it.id)}"><span class="mk-li-ico" style="color:${css(it.color || [0, 0, 0])}">${ico(kindIcon ? kindIcon.icon : 'mk-rect')}</span>
+    li.innerHTML = `<button type="button" class="mk-li${it.id === s.sel ? ' on' : ''}" data-id="${esc(it.id)}"><span class="mk-li-ico" data-css="color:${css(it.color || [0, 0, 0])}">${ico(kindIcon ? kindIcon.icon : 'mk-rect')}</span>
       <span class="mk-li-t"><span class="mk-li-title"></span><span class="mk-li-text"></span><span class="mk-li-meta"></span></span></button>`;
     li.querySelector('.mk-li-title').textContent = listTitle(it);
     const txt = it.kind === 'stamp' ? '' : (it.text || '');
@@ -649,8 +649,8 @@ function renderContext(ctx, el) {
   const curW = sel ? nearestWidth(sel, env) : s.widthId;
   const showWidth = !sel || (sel.kind !== 'stamp');
   el.innerHTML = `${sel ? `<div class="mk-selhead"><span>Selected: <b></b></span></div>` : ''}
-    <div class="mk-swatches" role="radiogroup" aria-label="Colour">${COLORS.map(c => `<button type="button" class="mk-sw" role="radio" data-c="${c.id}" aria-checked="${sameRgb(c.rgb, curColor)}" aria-label="${c.name}" title="${c.name}"><span style="background:${css(c.rgb)}"></span></button>`).join('')}</div>
-    ${showWidth ? `<div class="tp-seg mk-widths" role="radiogroup" aria-label="Line thickness">${WIDTHS.map(w => `<button type="button" role="radio" data-w="${w.id}" aria-pressed="${w.id === curW}" aria-checked="${w.id === curW}"><i style="height:${w.k * 2 + 1}px"></i>${w.name}</button>`).join('')}</div>` : ''}
+    <div class="mk-swatches" role="radiogroup" aria-label="Colour">${COLORS.map(c => `<button type="button" class="mk-sw" role="radio" data-c="${c.id}" aria-checked="${sameRgb(c.rgb, curColor)}" aria-label="${c.name}" title="${c.name}"><span data-css="background:${css(c.rgb)}"></span></button>`).join('')}</div>
+    ${showWidth ? `<div class="tp-seg mk-widths" role="radiogroup" aria-label="Line thickness">${WIDTHS.map(w => `<button type="button" role="radio" data-w="${w.id}" aria-pressed="${w.id === curW}" aria-checked="${w.id === curW}"><i data-css="height:${w.k * 2 + 1}px"></i>${w.name}</button>`).join('')}</div>` : ''}
     ${sel ? `<div class="mk-row">${sel.kind === 'stamp' ? `<button type="button" class="btn mk-word">${ico('mk-edit')}<span>Edit wording</span></button>` : ''}${sel.kind === 'cloud' ? `<button type="button" class="btn mk-tag">${ico('mk-tag')}<span>${sel.tag ? 'Change number' : 'Add number'}</span></button>` : ''}<button type="button" class="btn mk-text">${ico(sel.kind === 'text' || sel.kind === 'callout' ? 'mk-edit' : 'mk-comment')}<span>${sel.kind === 'text' || sel.kind === 'callout' ? 'Edit text' : sel.text ? 'Edit comment' : 'Add comment'}</span></button><button type="button" class="btn mk-del">${ico('trash')}<span>Delete</span></button></div>` : ''}`;
   if (sel) el.querySelector('.mk-selhead b').textContent = listTitle(sel);
   el.querySelectorAll('.mk-sw').forEach(b => {

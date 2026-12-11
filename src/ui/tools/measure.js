@@ -943,8 +943,8 @@ function renderReadout(s) {
   if (r.acc && r.acc.text && (!r.acc.exact || r.preview)) h += `<div class="ms-acc ${r.acc.exact ? 'exact' : 'approx'}"><span class="dot"></span><span>${esc(r.acc.text)}</span></div>`;
   else if (r.acc && r.acc.exact && r.acc.text) h += `<p class="ms-why">${esc(r.acc.text)}</p>`;
   if (r.warning) h += `<div class="ms-warn" role="alert">${esc(r.warning)}</div>`;
-  if (r.note) h += `<p class="tp-note" style="margin-top:8px">${esc(r.note)}</p>`;
-  if (r.alts && r.alts.length) h += `<p class="tp-note" style="margin-top:8px">This symbol is part of a bigger block. To count the bigger one instead, tap its name:</p><div class="ms-cats">${r.alts.map(a => `<button type="button" class="ms-cat" data-like="${esc(a.name)}">${esc(a.label)}</button>`).join('')}</div>`;
+  if (r.note) h += `<p class="tp-note" data-css="margin-top:8px">${esc(r.note)}</p>`;
+  if (r.alts && r.alts.length) h += `<p class="tp-note" data-css="margin-top:8px">This symbol is part of a bigger block. To count the bigger one instead, tap its name:</p><div class="ms-cats">${r.alts.map(a => `<button type="button" class="ms-cat" data-like="${esc(a.name)}">${esc(a.label)}</button>`).join('')}</div>`;
   box.innerHTML = h;
 }
 function renderActions(s) {
@@ -977,7 +977,7 @@ function renderWall(s) {
       <div class="ms-wall-row"><input type="text" inputmode="decimal" name="ms-height" autocomplete="off" placeholder="${len ? 'for example 250' : 'for example 3.2'}">
       ${seg('Height unit', [['mm', 'mm'], ['m', 'm']], s.heightUnit)}</div></label>
       <div class="ms-wall-out" aria-live="polite"></div>
-      <div class="ms-acts" style="grid-template-columns:1fr 1fr"><button type="button" class="btn ms-len-save">${SVG(ICON.save)}<span>${len ? 'Save length, m' : 'Save edge as upstand, m'}</span></button><button type="button" class="btn ms-wall-save">${SVG(ICON.save)}<span>${len ? 'Save area, m²' : 'Save wall area, m²'}</span></button></div>`;
+      <div class="ms-acts" data-css="grid-template-columns:1fr 1fr"><button type="button" class="btn ms-len-save">${SVG(ICON.save)}<span>${len ? 'Save length, m' : 'Save edge as upstand, m'}</span></button><button type="button" class="btn ms-wall-save">${SVG(ICON.save)}<span>${len ? 'Save area, m²' : 'Save wall area, m²'}</span></button></div>`;
     const inp = box.querySelector('input');
     inp.value = s.height;
     inp.addEventListener('input', () => { s.height = inp.value; wallOut(s); });
@@ -1016,10 +1016,10 @@ function renderSave(s) {
   const qtyText = C.fmt(f.qty, f.unit === 'nos' ? 0 : 2) + ' ' + C.UNIT_LABEL[f.unit];
   box.innerHTML = `<h4>${s.editing ? 'Change ' + esc(f.name) : 'Save ' + esc(qtyText) + ' to the takeoff list'}</h4>
     <label class="ms-field">Name<input type="text" name="ms-name" maxlength="80" autocomplete="off"></label>
-    <div class="ms-field">Category<div class="ms-cats" role="group" aria-label="Category">${tk.categories.map(c => `<button type="button" class="ms-cat" data-cat="${esc(c.name)}" aria-pressed="${c.name === f.category}"><i style="background:${esc(c.color)}"></i>${esc(c.name)}</button>`).join('')}<button type="button" class="ms-cat add">${SVG(ICON.plus)}New category</button></div></div>
+    <div class="ms-field">Category<div class="ms-cats" role="group" aria-label="Category">${tk.categories.map(c => `<button type="button" class="ms-cat" data-cat="${esc(c.name)}" aria-pressed="${c.name === f.category}"><i data-css="background:${esc(c.color)}"></i>${esc(c.name)}</button>`).join('')}<button type="button" class="ms-cat add">${SVG(ICON.plus)}New category</button></div></div>
     <div class="ms-new" hidden><label class="ms-field">New category name<input type="text" name="ms-newcat" maxlength="60" autocomplete="off" placeholder="for example Podium deck"></label></div>
     <div class="ms-two"><label class="ms-field">Waste or overlap, %<input type="text" inputmode="decimal" name="ms-waste" autocomplete="off"></label>
-      <div class="ms-field">With waste<div class="ms-wall-out ms-ww" style="min-height:44px;display:flex;align-items:center"></div></div></div>
+      <div class="ms-field">With waste<div class="ms-wall-out ms-ww" data-css="min-height:44px;display:flex;align-items:center"></div></div></div>
     <div class="ms-acts"><button type="button" class="btn ms-cancel">Cancel</button><button type="button" class="btn primary ms-commit">${SVG(ICON.done)}<span>${s.editing ? 'Save changes' : 'Save to list'}</span></button></div>`;
   const nameI = box.querySelector('[name="ms-name"]'), wasteI = box.querySelector('[name="ms-waste"]');
   nameI.value = f.name; wasteI.value = String(f.wastePct || 0);
@@ -1095,8 +1095,8 @@ function refreshList(s) {
   }
   const q = (v, u) => C.fmt(v, u === 'nos' ? 0 : 2) + ' ' + C.UNIT_LABEL[u];
   box.innerHTML = `<div class="ms-list-head"><h4>Takeoff list, ${rows.length} ${rows.length === 1 ? 'item' : 'items'}</h4>
-      <label class="ms-check" style="min-height:44px;font-size:13px"><input type="checkbox" class="ms-show" ${tk.showOnDrawing ? 'checked' : ''}> On drawing</label></div>
-    ${groups.map(g => `<div class="ms-group" style="--c:${esc(g.color)}"><div class="ms-group-h"><strong>${esc(g.name)}</strong><div class="ms-group-t">${g.totals.map(t => `${esc(q(t.qty, t.unit))}${Math.abs(t.withWaste - t.qty) > 1e-12 ? `<span>${esc(q(t.withWaste, t.unit))} with waste</span>` : ''}`).join('<br>')}</div></div>
+      <label class="ms-check" data-css="min-height:44px;font-size:13px"><input type="checkbox" class="ms-show" ${tk.showOnDrawing ? 'checked' : ''}> On drawing</label></div>
+    ${groups.map(g => `<div class="ms-group" data-css="--c:${esc(g.color)}"><div class="ms-group-h"><strong>${esc(g.name)}</strong><div class="ms-group-t">${g.totals.map(t => `${esc(q(t.qty, t.unit))}${Math.abs(t.withWaste - t.qty) > 1e-12 ? `<span>${esc(q(t.withWaste, t.unit))} with waste</span>` : ''}`).join('<br>')}</div></div>
       <ul class="ms-rows">${g.rows.map(r => `<li class="ms-row${s.selected === r.id ? ' sel' : ''}" data-id="${esc(r.id)}">
         <button type="button" class="ms-row-main" title="Show it on the drawing"><span class="ms-row-name">${esc(r.name)}</span>
         <span class="ms-row-sub">${esc(r.sheetIdx !== ctx.sheetIdx ? r.sheetName : (r.scaleText || r.sheetName || ''))}${r.wastePct ? ', waste ' + esc(C.fmt(+r.wastePct, 1)) + '%' : ''}${r.exact ? '' : '<span class="ms-tag approx">Approximate</span>'}</span></button>
@@ -1108,7 +1108,7 @@ function refreshList(s) {
       <button type="button" class="btn ms-csv">${SVG(ICON.csv)}<span>CSV</span></button>
       <button type="button" class="btn ms-copy">${SVG(ICON.copy)}<span>Copy</span></button>
     </div>
-    <button type="button" class="ms-link ms-clear" style="align-self:flex-start">${s.confirmClear ? 'Tap again to delete all ' + rows.length + ' items' : 'Delete the whole list'}</button>`;
+    <button type="button" class="ms-link ms-clear" data-css="align-self:flex-start">${s.confirmClear ? 'Tap again to delete all ' + rows.length + ' items' : 'Delete the whole list'}</button>`;
 }
 function onListClick(s, e) {
   const tk = s.takeoff, ctx = s.ctx;

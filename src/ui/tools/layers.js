@@ -204,7 +204,7 @@ export default {
           const sub = L.lb.inside.length ? `inside ${L.lb.inside.join(' › ')}` : '';
           html += `<li class="ly-row${on ? '' : ' off'}${open ? ' open' : ''}" data-name="${esc(L.name)}">
           <div class="ly-main"><button class="tp-icon-btn ly-eye" type="button" aria-pressed="${on}" aria-label="${on ? 'Hide' : 'Show'} layer ${esc(L.lb.own)}" title="${on ? 'Hide' : 'Show'}">${iconHTML(on ? 'eye' : 'eye-off')}</button>
-          <span class="tp-swatch" style="background:${cssColor(L.rgb)}"></span>
+          <span class="tp-swatch" data-css="background:${cssColor(L.rgb)}"></span>
           <button type="button" class="ly-name" title="${esc(L.name)}" aria-expanded="${open}"><span class="ly-n">${esc(L.lb.own)}</span>${sub ? `<span class="ly-sub">${esc(sub)}</span>` : ''}${noteText ? `<span class="ly-note">${esc(noteText)}</span>` : ''}</button>
           <span class="ly-count" title="Objects drawn on this layer">${fmtNum(L.count || 0, 0)}</span>
           <button class="tp-icon-btn ly-only" type="button" aria-label="Show only layer ${esc(L.lb.own)}" title="Show only this layer"${isolatedName(ctx) === L.name ? ' aria-pressed="true"' : ''}>${iconHTML('target')}</button></div>`;
