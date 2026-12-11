@@ -20,6 +20,8 @@ import { printGeometry, hasPrintOptions } from './core/catalog/print.js';
 import { unitsOf } from './core/query/units.js';
 import { sheetViews, sheetInfo, pickView, pointThrough, sheetToView, viewToWorld, worldToSheetV } from './core/query/sheetinfo.js';
 import { QueryIndex, measureDistance as measureDistanceQ, measurePolygon as measurePolygonQ } from './core/query/index.js';
+import { layerTotalsG, totalsOptions } from './core/catalog/totals.js';
+import { blockSchedule as catalogSchedule } from './core/catalog/extract.js';
 
 const isNode = typeof window === 'undefined';
 const nodeImport = (m) => import(/* @vite-ignore */ m);
@@ -1300,3 +1302,39 @@ export async function getQueryIndex(doc, idx, opts = {}) {
 export function measureDistance(a, b) { return measureDistanceQ(a, b); }
 // Area and perimeter of the polygon through the points: { area, perimeter, units, exact }.
 export function measurePolygon(points) { return measurePolygonQ(points); }
+
+// ---------- totals by layer and kind, tables of block values (src/core/catalog/totals.js, extract.js) ----------
+// Totals of every layer: objects, lengths and areas by kind, measured from the exact geometry with symbols taken
+// apart, hidden layers left out (unless includeHidden). o: { scope: 'sheet' (default; sheetIdx) | 'model' | 'all',
+// sheetIdx, includeHidden, layerOverrides (default: the viewer's), onProgress, async }. Kept per drawing and options.
+// -> { scope, sheetIdx, units, paperUnits, layers: { [name]: { model, paper } }, objects, approx }; add up a set of
+// layers with sumTotals (totals.js).
+export function layerTotals(doc, o = {}) {
+  if (!doc.units) doc.units = unitsOf(doc.drawing.header);
+  const { key } = totalsOptions(doc, o);
+  if (!doc._totals) doc._totals = new Map();
+  let p = doc._totals.get(key);
+  if (!p) {
+    const gen = layerTotalsG(doc, o, { views: (i) => queryViews(doc, i) });
+    if (sliced(o)) {
+      const s = slicer(null, 12);
+      p = (async () => { let r; while (!(r = gen.next()).done) { if (s.due()) { if (o.onProgress) try { o.onProgress({ phase: 'totals' }); } catch (e) { /* ignore */ } await s.pause(); } } return r.value; })();
+    } else { let r; while (!(r = gen.next()).done); p = Promise.resolve(r.value); }
+    doc._totals.set(key, p);
+    p.catch(() => doc._totals.delete(key));
+    while (doc._totals.size > 8) doc._totals.delete(doc._totals.keys().next().value);
+  }
+  return p;
+}
+// Pure helpers for the panels (kept in the engine so the page's first download stays small): sumTotals adds up the
+// layer totals of a set of layers; scheduleTables makes the Excel / CSV tables of block values; idPoint reads the
+// drawing coordinates of a sheet point from a query index (AutoCAD ID).
+export { sumTotals, KINDS as TOTAL_KINDS } from './core/catalog/totals.js';
+export { scheduleTables, idPoint } from './core/catalog/extract.js';
+// Tables of block values (DATAEXTRACTION of block attributes): one row per block reference, one column per value
+// name, grouped with a count per distinct combination. o: as countBlocks ({ sheetIdx, allSpaces, includeHidden,
+// layerOverrides }). See src/core/catalog/extract.js.
+export function blockSchedule(doc, o = {}) {
+  const sc = sceneOf(doc, o);
+  return catalogSchedule(doc, sc, layerStates(doc.drawing, sc.view ? sc.view.ov : null), o);
+}

@@ -178,6 +178,7 @@ export function selfIntersects(curves, closed) {
       const adj = hi === lo + 1 || (closed && lo === 0 && hi === n - 1);
       const A = c2[lo], B = c2[hi];
       if (A.k === 'L' && B.k === 'L' && collinearOverlap(A, B, tol)) return true;
+      if (A.k === 'A' && B.k === 'A' && arcOverlap(A, B, tol)) return true;
       let xs; try { xs = intersect(A, B); } catch (e) { xs = []; }
       // shared ends: the end of lo meets the start of hi, and (closing) the end of the last meets the start of the first
       const shared = [];
@@ -192,6 +193,18 @@ export function selfIntersects(curves, closed) {
   return false;
 }
 function sampleCurveQ(c) { const out = []; const [a, b] = range(c); for (let i = 0; i <= 16; i++) { const p = pointAt(c, a + (b - a) * i / 16); out.push([0, p[0], p[1]]); } if (c.k === 'N') for (const q of c.P) out.push([0, q[0], q[1]]); return out; }
+// Two arcs of the same circle that share more than a point (an outline running back along its own arc).
+function arcOverlap(A, B, tol) {
+  const r = Math.hypot(A.u[0], A.u[1]);
+  const circ = (c) => Math.abs(Math.hypot(c.u[0], c.u[1]) - Math.hypot(c.v[0], c.v[1])) <= tol && Math.abs(c.u[0] * c.v[0] + c.u[1] * c.v[1]) <= tol * r;
+  if (!(r > 0) || !circ(A) || !circ(B) || Math.hypot(A.c[0] - B.c[0], A.c[1] - B.c[1]) > tol || Math.abs(Math.hypot(B.u[0], B.u[1]) - r) > tol) return false;
+  // the angles each arc covers, as increasing intervals
+  const span = (c) => { const s = Math.sign(c.u[0] * c.v[1] - c.u[1] * c.v[0]) || 1, b = Math.atan2(c.u[1], c.u[0]); const a0 = b + s * c.t0, a1 = b + s * c.t1; return a0 <= a1 ? [a0, a1] : [a1, a0]; };
+  const [p0, p1] = span(A), [q0, q1] = span(B);
+  let best = 0;
+  for (let k = -2; k <= 2; k++) best = Math.max(best, Math.min(p1, q1 + k * TAU) - Math.max(p0, q0 + k * TAU));
+  return best * r > tol * 10;
+}
 function collinearOverlap(A, B, tol) {
   const d = [A.b[0] - A.a[0], A.b[1] - A.a[1]], L = Math.hypot(d[0], d[1]);
   if (!(L > 0)) return false;
