@@ -13,6 +13,10 @@ import { PNGEncoder, pngWithDpi } from './util/png.js';
 import { repairConvertedDb } from './convert/repair.js';
 import { useLibrary, getLibrary, readDb, unpackDb, MEMORY_MESSAGE } from './core/dwgread.js';
 import { countSkipped, skippedNotes, plotStyleNote } from './core/notes.js';
+import { LayerView, listLayers as catalogLayers, normalizeOverrides, overridesKey, layerStates } from './core/catalog/layers.js';
+import { findText as catalogFind } from './core/catalog/findtext.js';
+import { countBlocks as catalogBlocks } from './core/catalog/blocks.js';
+import { printGeometry, hasPrintOptions } from './core/catalog/print.js';
 
 const isNode = typeof window === 'undefined';
 const nodeImport = (m) => import(/* @vite-ignore */ m);
@@ -665,7 +669,7 @@ export function renderSheetToCanvas(doc, idx, canvas, o = {}) {
   const ctx = canvas.getContext('2d');
   ctx.save();
   const dev = canvasDevice(ctx, o);
-  try { renderSheet(doc.drawing, doc.sheetsRaw[idx], dev, renderOpts(doc, idx, { modelPaper: doc.modelPaper, ...o })); }
+  try { const t = drawTarget(doc, idx, { modelPaper: doc.modelPaper, ...o }); renderSheet(t.drawing, t.sheet, dev, t.opts); }
   finally { ctx.restore(); }
 }
 function canvasDevice(ctx, o) {
@@ -690,13 +694,21 @@ async function renderSheetToCanvasSliced(doc, idx, canvas, o) {
   canvasJobs.set(canvas, job);
   const prog = o.onProgress ? progressOf(o.onProgress) : null;
   if (prog) prog.emit('draw', 0, 'Drawing the sheet');
+  // layers switched on or off: the whole drawing is compiled once more (tagged), in slices
+  const view = viewFor(doc, o);
+  if (view && doc.sheetsRaw[idx].kind === 'model') {
+    const s0 = slicer(null);
+    const r0 = await runSliced(view.modelPrimsG(s0), s0, () => job.cancelled || canvas.width === 0);
+    if (r0.cancelled || job.cancelled) return false;
+  }
   ctx.save();
   const dev = canvasDevice(ctx, o);
   const save = dev.save, restore = dev.restore;
   dev.save = function () { job.depth++; return save.call(this); };
   dev.restore = function () { job.depth--; return restore.call(this); };
   const s = slicer(prog ? (f) => prog.tick('draw', typeof f === 'number' ? f * 0.99 : prog.fraction, null) : null);
-  const gen = renderSheetSliced(doc.drawing, doc.sheetsRaw[idx], dev, renderOpts(doc, idx, { modelPaper: doc.modelPaper, ...o }), s);
+  const t = drawTarget(doc, idx, { modelPaper: doc.modelPaper, ...o });
+  const gen = renderSheetSliced(t.drawing, t.sheet, dev, t.opts, s);
   let r;
   try { r = await runSliced(gen, s, () => job.cancelled || canvas.width === 0); }
   catch (e) { if (!job.cancelled) { job.finished = true; ctx.restore(); } throw e; }
@@ -738,11 +750,12 @@ function context2d(c) {
 // time slices.
 export async function exportPNG(doc, idx, o = {}) {
   const prog = progressOf(o.onProgress);
-  o = { ...o, onProgress: null, prog };
+  // exports show the drawing as saved unless o.layerOverrides is given (the viewer's overrides are not used)
+  o = { ...o, onProgress: null, prog, layerOverrides: o.layerOverrides || null };
   prog.emit('export', 0, 'Making the picture');
   o.overlay = await overlayFor(doc, idx, o); // markups drawn on top (null: none, the picture is as before)
   const dpi = o.dpi || 300;
-  const [w, h] = sheetSize(doc, idx, o.modelPaper || doc.modelPaper || 'auto');
+  const [w, h] = hasPrintOptions(o) ? exportSize(doc, idx, o) : sheetSize(doc, idx, o.modelPaper || doc.modelPaper || 'auto');
   const L = { ...PNG_LIMITS, ...(o.limits || {}) }; // o.limits: tests only
   let k = dpi / 25.4;
   if (w * k > L.outSide) k = L.outSide / w; if (h * k > L.outSide) k = L.outSide / h;
@@ -843,6 +856,8 @@ export async function exportPDF(doc, o = {}) {
   if (!list.length) list = doc.sheets.map(s => s.index);
   // o.onProgress({ phase: 'export' | 'done', fraction, message }); in the browser the sheets are drawn in time slices
   const prog = progressOf(o.onProgress);
+  o = { ...o, layerOverrides: o.layerOverrides || null };
+  const view = viewFor(doc, o);
   const n = list.length;
   let at = 0;
   const s = slicer((f) => prog.tick('export', 0.05 + 0.85 * (at + (typeof f === 'number' ? f : 0)) / n, null), sliced(o) ? SLICE_MS : Infinity);
@@ -856,15 +871,17 @@ export async function exportPDF(doc, o = {}) {
   const overlays = new Map();
   for (const idx of list) { const ov = await overlayFor(doc, idx, o); if (ov) overlays.set(idx, ov); }
   // embed only the fonts the exported sheets use
-  if (dev.prepareFonts) await dev.prepareFonts(overlays.size ? [...new Set([...usedFontKeys(doc, list), ...OVERLAY_FONTS])] : usedFontKeys(doc, list));
+  const fontKeys = view ? viewFontKeys(doc, view, list) : usedFontKeys(doc, list);
+  if (dev.prepareFonts) await dev.prepareFonts(overlays.size ? [...new Set([...fontKeys, ...OVERLAY_FONTS])] : fontKeys);
   for (const idx of list) {
     if (overlays.has(idx)) overlayPdfPage(dev, overlays.get(idx), o, pdfLib);
+    const t = drawTarget(doc, idx, o);
     if (sliced(o)) {
       prog.emit('export', 0.05 + 0.85 * at / n, n > 1 ? `Drawing sheet ${at + 1} of ${n}` : 'Drawing the sheet');
-      const r = await runSliced(renderSheetSliced(doc.drawing, doc.sheetsRaw[idx], dev, renderOpts(doc, idx, o), s), s);
+      const r = await runSliced(renderSheetSliced(t.drawing, t.sheet, dev, t.opts, s), s);
       await r.value;
       await s.pause();
-    } else await renderSheet(doc.drawing, doc.sheetsRaw[idx], dev, renderOpts(doc, idx, o));
+    } else await renderSheet(t.drawing, t.sheet, dev, t.opts);
     at++;
   }
   prog.emit('export', 0.9, 'Saving the PDF');
@@ -1041,3 +1058,113 @@ export async function renderPoster(meshes, W, H, dir, twist) {
   return { rgba: d.rgba, w: d.w, h: d.h };
 }
 export function getFonts() { return fonts; }
+
+// ---------- catalog: layers, find text, block counts, print to scale (src/core/catalog) ----------
+// What to draw for sheet idx with options o: the drawing as saved (the same objects as before, so default output is
+// unchanged), with layer overrides (o.layerOverrides if the key is given, else the viewer's doc.layerOverrides), and
+// with print options (o.scale, o.paper, o.window).
+function drawTarget(doc, idx, o) {
+  const view = viewFor(doc, o);
+  if (!view && !hasPrintOptions(o)) return { drawing: doc.drawing, sheet: doc.sheetsRaw[idx], opts: renderOpts(doc, idx, o) };
+  const opts = renderOpts(doc, idx, o);
+  if (view) opts.geometry = view.geometry(opts.geometry, idx);
+  if (hasPrintOptions(o)) opts.geometry = printGeometry(opts.geometry, doc.sheetsRaw[idx], o).geometry;
+  return { drawing: view ? view.drawing : doc.drawing, sheet: view ? view.sheet(idx) : doc.sheetsRaw[idx], opts };
+}
+// Page size [w, h] mm of an export with print options.
+function exportSize(doc, idx, o) {
+  const g = printGeometry(geometry(doc, idx, o.modelPaper || doc.modelPaper || 'auto'), doc.sheetsRaw[idx], o);
+  return g.paper;
+}
+// The layer view for overrides ov (null = the drawing as saved). Up to 3 views are kept per drawing.
+function viewFor(doc, o) {
+  const ov = o && Object.prototype.hasOwnProperty.call(o, 'layerOverrides') ? normalizeOverrides(doc.drawing, o.layerOverrides) : doc.layerOverrides || null;
+  if (!ov) return null;
+  const key = overridesKey(ov);
+  if (!doc._layerViews) doc._layerViews = new Map();
+  let v = doc._layerViews.get(key);
+  if (!v) {
+    v = new LayerView(doc, fonts, ov);
+    doc._layerViews.set(key, v);
+    while (doc._layerViews.size > 3) doc._layerViews.delete(doc._layerViews.keys().next().value);
+  }
+  return v;
+}
+function viewFontKeys(doc, view, list) {
+  const keys = new Set();
+  const scan = (prims) => { for (const p of prims || []) if (p.t === 'text' && p.s) keys.add(p.font); };
+  for (const idx of list) {
+    const s = view.sheet(idx);
+    if (!s) continue;
+    if (s.kind === 'model') scan(s.getPrims());
+    else { scan(s.viewports && s.viewports.length ? s.getModelPrims() : null); scan(s._paper || (s._paper = s.getPaperPrims())); }
+  }
+  return [...keys];
+}
+// The drawing as shown (with the viewer's layer overrides unless o.layerOverrides is given), for find and count.
+function sceneOf(doc, o = {}) {
+  const view = viewFor(doc, o);
+  const mp = doc.modelPaper || 'auto';
+  if (view) {
+    return {
+      view, sheet: (i) => view.sheet(i), geometry: (i) => view.geometry(geometry(doc, i, mp), i),
+      modelPrims: () => view.modelPrims(), paperPrims: (i) => view.sheet(i)._paper || (view.sheet(i)._paper = view.sheet(i).getPaperPrims()),
+    };
+  }
+  const ms = doc.sheetsRaw.find(s => s.kind === 'model');
+  return {
+    view: null, sheet: (i) => doc.sheetsRaw[i], geometry: (i) => geometry(doc, i, mp),
+    modelPrims: () => (ms ? ms.getPrims() : doc.sheetsRaw.find(s => s.getModelPrims).getModelPrims()),
+    paperPrims: (i) => { const s = doc.sheetsRaw[i]; return s._paper || (s._paper = s.getPaperPrims()); },
+  };
+}
+
+// Layers of the drawing: [{ name, rgb, aci, on, frozen, locked, plot, count, ownCount, shown, xref, visible, override }]
+// on / frozen / locked / plot: as saved in the drawing; shown: drawn in the drawing as saved (on, thawed and printed:
+// Defpoints and layers set not to print are never printed); count: objects drawn on the layer (block contents once per
+// block reference, layer 0 inside a block counted on the reference's layer); ownCount: objects stored on the layer;
+// visible: shown in the viewer now (with the layer overrides); override: true / false / undefined.
+export function listLayers(doc) {
+  if (!doc._layerRows) doc._layerRows = catalogLayers(doc.drawing);
+  const ov = doc.layerOverrides || null;
+  const st = layerStates(doc.drawing, ov);
+  return doc._layerRows.map(r => {
+    const s = st.get(r.name);
+    const o = ov ? (Object.prototype.hasOwnProperty.call(ov, r.name) ? ov[r.name] : ov['*']) : undefined;
+    return { ...r, rgb: r.rgb.slice(), visible: s ? !s.hide : r.shown, override: o };
+  });
+}
+// View only: { [layerName]: true (show) | false (hide) }, '*' = every layer not named (isolate: { '*': false, A: true }).
+// null or {} = the drawing as saved. Takes effect in renderSheetToCanvas (next render), findText and countBlocks;
+// exports use only opts.layerOverrides. Returns the overrides kept (names as in the drawing) or null.
+export function setLayerOverrides(doc, overrides) {
+  doc.layerOverrides = normalizeOverrides(doc.drawing, overrides);
+  return doc.layerOverrides ? { ...doc.layerOverrides } : null;
+}
+// Isolate: show only these layers (AutoCAD LAYISO with "Off"). Same as setLayerOverrides(doc, { '*': false, ... }).
+export function isolateLayers(doc, names) {
+  const ov = { '*': false };
+  for (const n of [].concat(names || [])) ov[n] = true;
+  return setLayerOverrides(doc, ov);
+}
+// Text search: [{ text, match: [i0, i1], sheetIdx, xmm, ymm, hMM, rotDeg, layer, handle, kind, box, viewportId,
+// space }], xmm/ymm: centre of the found characters, sheet mm from the lower left corner, y up (the frame of
+// render.js and of the PDF); box: the 4 corners of the found characters; one entry per place each match is visible.
+// o: { matchCase, wholeWord, sheets: [idx...] (default all), layerOverrides }.
+export function findText(doc, query, o = {}) {
+  return catalogFind(doc, sceneOf(doc, o), fonts, query, o);
+}
+// Block counts: [{ name, displayName, count, top, nested, visible, bySheet: { [idx]: n }, layers, attributes:
+// { [tag]: { [value]: n } }, variants (*U names grouped here), anonymous, dynamic }]. o: { sheetIdx (null = whole
+// drawing), visibleOnly, includeXrefs, layerOverrides }.
+export function countBlocks(doc, o = {}) {
+  const sc = sceneOf(doc, o);
+  const ov = sc.view ? sc.view.ov : null;
+  return catalogBlocks(doc, sc, layerStates(doc.drawing, ov), o);
+}
+// Print geometry facts for an export with print options: { paper: [w, h], k (printed mm per sheet mm), offset,
+// window, unitsPerMM, scaleExact }.
+export function printInfo(doc, idx, o = {}) {
+  const r = printGeometry(geometry(doc, idx, o.modelPaper || doc.modelPaper || 'auto'), doc.sheetsRaw[idx], o);
+  return { paper: r.paper, k: r.k, offset: r.offset, window: r.window, unitsPerMM: r.unitsPerMM, scaleExact: r.scaleExact };
+}

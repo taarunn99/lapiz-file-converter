@@ -6,6 +6,8 @@
 // - named plot styles (drawings that print with an .stb table): the style of each layer and of objects that set
 //   their own, only when a layout prints with a named table whose styles differ.
 // The result is plain data (it can be posted from a Web Worker).
+import { readDynParents } from './catalog/rawdyn.js';
+
 const T_BLOCK_HEADER = 49, T_LAYER = 51, T_DICTIONARY = 42, T_DICTIONARYWDFLT = 626;
 const T_PDFUNDERLAY = 681, T_DWFUNDERLAY = 630, T_DGNUNDERLAY = 624, T_UNKNOWN_ENT = 65534;
 
@@ -117,6 +119,7 @@ export function readRawInfo(lib, dwgPtr, db, isDxf) {
     for (const [h, special, ref] of entityRefs) out.entityStyles[h] = special || (ref && styleName.get(ref)) || 'normal';
   }
   for (const [k, count] of skipped) { const [kind, owner, layer] = k.split('\u0000'); out.skipped.push({ kind, owner, layer, count }); }
+  try { out.dynParents = readDynParents(lib, dwgPtr, db); } catch (e) { out.dynParents = null; } // catalog: block counts
   return out;
 }
 

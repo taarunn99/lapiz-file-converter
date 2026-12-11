@@ -175,6 +175,19 @@ export function buildDrawing(db, fonts, extra = {}) {
   // DXF input and old DWGs carry no reliable plot flag: only honour it when some layer has it set
   const plotFlagReliable = T.LAYER.entries.some(l => l.plotFlag);
   const noPlot = (L) => (plotFlagReliable && L.plotFlag === 0) || /^defpoints$/i.test(L.name || '');
+  // Layer view (src/core/catalog/layers.js): extra.tagLayers compiles every object whatever the layer states and tags
+  // each prim with the layers that would hide it, p.vis = { f: hidden when frozen, o: hidden when off, frozen or not
+  // plotted }, so turning layers on and off only filters prims. The normal compile is unchanged.
+  const tagLayers = !!extra.tagLayers;
+  const visTags = new Map();
+  const visAdd = (list, name) => (name == null ? list : list ? list.concat(name) : [name]);
+  function visOf(ctx, props) {
+    const own = props.visO;
+    const key = (ctx.visF || []).join('\u0001') + '\u0002' + (ctx.visO || []).join('\u0001') + '\u0002' + (own == null ? '' : own);
+    let v = visTags.get(key);
+    if (!v) { v = { f: ctx.visF || [], o: visAdd(ctx.visO, own) || [] }; visTags.set(key, v); }
+    return v;
+  }
   const layerOf = (name) => layers.get(name) || layers.get('0') || { name: '0', colorIndex: 7, lineType: 'Continuous', lineweight: LW_DEFAULT, plotFlag: 1 };
 
   function layerColor(L) {
@@ -226,6 +239,7 @@ export function buildDrawing(db, fonts, extra = {}) {
   }
   function visible(e, ctx, props) {
     if (e.isVisible === false) return false;
+    if (tagLayers) { props.visO = props.layer; return true; }
     const L = layerOf(e.layer || '0');
     if (e.layer === '0' && ctx.inheritLayer) {
       // floats with the insert: hidden only if the insert's layer is off/frozen
@@ -246,6 +260,7 @@ export function buildDrawing(db, fonts, extra = {}) {
       handle: e && e.handle, o: order++, tr: e && e.transparency ? transparencyOf(e.transparency) : 0,
     };
     if (ctx.clip) b.clip = ctx.clip;
+    if (tagLayers) b.vis = visOf(ctx, props);
     return b;
   }
   function transparencyOf(t) {
@@ -269,6 +284,7 @@ export function buildDrawing(db, fonts, extra = {}) {
 
   // Emit a single line of text. origin (WCS 3D), xdir/ydir unit vectors in WCS (text plane), height (cap height), wf width factor,
   // oblique (rad). str may contain special codes already decoded.
+  let stackPart = 0; // 1 / 2: upper / lower part of an MTEXT stacked fraction (p.stk, read by find text)
   function emitTextRun(out, ctx, props, e, str, fontKey, origin, xd, yd, h, wf, oblique, deco) {
     if (!str) return 0;
     textStrings.push(str);
@@ -300,6 +316,7 @@ export function buildDrawing(db, fonts, extra = {}) {
       // PDF text layer: the characters in glyph (visual) order, like a correct ToUnicode map would give; text extractors
       // turn right-to-left runs back into reading order (the shaped Arabic glyphs alone cannot be mapped back)
       if (bidi) p.actual = run.rtl ? Array.from(run.s).reverse().join('') : run.s;
+      if (stackPart) p.stk = stackPart;
       out.push(p);
       x += w;
     }
@@ -504,17 +521,20 @@ export function buildDrawing(db, fonts, extra = {}) {
           const sh = it.h * 0.7;
           if (it.stack.type === '#') {
             // diagonal fraction: numerator up left, slash, denominator down right
-            emitTextRun(out, ctx, pr, e, it.stack.a, it.font, W(bx, by + it.h * 0.45), XD, YD, sh, it.wf, 0);
-            emitTextRun(out, ctx, pr, e, it.stack.b, it.font, W(bx + it.wa + it.h * 0.4, by - it.h * 0.15), XD, YD, sh, it.wf, 0);
+            stackPart = 1; emitTextRun(out, ctx, pr, e, it.stack.a, it.font, W(bx, by + it.h * 0.45), XD, YD, sh, it.wf, 0);
+            stackPart = 2; emitTextRun(out, ctx, pr, e, it.stack.b, it.font, W(bx + it.wa + it.h * 0.4, by - it.h * 0.15), XD, YD, sh, it.wf, 0);
+            stackPart = 0;
             const pth = new Path3(); pth.moveTo(W(bx + it.wa + it.h * 0.05, by - it.h * 0.15)); pth.lineTo(W(bx + it.wa + it.h * 0.35, by + it.h * 1.15));
             emitPath(out, ctx, pr, e, pth, { nodash: true });
           } else if (it.stack.type === '^') {
             // superscript/subscript tolerance style
-            emitTextRun(out, ctx, pr, e, it.stack.a, it.font, W(bx, by + it.h * 0.45), XD, YD, sh, it.wf, 0);
-            emitTextRun(out, ctx, pr, e, it.stack.b, it.font, W(bx, by - it.h * 0.25), XD, YD, sh, it.wf, 0);
+            stackPart = 1; emitTextRun(out, ctx, pr, e, it.stack.a, it.font, W(bx, by + it.h * 0.45), XD, YD, sh, it.wf, 0);
+            stackPart = 2; emitTextRun(out, ctx, pr, e, it.stack.b, it.font, W(bx, by - it.h * 0.25), XD, YD, sh, it.wf, 0);
+            stackPart = 0;
           } else {
-            emitTextRun(out, ctx, pr, e, it.stack.a, it.font, W(bx + (it.w - it.wa) / 2, by + it.h * 0.55), XD, YD, sh, it.wf, 0);
-            emitTextRun(out, ctx, pr, e, it.stack.b, it.font, W(bx + (it.w - it.wb) / 2, by - it.h * 0.35), XD, YD, sh, it.wf, 0);
+            stackPart = 1; emitTextRun(out, ctx, pr, e, it.stack.a, it.font, W(bx + (it.w - it.wa) / 2, by + it.h * 0.55), XD, YD, sh, it.wf, 0);
+            stackPart = 2; emitTextRun(out, ctx, pr, e, it.stack.b, it.font, W(bx + (it.w - it.wb) / 2, by - it.h * 0.35), XD, YD, sh, it.wf, 0);
+            stackPart = 0;
             const pth = new Path3(); pth.moveTo(W(bx, by + it.h * 0.4)); pth.lineTo(W(bx + it.w, by + it.h * 0.4));
             emitPath(out, ctx, pr, e, pth, { nodash: true });
           }
@@ -959,10 +979,12 @@ export function buildDrawing(db, fonts, extra = {}) {
       layerChain: ctx.layerChain.concat(props.layer),
       space: ctx.space,
       clip: ctx.clip || null,
+      ...(tagLayers ? { visF: visAdd(ctx.visF, props.visF), visO: visAdd(ctx.visO, props.visD) } : null),
     };
   }
   function insertVisible(e, ctx, props) {
     if (e.isVisible === false) return false;
+    if (tagLayers) { props.visF = props.layer; return true; }
     const L = layerOf(props.layer);
     if (L.frozen) return false;
     return true;
@@ -1018,6 +1040,7 @@ export function buildDrawing(db, fonts, extra = {}) {
     }
     if (e.attribs) {
       const cctx = { ...ctx, byBlock: { color: props.color, ltype: props.ltName, lw: props.lw } };
+      if (tagLayers) cctx.visF = visAdd(ctx.visF, props.visF);
       if (attClip) cctx.clip = attClip;
       for (const a of e.attribs) drawEntity(out, cctx, a);
     }
@@ -1025,7 +1048,8 @@ export function buildDrawing(db, fonts, extra = {}) {
   function dimension(out, ctx, e) {
     const props = resolve(e, ctx);
     if (!insertVisible(e, ctx, props) || e.isVisible === false) return;
-    const L = layerOf(props.layer); if (L.off || noPlot(L)) return;
+    if (tagLayers) props.visD = props.layer;
+    else { const L = layerOf(props.layer); if (L.off || noPlot(L)) return; }
     const block = blocks.get(e.name);
     if (!block) return;
     // dimension blocks are in WCS (inserted at origin)
@@ -1136,6 +1160,7 @@ export function buildDrawing(db, fonts, extra = {}) {
       const tm = e.blockContent.transformationMatrix;
       if (block && tm && tm.length >= 12) {
         const M = mmul(ctx.M, [tm[0], tm[4], tm[8], tm[1], tm[5], tm[9], tm[2], tm[6], tm[10], tm[3], tm[7], tm[11]]);
+        if (tagLayers) props.visD = props.visO;
         drawBlock(out, childCtx(ctx, e, props, M), block);
       }
     }
