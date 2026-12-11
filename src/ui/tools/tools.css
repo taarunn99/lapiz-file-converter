@@ -300,7 +300,7 @@
 @keyframes tp-spin { to { transform: rotate(360deg); } }
 
 /* long lists: rows off screen are not laid out or painted until they are scrolled to (opens faster on phones) */
-.ly-list > .ly-row, .bk-list > .bk-row:not(.open), .fd-group .tp-list > li { content-visibility: auto; contain-intrinsic-size: auto 48px; }
+.ly-list > .ly-row:not(.open), .bk-list > .bk-row:not(.open), .fd-group .tp-list > li { content-visibility: auto; contain-intrinsic-size: auto 48px; }
 
 /* ---------- phones: the small (peek) panel shows its title and the main result only ---------- */
 /* the panel's one line description shows only in the tall panel; the result keeps that room */
@@ -346,6 +346,11 @@
 .stage.has-tools.tools-compact .tp-row-actions .btn { min-height: 44px; }
 .stage.has-tools.tools-compact .fd-opt, .stage.has-tools.tools-compact .ly-dl { min-height: 44px; }
 .stage.has-tools.tools-compact .mk-link { min-height: 44px; }
+/* lists.css controls (Layers, Scale) on phones */
+.stage.has-tools.tools-compact .ly-full { min-height: 44px; }
+.stage.has-tools.tools-compact .ly-list .ly-name { min-height: 44px; justify-content: center; }
+.stage.has-tools.tools-compact .ly-bulk-b .btn, .stage.has-tools.tools-compact .ly-undo .btn,
+.stage.has-tools.tools-compact .ly-det-b .btn, .stage.has-tools.tools-compact .sd-empty-n .btn { min-height: 44px; }
 @media (prefers-reduced-motion: reduce) {
   .tpanel-wait, .tbar-tip { animation: none; opacity: 1; }
   .tp-spin { animation-duration: 2s; }
