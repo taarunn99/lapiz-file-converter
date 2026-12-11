@@ -470,8 +470,12 @@ export class QueryIndex {
   // smallest closed object or hatch that contains the point
   areaAt(xmm, ymm) {
     let best = null;
+    // Inside a view of the model only the model counts (as in AutoCAD, where you work inside the viewport): a
+    // paper-space outline around the view (a frame, a title block box) is not the room you tapped.
+    const inViews = this.S.kind === 'model' ? null : new Set(viewsAt(this.S, xmm, ymm));
     for (const id of this.candidates(xmm, ymm, xmm, ymm)) {
       const G = this.geom(id), v = G.v;
+      if (inViews && inViews.size && !inViews.has(v)) continue;
       if (!G.own.loops || !G.own.loops.length) continue;
       const q = sheetToView(v, xmm, ymm);
       let ins = false;

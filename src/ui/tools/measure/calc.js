@@ -71,6 +71,8 @@ export function auprecOf(doc) {
 export function fmtAngle(deg, dec = 2) {
   if (!Number.isFinite(deg)) return '';
   let a = deg % 360; if (a < 0) a += 360;
+  // round first, then wrap: 359.999 shown at 2 decimals is 0.00, not 360.00
+  const k = Math.pow(10, dec); a = Math.round(a * k) / k; if (a >= 360) a -= 360;
   return fmt(a, dec) + '°';
 }
 
