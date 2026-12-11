@@ -10,6 +10,7 @@ import { esc, fmtNum, saveBlob } from './util.js';
 import { iconHTML } from './icons.js';
 import { layersVersion } from './layers.js';
 import { blockLabel, layerLabel } from '../../core/catalog/names.js';
+import { fillSchedule, canSchedule } from './schedule.js';
 import './lists.css';
 
 const S = new WeakMap();
@@ -212,6 +213,7 @@ export default {
             det += `<div class="bk-att"><p class="bk-att-h">${esc(tag)}</p><ul>${vals.slice(0, 60).map(([v, n]) => `<li><span>${v === '' ? '(empty)' : markIn(v, q)}</span><b>${fmtNum(n, 0)}</b></li>`).join('')}${vals.length > 60 ? `<li class="bk-more">and ${vals.length - 60} more values in the Excel file</li>` : ''}</ul></div>`;
           }
           if (!atts.length) det += '<p class="bk-line muted">This symbol has no values (attributes).</p>';
+          else if (canSchedule(ctx)) det += `<button class="btn small sc-open" type="button" data-i="${i}" aria-expanded="${s.sched === b.name}">${iconHTML('table')}<span>${s.sched === b.name ? 'Hide the table of values' : 'Table of values (schedule)'}</span></button>${s.sched === b.name ? '<div class="sc-slot"></div>' : ''}`;
           if (b.empty) det += '<p class="bk-line muted">This symbol has nothing to draw: it is counted, but it cannot be seen.</p>';
           det += `<button class="btn small bk-show" type="button" data-i="${i}">${iconHTML('pin')}<span>${s.markName === b.name ? 'Hide on the sheet' : 'Show where on this sheet'}</span></button></div>`;
         }
@@ -219,12 +221,16 @@ export default {
         return `<li class="bk-row${open ? ' open' : ''}"><button type="button" class="bk-head" data-i="${i}" aria-expanded="${open}" title="${esc(b.name)}">${pic}
           <span class="bk-tx"><span class="bk-name">${m.name ? markIn(name, q) : esc(name)}</span>${fromLine ? `<span class="bk-from">${esc(fromLine)}</span>` : ''}${whyHTML(m, q)}</span><span class="bk-n">${fmtNum(b.count, 0)}</span>${iconHTML(open ? 'chev-up' : 'chev-down')}</button>${det}</li>`;
       }).join('');
+      const slot = list.querySelector('.sc-slot');
+      if (slot) fillSchedule(slot, ctx, sc.allSpaces ? { sheetIdx: null, allSpaces: true } : { sheetIdx: sc.sheetIdx }, s.sched, layersVersion(ctx), s.schedSt || (s.schedSt = { each: false }), String(ctx.doc.name || 'drawing').replace(/\.(dwg|dxf)$/i, '').replace(/[^\p{L}\p{N} ._-]+/gu, '_').slice(0, 60));
       drawPics(ctx, list);
     };
     s.redraw = draw;
     box.querySelector('.tp-seg').addEventListener('click', (e) => { const b = e.target.closest('button'); if (!b) return; s.scope = b.dataset.scope; box.querySelectorAll('.tp-seg button').forEach(x => x.setAttribute('aria-pressed', String(x === b))); draw(); });
     input.addEventListener('input', () => { s.q = input.value; draw(); });
     list.addEventListener('click', async (e) => {
+      const so = e.target.closest('.sc-open');
+      if (so) { const b = current[+so.dataset.i]; s.sched = s.sched === b.name ? null : b.name; draw(); return; }
       const show = e.target.closest('.bk-show');
       if (show) {
         const b = current[+show.dataset.i]; const name = shownName(b);

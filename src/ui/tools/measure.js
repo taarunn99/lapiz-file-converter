@@ -804,6 +804,32 @@ function commitSave(s) {
   ctx.viewer.requestOverlay();
 }
 
+// ---------- entry point for other tools (Layers totals) ----------
+// Adds an item to this drawing's takeoff list. it: { name, category, unit: 'm' | 'm2', value (drawing units, or
+// square drawing units), space ('model' | 'paper'), sheetIdx, scaleText, note, exact }. Returns { ok: true, row } or
+// { ok: false, message } (sizes on the paper are not real sizes; a drawing that does not say its units needs the
+// units chosen in Measure first).
+export async function addTakeoffItem(ctx, it) {
+  const s = S(ctx);
+  await s.loaded;
+  if (it.space === 'paper') return { ok: false, message: 'Sizes on the sheet itself (paper) are not real sizes, so they cannot go in the takeoff list.' };
+  const u = unitsOf(s, 'model');
+  if (!u.toMeters) return { ok: false, message: 'This drawing does not say its units. Open Measure and choose the units below the takeoff list first.' };
+  const k = it.unit === 'm2' ? u.toMeters * u.toMeters : u.toMeters;
+  const tk = s.takeoff;
+  const cat = tk.category(it.category) ? it.category : tk.lastCategory && tk.category(tk.lastCategory) ? tk.lastCategory : (tk.categories[0] || { name: 'Other' }).name;
+  const row = tk.add({ name: String(it.name || '').trim() || tk.nextName(it.unit === 'm2' ? 'Area' : 'Length'), category: cat, kind: 'total', qty: it.value * k, unit: it.unit,
+    wastePct: tk.lastWaste[cat] != null ? tk.lastWaste[cat] : 0, sheetIdx: it.sheetIdx != null ? it.sheetIdx : ctx.sheetIdx, sheetName: sheetName(ctx, it.sheetIdx != null ? it.sheetIdx : ctx.sheetIdx),
+    scaleText: it.scaleText || '', space: 'model', exact: it.exact !== false, value: it.value, valueUnits: u.name + (it.unit === 'm2' ? '2' : ''), note: it.note || '', shape: null });
+  return { ok: true, row };
+}
+// The takeoff categories, for a tool's own "add to the takeoff list" form.
+export async function takeoffChoices(ctx) {
+  const s = S(ctx);
+  await s.loaded;
+  return { categories: s.takeoff.categories.map(c => ({ name: c.name, color: c.color })), last: s.takeoff.lastCategory };
+}
+
 // ---------- export ----------
 function download(data, name, type) {
   const blob = new Blob([data], { type });

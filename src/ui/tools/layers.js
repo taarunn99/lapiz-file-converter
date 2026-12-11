@@ -9,6 +9,7 @@
 import { esc, fmtNum, cssColor } from './util.js';
 import { iconHTML } from './icons.js';
 import { layerLabel } from '../../core/catalog/names.js';
+import { totalsView } from './totals-panel.js';
 import './lists.css';
 
 const S = new WeakMap();
@@ -126,6 +127,30 @@ export function groupLayers(list) {
   return keys.map(k => ({ from: k || null, layers: groups.get(k).sort((a, b) => cmp((a.lb || layerLabel(a.name)).own, (b.lb || layerLabel(b.name)).own) || cmp(a.name, b.name)) }));
 }
 
+// The panel's two views: "Show and hide" (the layer list) and "Quantities" (objects, lengths and areas of layers,
+// totals-panel.js). layersPanel(box) builds the list view in box.
+const canQty = (ctx) => typeof ctx.engine.layerTotals === 'function' && typeof ctx.engine.sumTotals === 'function';
+function withViews(box, ctx, layersPanel) {
+  const s = st(ctx);
+  box.innerHTML = '<div class="tp-seg ly-views" role="group" aria-label="What the Layers panel shows"><button type="button" data-v="list">Show and hide</button><button type="button" data-v="qty">Quantities</button></div><div class="ly-body"></div>';
+  const body = box.querySelector('.ly-body');
+  body.dataset.lyView = '1';
+  let clean = null;
+  const show = () => {
+    if (clean) { try { clean(); } catch (e) { console.error(e); } clean = null; }
+    box.querySelectorAll('.ly-views button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.v === (s.view || 'list'))));
+    body.innerHTML = '';
+    if (s.view === 'qty') {
+      const v = totalsView(body, ctx, { layers: () => layers(ctx), isVisible: (L) => isVisible(ctx, L), query: () => s.q || '', setQuery: (q) => { s.q = q; }, version: () => layersVersion(ctx) });
+      s.refresh = v.refresh;
+      clean = () => { v.cleanup(); if (s.refresh === v.refresh) s.refresh = null; };
+    } else { const c = layersPanel(body); clean = typeof c === 'function' ? c : null; }
+  };
+  box.querySelector('.ly-views').addEventListener('click', (e) => { const b = e.target.closest('button'); if (!b || (s.view || 'list') === b.dataset.v) return; s.view = b.dataset.v; show(); });
+  show();
+  return () => { if (clean) clean(); };
+}
+
 export default {
   id: 'layers', label: 'Layers', icon: 'tool-layers', key: 'l', kind: 'panel',
   hint: 'Show or hide parts of the drawing. Your choice is kept for this file.',
@@ -150,6 +175,7 @@ export default {
       box.innerHTML = '<div class="tp-empty">' + iconHTML('tool-layers') + '<strong>Layers are not ready in this version</strong><span>Please check again after the next update.</span></div>';
       return;
     }
+    if (canQty(ctx) && !box.dataset.lyView && this && this.panel) return withViews(box, ctx, (b) => this.panel(b, ctx));
     const all = layers(ctx);
     const anyXref = all.some(L => L.lb.from);
     box.innerHTML = `

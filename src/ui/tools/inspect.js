@@ -4,6 +4,8 @@
 import { esc, el, fmtNum, fmtLength, fmtArea, cssColor, strokeOutline, unitsInfo } from './util.js';
 import { iconHTML } from './icons.js';
 import { setLayerVisible, isolateLayer, layerShortName } from './layers.js';
+import { luprecOf, SNAP_NAMES } from './measure/calc.js';
+import './totals.css';
 
 const NAMES = {
   LINE: ['Line', 'A straight line'], LWPOLYLINE: ['Polyline', 'Joined lines and arcs drawn as one object'],
@@ -22,7 +24,7 @@ const NAMES = {
 const ACI_NAMES = { 1: 'Red', 2: 'Yellow', 3: 'Green', 4: 'Cyan', 5: 'Blue', 6: 'Magenta', 7: 'Black or white', 8: 'Dark grey', 9: 'Light grey' };
 
 const S = new WeakMap();
-const st = (ctx) => { let s = S.get(ctx); if (!s) { s = { ix: null, ixKey: '', loading: null, sel: null, hover: null, hits: [], hitAt: null }; S.set(ctx, s); } return s; };
+const st = (ctx) => { let s = S.get(ctx); if (!s) { s = { ix: null, ixKey: '', loading: null, sel: null, hover: null, hits: [], hitAt: null, pt: null }; S.set(ctx, s); } return s; };
 const has = (ctx, f) => typeof ctx.engine[f] === 'function';
 
 async function index(ctx, onProgress) {
@@ -65,11 +67,42 @@ function rowsFor(info, units) {
   else if (g.closed != null && info.type !== 'CIRCLE') rows.push({ label: 'Shape', value: g.closed ? 'Closed' : 'Open' });
   if (g.rotationDeg != null && Math.abs(g.rotationDeg) > 1e-9) rows.push({ label: 'Turned', value: fmtNum(g.rotationDeg, 2) + '°' });
   if (g.scale && (g.scale.x !== 1 || g.scale.y !== 1)) rows.push({ label: 'Symbol size', value: `${fmtNum(g.scale.x, 4)} × ${fmtNum(g.scale.y, 4)}`, sub: g.scale.x < 0 || g.scale.y < 0 ? 'Mirrored' : '' });
-  const pt = (p) => p ? `X ${fmtNum(p.x, 2)}, Y ${fmtNum(p.y, 2)}${p.z ? ', Z ' + fmtNum(p.z, 2) : ''}` : '';
+  const pt = (q) => { const p = Array.isArray(q) ? { x: q[0], y: q[1], z: q[2] || 0 } : q; return p ? `X ${fmtNum(p.x, 2)}, Y ${fmtNum(p.y, 2)}${p.z ? ', Z ' + fmtNum(p.z, 2) : ''}` : ''; }; // engine points are [x, y, z]
   if (g.center) rows.push({ label: 'Centre', value: pt(g.center), small: true });
   if (g.insertPoint) rows.push({ label: 'Placed at', value: pt(g.insertPoint), small: true });
   if (g.start && g.end && !g.closed) { rows.push({ label: 'Starts at', value: pt(g.start), small: true }); rows.push({ label: 'Ends at', value: pt(g.end), small: true }); }
   return rows;
+}
+
+// The point tapped, as AutoCAD's ID command gives it: X, Y (and Z when not 0) in the drawing's units, with LUPREC
+// decimals. Snapped to an object point it is exact (model coordinates also through a view of a sheet); a free point
+// is the point under the finger, marked approximate.
+function pointText(ctx, p) {
+  const lp = luprecOf(ctx.doc);
+  const f = (v) => { const t = v.toFixed(lp); return Number(t) === 0 ? (0).toFixed(lp) : t; };
+  return `X ${f(p.x)}   Y ${f(p.y)}${Math.abs(p.z) > 1e-12 ? '   Z ' + f(p.z) : ''}`;
+}
+function pointHTML(ctx, p) {
+  if (!p) return '';
+  const paper = p.space === 'paper';
+  const u = paper ? 'paper mm' : unitsInfo(ctx.doc.units).short;
+  let view = '';
+  if (!paper && p.viewportId != null && typeof ctx.engine.getSheetInfo === 'function') {
+    try { const vp = (ctx.engine.getSheetInfo(ctx.doc, ctx.sheetIdx).viewports || []).find(v => v.id === p.viewportId); if (vp && vp.scaleText) view = ` through the view at ${vp.scaleText}`; } catch (e) { /* no scale */ }
+  }
+  const how = p.snapped ? `${SNAP_NAMES[p.kind] || 'On the drawing'}${p.exact ? ', exact' : ', on a curve, very close'}` : (p.overlap ? 'Two views overlap here: read on the paper, approximate' : 'Not on a corner or end: approximate');
+  const where = paper ? 'coordinates on the sheet itself (paper)' : `drawing coordinates (Model)${view}`;
+  return `<div class="in-pt" title="The point you tapped, like AutoCAD's ID command"><div class="in-pt-r"><p class="in-pt-v">${esc(pointText(ctx, p))} <span class="in-pt-u">${esc(u)}</span></p><button class="btn small ghost in-pt-copy" type="button" title="Copy X, Y${Math.abs(p.z) > 1e-12 ? ', Z' : ''}" aria-label="Copy the coordinates">${iconHTML('table')}<span>Copy</span></button></div>
+    <p class="in-pt-s ${p.snapped && p.exact ? 'ok' : 'warn'}">Point here: ${esc(how)}</p><p class="in-pt-s">Like AutoCAD ID, ${esc(where)}</p></div>`;
+}
+function wirePoint(ctx, box) {
+  const s = st(ctx), b = box.querySelector('.in-pt-copy');
+  if (!b || !s.pt) return;
+  b.onclick = async () => {
+    const p = s.pt, lp = luprecOf(ctx.doc);
+    const t = [p.x, p.y].concat(Math.abs(p.z) > 1e-12 ? [p.z] : []).map(v => v.toFixed(lp)).join(',');
+    try { await navigator.clipboard.writeText(t); ctx.ui.toast('Copied ' + t, false, 'ok'); } catch (e) { ctx.ui.toast('Copying is not allowed in this browser.', true); }
+  };
 }
 
 function renderInfo(ctx, box, info) {
@@ -83,6 +116,7 @@ function renderInfo(ctx, box, info) {
   const where = info.space === 'paper' ? 'Drawn on the sheet itself (paper), sizes are paper millimetres'
     : info.viewportId != null && ctx.sheet && ctx.sheet.kind !== 'model' ? 'Part of the drawing, seen through a viewport' : 'Part of the drawing (Model)';
   let html = `<div class="in-head"><div class="in-kind"><strong>${esc(title)}</strong>${help ? `<span>${esc(help)}</span>` : ''}</div></div>`;
+  html += pointHTML(ctx, s.pt);
   if (rows.length) {
     html += '<dl class="in-rows">' + rows.map(r => `<div class="in-row${r.big ? ' big' : ''}${r.small ? ' small' : ''}"><dt>${esc(r.label)}</dt><dd>${r.text ? `<span class="in-text">${esc(r.value)}</span>` : esc(r.value)}${r.sub ? `<span class="in-sub">${esc(r.sub)}</span>` : ''}</dd></div>`).join('') + '</dl>';
   }
@@ -121,11 +155,12 @@ function renderInfo(ctx, box, info) {
   box.querySelector('.in-hide').onclick = () => { setLayerVisible(ctx, lay, false); clear(ctx); ctx.ui.toast(`Layer ${layerShortName(lay)} is hidden. Show it again in Layers.`); };
   box.querySelector('.in-only').onclick = () => { isolateLayer(ctx, lay); ctx.ui.toast(`Only layer ${layerShortName(lay)} is shown. Tap Show all in Layers to bring the rest back.`); };
   box.querySelector('.in-copy').onclick = async () => {
-    const lines = [title, ...rows.map(r => `${r.label}: ${r.value}${r.sub ? ' (' + r.sub + ')' : ''}`), `Layer: ${info.layer}`, col.text ? 'Colour: ' + col.text : '', ins && ins.attributes && ins.attributes.length ? ins.attributes.map(a => `${a.tag}: ${a.value}`).join('\n') : ''].filter(Boolean);
+    const lines = [title, ...(s.pt ? ['Point: ' + pointText(ctx, s.pt) + (s.pt.snapped && s.pt.exact ? '' : ' (approximate)')] : []), ...rows.map(r => `${r.label}: ${r.value}${r.sub ? ' (' + r.sub + ')' : ''}`), `Layer: ${info.layer}`, col.text ? 'Colour: ' + col.text : '', ins && ins.attributes && ins.attributes.length ? ins.attributes.map(a => `${a.tag}: ${a.value}`).join('\n') : ''].filter(Boolean);
     try { await navigator.clipboard.writeText(lines.join('\n')); ctx.ui.toast('Details copied.', false, 'ok'); } catch (e) { ctx.ui.toast('Copying is not allowed in this browser.', true); }
   };
   const nx = box.querySelector('.in-next');
   if (nx) nx.onclick = () => { const k = (s.hits.findIndex(h => h.id === s.sel.id) + 1) % s.hits.length; select(ctx, s.hits[k].id); };
+  wirePoint(ctx, box);
 }
 
 function emptyState(box, phone, msg) {
@@ -133,7 +168,7 @@ function emptyState(box, phone, msg) {
     <span>You will see what it is, its layer, and its real length or area.</span></div>`;
 }
 
-function clear(ctx) { const s = st(ctx); s.sel = null; s.hits = []; if (s.box) emptyState(s.box, ctx.isPhone); ctx.viewer.requestOverlay(); }
+function clear(ctx) { const s = st(ctx); s.sel = null; s.hits = []; s.pt = null; if (s.box) emptyState(s.box, ctx.isPhone); ctx.viewer.requestOverlay(); }
 
 async function select(ctx, id) {
   const s = st(ctx);
@@ -162,9 +197,11 @@ async function pick(ctx, ev) {
   }
   let hits = [];
   try { hits = ix.hitTest(ev.xmm, ev.ymm, tolMM(ctx, ev), { limit: 8 }) || []; } catch (e) { console.error(e); }
+  s.pt = null;
+  if (typeof ctx.engine.idPoint === 'function') { try { s.pt = ctx.engine.idPoint(ix, ev.xmm, ev.ymm, tolMM(ctx, ev)); } catch (e) { console.error(e); } }
   if (!hits.length) {
     s.sel = null; s.hits = [];
-    if (s.box) emptyState(s.box, ctx.isPhone, 'Nothing here. Tap right on a line or a letter.');
+    if (s.box) { emptyState(s.box, ctx.isPhone, 'Nothing here. Tap right on a line or a letter.'); if (s.pt) { s.box.insertAdjacentHTML('afterbegin', pointHTML(ctx, s.pt)); wirePoint(ctx, s.box); } }
     ctx.viewer.requestOverlay();
     return;
   }
@@ -191,8 +228,8 @@ export default {
     return () => { if (s.box === box) s.box = null; };
   },
   activate() {},
-  deactivate(ctx) { const s = st(ctx); s.sel = null; s.hover = null; s.hits = []; },
-  onSheet(ctx) { const s = st(ctx); s.sel = null; s.hover = null; s.hits = []; s.ix = null; s.ixKey = ''; if (s.box) emptyState(s.box, ctx.isPhone); },
+  deactivate(ctx) { const s = st(ctx); s.sel = null; s.hover = null; s.hits = []; s.pt = null; },
+  onSheet(ctx) { const s = st(ctx); s.sel = null; s.hover = null; s.hits = []; s.pt = null; s.ix = null; s.ixKey = ''; if (s.box) emptyState(s.box, ctx.isPhone); },
   onPointer(ev, ctx) {
     const s = st(ctx);
     if (ev.type === 'tap') { pick(ctx, ev); return false; }
@@ -216,5 +253,14 @@ export default {
     const s = st(ctx);
     if (s.hover && (!s.sel || s.hover.id !== s.sel.id)) strokeOutline(g, ctx, s.hover.outline, { color: 'rgba(19, 67, 192, .75)', halo: 'rgba(19, 67, 192, .12)', width: 1.5, haloWidth: 6 });
     if (s.sel) strokeOutline(g, ctx, s.sel.outline, { color: '#1343c0', halo: 'rgba(19, 67, 192, .25)', width: 2.25, haloWidth: 9 });
+    if (s.pt) {
+      // the point read: a square on an object point (exact), a ring for a free point (approximate)
+      const q = ctx.viewer.sheetToScreen(s.pt.xmm, s.pt.ymm), ok = s.pt.snapped && s.pt.exact, c = ok ? '#0f7a4f' : '#a86400';
+      g.lineWidth = 4; g.strokeStyle = 'rgba(255, 255, 255, .9)';
+      if (ok) g.strokeRect(q.x - 6, q.y - 6, 12, 12); else { g.beginPath(); g.arc(q.x, q.y, 7, 0, Math.PI * 2); g.stroke(); }
+      g.lineWidth = 2; g.strokeStyle = c;
+      if (ok) g.strokeRect(q.x - 6, q.y - 6, 12, 12); else { g.beginPath(); g.arc(q.x, q.y, 7, 0, Math.PI * 2); g.stroke(); }
+      g.beginPath(); g.moveTo(q.x - 11, q.y); g.lineTo(q.x - 3, q.y); g.moveTo(q.x + 3, q.y); g.lineTo(q.x + 11, q.y); g.moveTo(q.x, q.y - 11); g.lineTo(q.x, q.y - 3); g.moveTo(q.x, q.y + 3); g.lineTo(q.x, q.y + 11); g.stroke();
+    }
   },
 };
