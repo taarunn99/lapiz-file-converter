@@ -2,7 +2,7 @@
 // exact geometry of the entities (entgeom.js), never from the drawn Bezier approximations.
 // Built lazily and in time slices (about 10 ms each) from the compiled primitives: each primitive carries its source
 // entity (p.src) and its placement (p.cx: block transform M, block chain), see scene.js mkBase.
-import { entityGeometry } from './entgeom.js';
+import { entityGeometry, dimLinearFactor } from './entgeom.js';
 import { mapCurve, curveLength, pointAt, range, startPoint, endPoint, isCircle, principal, paramAtLength, TAU, V, sampleCurve } from './curves.js';
 import { nearest, perpFeet, intersect, pointInPoly, polygonOf, distToPoly } from './ops2d.js';
 import { sheetToView, worldToView, viewContains, isPlan } from './sheetinfo.js';
@@ -407,6 +407,12 @@ export class QueryIndex {
     if (ie) insert = { name: ie.name, handle: ie.handle != null ? String(ie.handle) : null, attributes: (ie.attribs || []).map(a => ({ tag: a.tag || (a.text && a.text.tag) || '', value: typeof a.text === 'string' ? a.text : (a.text && a.text.text) || '' })) };
     const fg = this.full(G);
     const geom = { ...fg.geom };
+    if (e.type === 'DIMENSION') {
+      // DIMLFAC: the dimension's shown value is the measured size times this factor (AutoCAD's stored value includes it)
+      const ds = new Map(((doc.drawing.db.tables.DIMSTYLE || {}).entries || []).map(d => [String(d.name).toLowerCase(), d]));
+      const f = dimLinearFactor(e, ds);
+      if (f !== 1 && geom.dimType !== 'angular' && geom.dimType !== 'angular3') { geom.scaleFactor = f; geom.measuredScaled = geom.measured != null ? geom.measured * f : null; }
+    }
     const isPaper = v.space === 'paper';
     return {
       id, handle: e.handle != null ? String(e.handle) : null, type: e.type || p0.t, layer: e.layer || '0', effectiveLayer: p0.layers ? p0.layers[p0.layers.length - 1] : e.layer,

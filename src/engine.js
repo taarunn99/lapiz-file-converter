@@ -1222,15 +1222,16 @@ export function worldToSheet(doc, idx, x, y, z = 0, viewportId = null) {
 }
 // Query index of a sheet (built once per sheet, in time slices; opts.onProgress({ phase:'index', fraction, message })).
 export async function getQueryIndex(doc, idx, opts = {}) {
+  // paper space first, in slices (the sheet's clipped viewports need it)
+  const sh = doc.sheetsRaw[idx];
+  if (sh && sh.kind === 'layout' && !sh._paper && sh.getPaperPrimsG) { const s = slicer(null); const r = await runSliced(sh.getPaperPrimsG(s), s); if (!sh._paper) sh._paper = r.value; }
   const S = queryViews(doc, idx);
   if (!doc.queryIndexes) doc.queryIndexes = new Map();
   let p = doc.queryIndexes.get(S);
   if (!p) {
     p = (async () => {
-      const sh = doc.sheetsRaw[idx];
       // compile what the sheet shows first (sliced, like drawing it)
       const s = slicer(null);
-      if (sh.kind === 'layout' && !sh._paper && sh.getPaperPrimsG) { const r = await runSliced(sh.getPaperPrimsG(s), s); if (!sh._paper) sh._paper = r.value; }
       if (sh.kind === 'model' && sh.getPrimsG) await runSliced(sh.getPrimsG(s), s);
       else if (sh.getModelPrimsG && S.views.length) await runSliced(sh.getModelPrimsG(s), s);
       return new QueryIndex(doc, S, { fonts }).build(opts.onProgress);

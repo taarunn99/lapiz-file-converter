@@ -603,9 +603,25 @@ export function dimensionMeasure(e, M = null) {
   else if (type === 6 && p10 && p13) {
     kind = 'ordinate';
     const Mo = ocsMatrix(e.extrusionDirection);
-    const ax = (e.dimensionType & 64) ? applyDir(Mo, 1, 0, 0) : applyDir(Mo, 0, 1, 0);
+    // X or Y ordinate: flag 64 (DXF). LibreDWG does not carry that bit from DWG files, so without it the leader
+    // decides, as when AutoCAD made it: a leader running mostly along Y belongs to an X ordinate.
+    let xType = !!(e.dimensionType & 64);
+    if (!xType && p14) { const d = V.sub(p14, p13), lx = Math.abs(V.dot(d, applyDir(Mo, 1, 0, 0))), ly = Math.abs(V.dot(d, applyDir(Mo, 0, 1, 0))); if (ly > lx) xType = true; }
+    const ax = xType ? applyDir(Mo, 1, 0, 0) : applyDir(Mo, 0, 1, 0);
     value = Math.abs(V.dot(V.sub(p13, p10), ax));
   }
   void p16;
   return { kind, value, stored, points: pts };
+}
+
+// Linear scale factor (DIMLFAC) of a dimension: its own override (ACAD DSTYLE xdata, code 144), else its dimension
+// style's. AutoCAD's stored measurement includes it (not for angular dimensions).
+export function dimLinearFactor(e, dimstyles) {
+  for (const x of e.xdata || []) {
+    const v = x.value || [];
+    if (!v.length || v[0].value !== 'DSTYLE') continue;
+    for (let i = 0; i + 1 < v.length; i++) if (v[i].code === 1070 && v[i].value === 144 && v[i + 1].code === 1040) return v[i + 1].value;
+  }
+  const st = dimstyles && dimstyles.get(String(e.styleName || '').toLowerCase());
+  return st && typeof st.DIMLFAC === 'number' && st.DIMLFAC !== 0 ? st.DIMLFAC : 1;
 }
