@@ -172,7 +172,8 @@ function placesOf(pc, views) {
     const w = views[v];
     if (w.space !== pc.space) continue;
     if (w.frozen && w.frozen.size && pc.prims.every(p => p.layers && p.layers.some(l => w.frozen.has(l)))) continue;
-    const b = project(w.vt, pc.box);
+    // paper space pieces are measured on the sheet already (pieces.js placed)
+    const b = pc.env && pc.env.xf ? [pc.box[0], pc.box[1], pc.box[3], pc.box[4]] : project(w.vt, pc.box);
     if (w.rect && !overlaps(b, w.rect)) continue;
     out.push({ view: v, box: w.rect ? clipBox(b, w.rect) : b });
   }
@@ -267,11 +268,14 @@ export async function compareSheets(srcA, ia, srcB, ib, o = {}) {
   // ---- paper space of the layouts ----
   let P = null;
   if (kind === 'layout') {
-    const sizeP = Math.max(gA.widthMM / (shA.unitMM || 1), gA.heightMM / (shA.unitMM || 1), gB.widthMM / (shB.unitMM || 1), gB.heightMM / (shB.unitMM || 1));
+    // paper space as printed: sheet millimetres through each layout's own placement of its paper space
+    const sizeP = Math.max(gA.widthMM, gA.heightMM, gB.widthMM, gB.heightMM);
     const tolP = Math.max(REL_TOL * sizeP, 1e-12);
+    const pvA = gA.items.find(it => it.paper), pvB = gB.items.find(it => it.paper);
     prog(0.7, 'Comparing the sheet borders and notes');
     const eA = envOf(srcA.drawing), eB = envOf(srcB.drawing);
     eA.size = eB.size = sizeP || 1;
+    eA.xf = pvA ? pvA.vt : null; eB.xf = pvB ? pvB.vt : null;
     const QA = await runSliced(collectPieces(pA, 'paper', eA, s), s, cancel);
     const QB = await runSliced(collectPieces(pB, 'paper', eB, s), s, cancel);
     const same = await runSliced(matchPieces(QA.pieces, QB.pieces, tolP, s), s, cancel);
@@ -483,7 +487,8 @@ function textOf(c) {
 function compareViewports(viewsA, viewsB, tol) {
   const sig = (v) => {
     const e = v.vp, ent = e.entity || {};
-    const nums = [e.center[0], e.center[1], e.w, e.h, e.viewCenter[0], e.viewCenter[1], e.viewHeight || e.h, ...e.target];
+    // the frame where it prints (sheet mm) and what it shows (model units)
+    const nums = [...v.rect, e.viewCenter[0], e.viewCenter[1], e.viewHeight || e.h, ...e.target];
     const tok = [e.dir.map(x => +x.toPrecision(9)).join(','), +(+e.twist || 0).toPrecision(9), [...(e.frozen || [])].map(x => x.toLowerCase()).sort().join(','), String(ent.layer || '0').toLowerCase(), ent.isVisible === false ? 'off' : 'on', e.clipHandle ? 'clip' : ''].join('|');
     return { tok, nums };
   };

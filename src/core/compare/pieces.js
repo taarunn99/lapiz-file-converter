@@ -142,7 +142,8 @@ export function primTok(p, env) {
 
 // Coordinates of one primitive (x, y, z threes, then single lengths), read from the primitive when two candidates are
 // compared (never kept: the primitives already hold them). size: the drawing's size (infinite lines, solids).
-export function primNums(p, size) {
+export function primNums(p, env) {
+  const size = env ? env.size : 1;
   const nums = [];
   switch (p.t) {
     case 'path':
@@ -176,17 +177,40 @@ export function primNums(p, size) {
     }
     default: break;
   }
+  return env && env.xf ? placed(nums, env.xf) : nums;
+}
+// Paper space is compared as printed: through the layout's placement on the sheet (xf = the paper view transform),
+// so two layouts whose paper space was moved together with the page print the same and compare the same.
+// Coordinates come in threes; a single length at the end (a width, a point size) is scaled.
+function placed(nums, xf) {
+  const A = xf.A, t = xf.t, n = nums.length - (nums.length % 3);
+  for (let i = 0; i < n; i += 3) {
+    const x = nums[i], y = nums[i + 1], z = nums[i + 2];
+    nums[i] = A[0] * x + A[1] * y + A[2] * z + t[0]; nums[i + 1] = A[3] * x + A[4] * y + A[5] * z + t[1];
+  }
+  for (let i = n; i < nums.length; i++) nums[i] *= xf.scale || 1;
   return nums;
 }
-function textBoxNums(p) {
+export function placedPath(d, xf) {
+  if (!xf) return d;
+  const o = d.slice();
+  for (let i = 0; i < o.length;) {
+    const op = o[i], n = op === 0 || op === 1 ? 1 : op === 2 ? 3 : 0;
+    for (let k = 0; k < n; k++) { const j = i + 1 + 3 * k, x = o[j], y = o[j + 1], z = o[j + 2]; o[j] = xf.A[0] * x + xf.A[1] * y + xf.A[2] * z + xf.t[0]; o[j + 1] = xf.A[3] * x + xf.A[4] * y + xf.A[5] * z + xf.t[1]; }
+    i += 1 + 3 * n;
+  }
+  return o;
+}
+function textBoxNums(p, env) {
   const L = Math.max(1, [...p.s].length * 0.6), o = p.org, ax = p.ax, ay = p.ay, z = o[2] || 0;
-  return [o[0], o[1], z, o[0] + ax[0] * L, o[1] + ax[1] * L, z + ax[2] * L, o[0] + ay[0], o[1] + ay[1], z + ay[2], o[0] + ax[0] * L + ay[0], o[1] + ax[1] * L + ay[1], z + ax[2] * L + ay[2]];
+  const a = [o[0], o[1], z, o[0] + ax[0] * L, o[1] + ax[1] * L, z + ax[2] * L, o[0] + ay[0], o[1] + ay[1], z + ay[2], o[0] + ax[0] * L + ay[0], o[1] + ax[1] * L + ay[1], z + ax[2] * L + ay[2]];
+  return env && env.xf ? placed(a, env.xf) : a;
 }
 // Coordinates of a piece's block clip outlines (XCLIP), outermost last.
 export function clipNumsOf(pc) {
   const out = [];
   for (let c = pc.prims[0].clip; c; c = c.parent) pathShape(c.d, out);
-  return out;
+  return pc.env && pc.env.xf ? placed(out, pc.env.xf) : out;
 }
 
 // A short fingerprint of long data (ACIS solids): its length and a 32-bit FNV hash of the text or bytes.
@@ -247,7 +271,7 @@ function finishPiece(pc, env) {
   for (let i = 0; i < pc.prims.length; i++) {
     const p = pc.prims[i];
     // a text run's box: its baseline about 0.6 em per character long, one em high (the numbers compared reach further)
-    const a = p.t === 'text' ? textBoxNums(p) : primNums(p, env.size);
+    const a = p.t === 'text' ? textBoxNums(p, env) : primNums(p, env);
     let sx = Infinity, sy = Infinity;
     const n = a.length - (a.length % 3); // single lengths (widths, point sizes) at the end are not coordinates
     for (let k = 0; k < n; k += 3) {

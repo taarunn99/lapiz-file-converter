@@ -3,7 +3,7 @@
 // within the tolerance of the other. Handles (AutoCAD's object numbers) are never used: revisions often renumber them.
 // A line, polyline or curve drawn the other way round, or a closed outline that starts at another corner, is the same
 // line (it looks the same on the sheet).
-import { primNums, clipNumsOf } from './pieces.js';
+import { primNums, clipNumsOf, placedPath } from './pieces.js';
 
 const near = (a, b, tol) => Math.abs(a - b) <= tol;
 function sameNums(a, b, tol) {
@@ -46,9 +46,9 @@ function sameCyclic(A, B, tol) {
   }
   return false;
 }
-function samePathAnyDirection(pa, pb, tol) {
+function samePathAnyDirection(pa, pb, tol, ea, eb) {
   if (!pa || !pb || pa.d.length !== pb.d.length || pa.d.length > 40000) return false;
-  const a = segsOf(pa.d, tol), b = segsOf(pb.d, tol);
+  const a = segsOf(placedPath(pa.d, ea && ea.xf), tol), b = segsOf(placedPath(pb.d, eb && eb.xf), tol);
   if (!a || !b || a.closed !== b.closed || a.segs.length !== b.segs.length) return false;
   const R = a.segs.slice().reverse().map(revSeg);
   if (!a.closed) {
@@ -58,11 +58,11 @@ function samePathAnyDirection(pa, pb, tol) {
   return sameCyclic(a.segs, b.segs, tol) || sameCyclic(R, b.segs, tol);
 }
 
-function samePart(a, b, tol, size) {
+function samePart(a, b, tol, ea, eb) {
   if (a.tok !== b.tok) return false;
-  if (sameNums(primNums(a.p, size), primNums(b.p, size), tol)) return true;
+  if (sameNums(primNums(a.p, ea), primNums(b.p, eb), tol)) return true;
   // a path without holes or width: drawn the other way round or from another corner
-  if (a.tok.charCodeAt(0) === 80 /* P */ && a.p && b.p && !a.p.holes && !b.p.holes && !a.p.widthW && !b.p.widthW) return samePathAnyDirection(a.p, b.p, tol);
+  if (a.tok.charCodeAt(0) === 80 /* P */ && a.p && b.p && !a.p.holes && !b.p.holes && !a.p.widthW && !b.p.widthW) return samePathAnyDirection(a.p, b.p, tol, ea, eb);
   return false;
 }
 
@@ -70,18 +70,18 @@ function samePart(a, b, tol, size) {
 export function samePiece(a, b, tol) {
   if (a.tok !== b.tok) return false;
   if (a.prims[0].clip && !sameNums(clipNumsOf(a), clipNumsOf(b), tol)) return false;
-  const P = a.parts, Q = b.parts, size = a.env ? a.env.size : 1;
+  const P = a.parts, Q = b.parts, ea = a.env, eb = b.env;
   if (P.length !== Q.length) return false;
   // corners of the boxes first (a quick test with room to spare: text boxes are derived from the compared points),
   // then every coordinate
   for (let i = 0; i < 6; i++) if (!(Math.abs(a.box[i] - b.box[i]) <= 3 * tol)) return false;
   let ok = true;
-  for (let i = 0; i < P.length && ok; i++) if (!samePart(P[i], Q[i], tol, size)) ok = false;
+  for (let i = 0; i < P.length && ok; i++) if (!samePart(P[i], Q[i], tol, ea, eb)) ok = false;
   if (ok) return true;
   if (P.length > 600) return false;
   const used = new Uint8Array(Q.length);
   outer: for (let i = 0; i < P.length; i++) {
-    for (let j = 0; j < Q.length; j++) if (!used[j] && samePart(P[i], Q[j], tol, size)) { used[j] = 1; continue outer; }
+    for (let j = 0; j < Q.length; j++) if (!used[j] && samePart(P[i], Q[j], tol, ea, eb)) { used[j] = 1; continue outer; }
     return false;
   }
   return true;
