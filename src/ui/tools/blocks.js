@@ -6,10 +6,15 @@
 // Names: the symbol's own name (without the attached drawing's name, shown apart); symbols whose name is only a code
 // (*U191, A$C69EE63EB) are "Unnamed symbol" with their layer and a small picture of the symbol. Search looks at the
 // name, the symbol's values (door numbers, tags such as FD-02), the value names and the layers, and says what matched.
-import { esc, fmtNum, saveBlob } from './util.js';
+// A search for a site word also finds the other names drawings use for it (core/catalog/sitewords.js: "drain" finds
+// "floor gully", "Floor Trap" and symbols on the layer A-FD; "door" finds door numbers D-11 and ID-01), and the matches
+// are added up. Symbols far outside the plan (in the Model but on no sheet, such as a floor gully left 42 m from the
+// building) stay in the count, as AutoCAD COUNT counts them, and are marked and added up apart.
+import { esc, fmtNum, saveBlob, unitsInfo } from './util.js';
 import { iconHTML } from './icons.js';
 import { layersVersion } from './layers.js';
 import { blockLabel, layerLabel } from '../../core/catalog/names.js';
+import { groupsFor, siteWordIn, siteTagIn } from '../../core/catalog/sitewords.js';
 import { fillSchedule, canSchedule } from './schedule.js';
 import './lists.css';
 
@@ -33,7 +38,9 @@ async function counts(ctx, sc) {
     let r = [];
     try { r = await ctx.engine.countBlocks(ctx.doc, sc.allSpaces ? { sheetIdx: null, allSpaces: true } : { sheetIdx: sc.sheetIdx }) || []; } catch (e) { console.error(e); }
     for (const b of r) if (b && !b.label) { const lb = blockLabel(b.name); Object.assign(b, { label: lb.label, from: lb.from, inside: lb.inside, unnamed: lb.unnamed }); }
-    s.cache.set(key, r.filter(b => b && b.count > 0).sort((a, b) => b.count - a.count || String(a.displayName || a.name).localeCompare(String(b.displayName || b.name))));
+    const list = r.filter(b => b && b.count > 0).sort((a, b) => b.count - a.count || String(a.displayName || a.name).localeCompare(String(b.displayName || b.name)));
+    list.plan = r.plan || null;
+    s.cache.set(key, list);
   }
   return s.cache.get(key);
 }
@@ -42,7 +49,9 @@ const shownName = (b) => b.label || b.displayName || b.name || 'Symbol without a
 
 // Search: what of a symbol matched the words typed: its name, values (attribute values), value names (tags) or
 // layers. Returns null (no match) or { name: true|false, why: [{ kind, text, n }] }.
-export function symbolMatch(b, q) {
+// groups: the site word groups of the search (groupsFor(q)); a match through them is { kind: 'syn', where: 'name' |
+// 'layer' | 'value', text, word, group }, and synName is true when the name has a site word.
+export function symbolMatch(b, q, groups = groupsFor(q)) {
   const t = String(q || '').trim().toLowerCase();
   if (!t) return { name: false, why: [] };
   const has = (x) => String(x == null ? '' : x).toLowerCase().includes(t);
@@ -56,8 +65,66 @@ export function symbolMatch(b, q) {
     if (!vals.length && has(tag)) why.push({ kind: 'tag', text: tag, n: Object.values(m).reduce((a, c) => a + c, 0) });
   }
   for (const l of b.layers || []) if (has(ownLayer(l))) why.push({ kind: 'layer', text: ownLayer(l) });
-  return name || why.length ? { name, why } : null;
+  // other names for the same thing (site words), where the search itself did not match
+  let synName = false;
+  for (const { group: g } of groups) {
+    if (!name) {
+      const w = (lb.unnamed ? null : siteWordIn(lb.own, g)) || siteTagIn(lb.own, g);
+      if (w) { synName = true; why.push({ kind: 'syn', where: 'name', text: lb.own, word: w, group: g }); }
+    }
+    for (const l of b.layers || []) {
+      if (has(ownLayer(l))) continue;
+      const w = siteWordIn(ownLayer(l), g);
+      if (w) why.push({ kind: 'syn', where: 'layer', text: ownLayer(l), word: w, group: g });
+    }
+    for (const [tag, m] of Object.entries(b.attributes || {})) for (const [v, n] of Object.entries(m)) {
+      if (has(v)) continue;
+      const w = siteTagIn(v, g);
+      if (w) why.push({ kind: 'syn', where: 'value', text: v, tag, n, word: w, group: g });
+    }
+  }
+  return name || why.length ? { name, synName, why } : null;
 }
+// How many references of a matched symbol the search found: all of them when the name or a value name matched; only
+// the references on a matching layer or carrying a matching value otherwise (a search for D-11 counts the 3 tags that
+// read D-11, not all 20 door and window tags). A tag symbol ("00-Tags-Door Win") is counted by its references even
+// when its name matched, when they tell which are meant ("window": the tags on the window tag layer or reading W-..).
+// { n, out (far outside the plan) }.
+export function matchedRefs(b, m, q, groups = groupsFor(q)) {
+  const t = String(q || '').trim().toLowerCase();
+  const has = (x) => !!t && String(x == null ? '' : x).toLowerCase().includes(t);
+  const layerHit = (l) => has(ownLayer(l)) || groups.some(({ group }) => siteWordIn(ownLayer(l), group));
+  const valueHit = (v) => has(v) || groups.some(({ group }) => siteTagIn(v, group));
+  const sets = Array.isArray(b.refSets) ? b.refSets : null;
+  const pick = () => { let n = 0, out = 0; for (const [l, vals, k, o] of sets) if (layerHit(l) || vals.some(valueHit)) { n += k; out += o || 0; } return { n, out }; };
+  const whole = { n: b.count, out: b.outside || 0 };
+  if (m.name || m.synName || m.why.some(w => w.kind === 'tag')) {
+    if (sets && isTagSymbol(b)) { const r = pick(); if (r.n) return r; }
+    return whole;
+  }
+  if (sets) return pick();
+  return m.why.some(w => w.kind === 'layer' || (w.kind === 'syn' && w.where === 'layer')) ? whole
+    : { n: m.why.filter(w => w.kind === 'value' || (w.kind === 'syn' && w.where === 'value')).reduce((a, w) => a + (w.n || 0), 0), out: 0 };
+}
+// A tag (label) symbol, such as door and window numbers: its name or a layer says "tag".
+export const isTagSymbol = (b) => /tag/i.test(blockLabel(b.name).own) || (b.layers || []).some(l => /tag/i.test(ownLayer(l)));
+// A distance in the drawing's units, in metres when they are known: "about 24 m".
+function aboutDist(ctx, d) {
+  const u = unitsInfo(ctx.doc.units);
+  if (u.toMeters != null) { const m = d * u.toMeters; return 'about ' + fmtNum(m, m >= 10 ? 0 : 1) + ' m'; }
+  return 'about ' + fmtNum(d, 0) + ' ' + u.short;
+}
+function farText(ctx, b, how) {
+  const ds = (b.outsideAt || []).map(x => x.dist).filter(isFinite);
+  if (!ds.length) return '';
+  const lo = Math.min(...ds), hi = Math.max(...ds);
+  const a = aboutDist(ctx, lo), z = aboutDist(ctx, hi);
+  return (a === z ? a : a.replace('about ', '') + ' to ' + z.replace('about ', '')) + (how === 'extents' ? ' beyond the main drawing' : ' beyond what the sheets show');
+}
+const PLAN_WORDS = {
+  sheets: 'Far outside the plan means: in the Model, but no sheet of this file shows it, and it lies more than a tenth of the plan\'s size away from what the sheets show (for example a copy left 40 m from the building).',
+  extents: 'Far outside the plan means: it lies more than a tenth of the drawing\'s size away from the main drawing (for example a copy left 40 m from the building).',
+};
 function markIn(text, q) {
   const t = String(text), i = t.toLowerCase().indexOf(String(q).trim().toLowerCase());
   if (!q || i < 0) return esc(t);
@@ -66,9 +133,19 @@ function markIn(text, q) {
 }
 function whyHTML(m, q) {
   if (!m || !m.why.length) return '';
-  const parts = m.why.slice(0, 4).map(w => w.kind === 'value' ? `value ${markIn(w.text, q)}${w.n > 1 ? ` (${fmtNum(w.n, 0)})` : ''}`
-    : w.kind === 'tag' ? `value name ${markIn(w.text, q)}` : `layer ${markIn(w.text, q)}`);
-  return `<span class="bk-why">Found in its ${parts.join(', ')}${m.why.length > 4 ? `, and ${m.why.length - 4} more` : ''}</span>`;
+  const direct = m.why.filter(w => w.kind !== 'syn'), syn = m.why.filter(w => w.kind === 'syn');
+  let h = '';
+  if (direct.length) {
+    const parts = direct.slice(0, 4).map(w => w.kind === 'value' ? `value ${markIn(w.text, q)}${w.n > 1 ? ` (${fmtNum(w.n, 0)})` : ''}`
+      : w.kind === 'tag' ? `value name ${markIn(w.text, q)}` : `layer ${markIn(w.text, q)}`);
+    h += `<span class="bk-why">Found in its ${parts.join(', ')}${direct.length > 4 ? `, and ${direct.length - 4} more` : ''}</span>`;
+  }
+  if (syn.length) {
+    const parts = syn.slice(0, 3).map(w => (w.where === 'name' ? `name (“${esc(w.word)}”)` : w.where === 'layer' ? 'layer ' + markIn(w.text, w.word)
+      : 'value ' + markIn(w.text, w.word) + (w.n > 1 ? ` (${fmtNum(w.n, 0)})` : '')));
+    h += `<span class="bk-why">Another word for ${esc(syn[0].group.name)}, found in its ${parts.join(', ')}${syn.length > 3 ? `, and ${syn.length - 3} more` : ''}</span>`;
+  }
+  return h;
 }
 
 // Small pictures of symbols, drawn by the drawing's own renderer (core/catalog/preview.js), cached per symbol.
@@ -137,12 +214,42 @@ async function findMarks(ctx, b) {
   return [...groups.values()].filter(g => isFinite(g.x0)).map(box => ({ box }));
 }
 
-function exportRows(ctx, sc, list) {
+// The box above the list: what the search found, added up (references far outside the plan apart, tags apart), and
+// the other words searched; without a search, how many symbols are far outside the plan.
+function totalHTML(ctx, sc, all, matched, q, groups, farOn) {
+  if (!all.length) return '';
+  const how = (all.plan && all.plan.how) || 'sheets';
+  const count = sc.id === 'count' ? 'counted like AutoCAD COUNT' : sc.id === 'all' ? 'counted like AutoCAD COUNT in the Model and on each sheet' : 'what this sheet shows';
+  if (!q) {
+    const out = farOn ? all.reduce((a, b) => a + (b.outside || 0), 0) : 0;
+    if (!out) return '';
+    const n = all.reduce((a, b) => a + b.count, 0);
+    return `<p class="bk-total-far">${iconHTML('info')}<span>${fmtNum(out, 0)} of the ${fmtNum(n, 0)} ${out === 1 ? 'is' : 'are'} far outside the plan (marked below): <b>${fmtNum(n - out, 0)} on the plan</b>.</span></p>${farWhy(how)}`;
+  }
+  if (!matched.length) return synHTML(groups);
+  let n = 0, out = 0, tags = 0;
+  for (const { b, m } of matched) { const r = matchedRefs(b, m, q, groups); n += r.n; if (farOn) out += r.out; if (isTagSymbol(b)) tags += r.n; }
+  let h = `<p class="bk-total-h"><span class="bk-total-l">Found, added up</span><b class="bk-total-n">${fmtNum(n, 0)}</b><span class="bk-total-k">${fmtNum(matched.length, 0)} ${matched.length === 1 ? 'kind' : 'kinds'}, ${count}</span></p>`;
+  if (out) h += `<p class="bk-total-far">${iconHTML('info')}<span>${fmtNum(out, 0)} of them ${out === 1 ? 'is' : 'are'} far outside the plan: <b>${fmtNum(n - out, 0)} on the plan</b>. AutoCAD COUNT counts all ${fmtNum(n, 0)}.</span></p>${farWhy(how)}`;
+  if (tags && tags < n) h += `<p class="bk-total-tag">${fmtNum(tags, 0)} of them ${tags === 1 ? 'is a tag' : 'are tags'} (labels such as door and window numbers). A door or window and its tag are two symbols: count one of them, not both.</p>`;
+  else if (tags && tags === n) h += `<p class="bk-total-tag">${n === 1 ? 'It is a tag' : 'All of them are tags'} (labels such as door and window numbers), not the drawn ${n === 1 ? 'symbol' : 'symbols'}.</p>`;
+  return h + synHTML(groups);
+}
+// what "far outside the plan" means, and the other words searched: opened on a tap, so the list stays in view
+const farWhy = (how) => `<details class="bk-more-d"><summary>What does far outside the plan mean?</summary><p>${esc(PLAN_WORDS[how])} AutoCAD COUNT counts such symbols too, so the counts in the list include them.</p></details>`;
+function synHTML(groups) {
+  if (!groups.length) return '';
+  const names = groups.map(g => g.group.name).join(' and ');
+  return `<details class="bk-more-d"><summary>Also searched as ${esc(names)}: other names drawings use</summary><p>Names used on drawings in the UAE, searched too: ${esc(groups.map(g => [...g.group.words, ...g.group.codes].join(', ') + (g.group.numbers ? ', and ' + g.group.numbers : '')).join('; '))}.</p></details>`;
+}
+
+export function exportRows(ctx, sc, list) {
   const perSheet = sc.sheetIdx == null;
   const sheetIdxs = perSheet ? [...new Set(list.flatMap(b => Object.keys(b.bySheet || {}).map(Number)))].sort((a, b) => a - b) : [];
-  const head = ['Symbol (block)', 'From attached drawing', 'Count', ...sheetIdxs.map(i => sheetName(ctx, i)), 'Layers', 'Name in the file'];
-  const rows = [head, ...list.map(b => [shownName(b), b.from || '', b.count, ...sheetIdxs.map(i => (b.bySheet && b.bySheet[i]) || 0), (b.layers || []).map(ownLayer).join(', '), b.name])];
-  rows.push(['Total', '', list.reduce((a, b) => a + b.count, 0)]);
+  const far = sc.id !== 'sheet' && list.some(b => b.outside > 0);
+  const head = ['Symbol (block)', 'From attached drawing', 'Count', ...(far ? ['Far outside the plan (in Count)'] : []), ...sheetIdxs.map(i => sheetName(ctx, i)), 'Layers', 'Name in the file'];
+  const rows = [head, ...list.map(b => [shownName(b), b.from || '', b.count, ...(far ? [b.outside || 0] : []), ...sheetIdxs.map(i => (b.bySheet && b.bySheet[i]) || 0), (b.layers || []).map(ownLayer).join(', '), b.name])];
+  rows.push(['Total', '', list.reduce((a, b) => a + b.count, 0), ...(far ? [list.reduce((a, b) => a + (b.outside || 0), 0)] : [])]);
   const vals = [['Symbol (block)', 'From attached drawing', 'Value name', 'Value', 'Count', 'Name in the file']];
   for (const b of list) for (const [tag, m] of Object.entries(b.attributes || {})) for (const [v, n] of Object.entries(m).sort((a, c) => c[1] - a[1])) vals.push([shownName(b), b.from || '', tag, v, n, b.name]);
   return { rows, vals };
@@ -167,8 +274,9 @@ export default {
       <label class="tp-search">${iconHTML('search')}<input type="search" placeholder="Search names, values (D-11, FD), layers" aria-label="Search symbols by name, value or layer" autocomplete="off" spellcheck="false"></label>
       <div class="bk-bar"><p class="tp-count-line bk-count" role="status" aria-live="polite"></p>
         <div class="bk-exp"><button class="btn small bk-xlsx" type="button">${iconHTML('table')}<span>Excel</span></button><button class="btn small ghost bk-csv" type="button"><span>CSV</span></button></div></div>
+      <div class="bk-total" role="status" aria-live="polite" hidden></div>
       <ul class="tp-list bk-list" aria-label="Symbols"></ul>`;
-    const list = box.querySelector('.bk-list'), count = box.querySelector('.bk-count'), input = box.querySelector('input');
+    const list = box.querySelector('.bk-list'), count = box.querySelector('.bk-count'), input = box.querySelector('input'), totalBox = box.querySelector('.bk-total');
     input.value = s.q;
     let current = [];
     const draw = async () => {
@@ -178,16 +286,22 @@ export default {
       const all = await counts(ctx, sc);
       if (s.box !== box) return;
       const q = s.q.trim();
+      const groups = q ? groupsFor(q) : [];
       const matched = [];
-      for (const b of all) { const m = q ? symbolMatch(b, q) : { name: false, why: [] }; if (m) matched.push({ b, m }); }
+      for (const b of all) { const m = q ? symbolMatch(b, q, groups) : { name: false, why: [] }; if (m) matched.push({ b, m }); }
       // name matches first, then matches by value or layer (each by count); symbols that draw nothing last
-      matched.sort((x, y) => (!!x.b.empty - !!y.b.empty) || (q ? (y.m.name - x.m.name) : 0) || y.b.count - x.b.count || String(x.b.displayName || x.b.name).localeCompare(String(y.b.displayName || y.b.name)));
+      const byName = (m) => (m.name || m.synName ? 1 : 0);
+      matched.sort((x, y) => (!!x.b.empty - !!y.b.empty) || (q ? (byName(y.m) - byName(x.m)) : 0) || y.b.count - x.b.count || String(x.b.displayName || x.b.name).localeCompare(String(y.b.displayName || y.b.name)));
       current = matched.map(x => x.b);
       const total = all.reduce((a, b) => a + b.count, 0);
       count.textContent = all.length ? `${fmtNum(all.length, 0)} kinds, ${fmtNum(total, 0)} in total${q ? `. ${current.length} match` : ''}` : '';
       box.querySelector('.bk-exp').hidden = !all.length;
+      // far outside the plan: only where the Model is counted (not "This sheet", which counts what the sheet shows)
+      const farOn = sc.id !== 'sheet';
+      totalBox.innerHTML = totalHTML(ctx, sc, all, matched, q, groups, farOn);
+      totalBox.hidden = !totalBox.innerHTML;
       if (!all.length) { list.innerHTML = `<li class="tp-empty">${iconHTML('tool-blocks')}<strong>No symbols here</strong><span>${sc.sheetIdx == null ? 'This drawing has no symbols (blocks).' : 'Try Whole drawing.'}</span></li>`; return; }
-      if (!current.length) { list.innerHTML = `<li class="tp-empty"><strong>No symbol named like “${esc(s.q)}”</strong><span>Names, values (such as door numbers) and layers were searched. Find (the text search) may find it as plain text.</span></li>`; return; }
+      if (!current.length) { list.innerHTML = `<li class="tp-empty"><strong>No symbol named like “${esc(s.q)}”${groups.length ? ` or by another word for ${esc(groups.map(g => g.group.name).join(' or '))}` : ''}</strong><span>Names, values (such as door numbers) and layers were searched. Find (the text search) may find it as plain text.</span></li>`; return; }
       // the same name from the same attached drawing twice (from different drawings inside it): say which
       const seenAs = new Map();
       for (const { b } of matched) { const k = shownName(b) + '|' + (b.from || ''); seenAs.set(k, (seenAs.get(k) || 0) + 1); }
@@ -197,6 +311,8 @@ export default {
         const twin = !b.unnamed && seenAs.get(name + '|' + (b.from || '')) > 1;
         const from = b.from ? `from ${b.from}${twin && b.inside && b.inside.length ? ' › ' + b.inside.join(' › ') : ''}` : '';
         const fromLine = [b.unnamed && b.layers && b.layers.length ? `on layer ${ownLayer(b.layers[0])}${b.layers.length > 1 ? ` and ${b.layers.length - 1} more` : ''}` : '', from, b.empty ? 'draws nothing' : ''].filter(Boolean).join(', ');
+        const part = q ? matchedRefs(b, m, q, groups).n : b.count; // a search can match only some of its references
+        const far = farOn && b.outside > 0 ? `${b.outside === b.count ? (b.count === 1 ? 'Far' : 'All far') : fmtNum(b.outside, 0) + ' of ' + fmtNum(b.count, 0) + ' far'} outside the plan: ${farText(ctx, b, all.plan && all.plan.how)}` : '';
         let det = '';
         if (open) {
           const bySheet = Object.entries(b.bySheet || {}).filter(([, n]) => n > 0);
@@ -206,6 +322,10 @@ export default {
           if (b.from) det += `<p class="bk-line"><span>Comes from</span>the attached drawing ${esc(b.from)}${b.inside && b.inside.length ? ', inside ' + esc(b.inside.join(' › ')) : ''}</p>`;
           if (b.dynamic && b.variants && b.variants.length) det += `<p class="bk-line"><span>Copies</span>${fmtNum(b.variants.length, 0)} changed ${b.variants.length === 1 ? 'copy' : 'copies'} of this symbol (stored as ${esc(b.variants.slice(0, 3).join(', '))}${b.variants.length > 3 ? '...' : ''}) are counted here</p>`;
           if (b.layers && b.layers.length) det += `<p class="bk-line"><span>Layer</span>${esc(b.layers.map(ownLayer).join(', '))}</p>`;
+          if (far) {
+            const at = (b.outsideAt || []).slice(0, 5).map(x => `X ${fmtNum(x.pos[0], 0)}, Y ${fmtNum(x.pos[1], 0)}`).join('; ');
+            det += `<p class="bk-line bk-far-d"><span>Outside the plan</span>${esc(fmtNum(b.outside, 0) + ' of the ' + fmtNum(b.count, 0) + ' counted' + (at ? ', at ' + at + (b.outside > 5 ? ' and more' : '') : '') + '. ' + PLAN_WORDS[(all.plan && all.plan.how) || 'sheets'] + ' AutoCAD COUNT counts ' + (b.outside === 1 ? 'it' : 'them') + ', so the number above does too.')}</p>`;
+          }
           if (sc.sheetIdx == null && bySheet.length) det += `<p class="bk-line"><span>Sheets</span>${bySheet.map(([k, n]) => `${esc(sheetName(ctx, +k))}: ${fmtNum(n, 0)}`).join(', ')}</p>`;
           const atts = Object.entries(b.attributes || {});
           for (const [tag, mm] of atts) {
@@ -219,7 +339,7 @@ export default {
         }
         const pic = b.unnamed ? `<canvas class="bk-pic" data-block="${esc(b.name)}" width="44" height="44" aria-hidden="true"></canvas>` : '';
         return `<li class="bk-row${open ? ' open' : ''}"><button type="button" class="bk-head" data-i="${i}" aria-expanded="${open}" title="${esc(b.name)}">${pic}
-          <span class="bk-tx"><span class="bk-name">${m.name ? markIn(name, q) : esc(name)}</span>${fromLine ? `<span class="bk-from">${esc(fromLine)}</span>` : ''}${whyHTML(m, q)}</span><span class="bk-n">${fmtNum(b.count, 0)}</span>${iconHTML(open ? 'chev-up' : 'chev-down')}</button>${det}</li>`;
+          <span class="bk-tx"><span class="bk-name">${m.name ? markIn(name, q) : m.synName ? markIn(name, (m.why.find(w => w.kind === 'syn' && w.where === 'name') || {}).word || '') : esc(name)}</span>${fromLine ? `<span class="bk-from">${esc(fromLine)}</span>` : ''}${whyHTML(m, q)}${part !== b.count ? `<span class="bk-from">${fmtNum(part, 0)} of these ${fmtNum(b.count, 0)} match, added up above</span>` : ''}${far ? `<span class="bk-far">${iconHTML('info')}${esc(far)}</span>` : ''}</span><span class="bk-n">${fmtNum(b.count, 0)}</span>${iconHTML(open ? 'chev-up' : 'chev-down')}</button>${det}</li>`;
       }).join('');
       const slot = list.querySelector('.sc-slot');
       if (slot) fillSchedule(slot, ctx, sc.allSpaces ? { sheetIdx: null, allSpaces: true } : { sheetIdx: sc.sheetIdx }, s.sched, layersVersion(ctx), s.schedSt || (s.schedSt = { each: false }), String(ctx.doc.name || 'drawing').replace(/\.(dwg|dxf)$/i, '').replace(/[^\p{L}\p{N} ._-]+/gu, '_').slice(0, 60));

@@ -10,6 +10,9 @@
 // Big numbers are metres and m2 to 2 decimals (as the Measure tool shows them), the exact value in the drawing's
 // units underneath. Any quantity can go into the Measure takeoff list as an item, for example "Waterproofing
 // membrane: 412.36 m2" from the filled areas on the layer A-WATERPROOF. The numbers come from engine.layerTotals.
+// Layers of attached drawings (xrefs) are listed under the attached drawing's name, as in "Show and hide"; a layer name
+// that is in several drawings ("A210G 008_Sill" in this drawing and in 3 attached ones) also gets one row that adds
+// them all up ("Same name in several drawings"), which can be ticked, opened and added to the takeoff like a layer.
 import { esc, fmtNum, cssColor, saveBlob } from './util.js';
 import { iconHTML } from './icons.js';
 import { layerLabel } from '../../core/catalog/names.js';
@@ -144,7 +147,12 @@ export function totalsView(box, ctx, deps) {
   const scopeText = () => (t.scope === 'all' ? 'The Model and the paper of every sheet. Objects on the paper (title block, notes) are listed apart: their sizes are paper millimetres.'
     : model ? 'Everything in the Model.' : `What the sheet ${sheetName(ctx, ctx.sheetIdx)} shows: the Model through its views (each object once, also when two views show it) and the sheet's own paper, listed apart.`);
   const layerName = (n) => layerLabel(n).own;
-  const setName = (names) => (names.length === 1 ? 'layer ' + layerName(names[0]) : names.length + ' layers');
+  const ownKey = (n) => layerName(n).toLowerCase(); // AutoCAD layer names do not depend on capitals
+  const sameOwn = (names) => names.length > 1 && names.every(n => ownKey(n) === ownKey(names[0]));
+  const setName = (names) => (names.length === 1 ? 'layer ' + layerName(names[0]) : sameOwn(names) ? `layer ${layerName(names[0])} (${names.length} drawings)` : names.length + ' layers');
+  // the layers of a row: one layer, or 'same:<name>' = every layer with this own name that has objects here
+  const namesOf = (set) => (set.startsWith('same:') ? deps.layers().filter(L => res && res.layers[L.name] && ownKey(L.name) === set.slice(5)).map(L => L.name) : [set]);
+  const drawingOf = (n) => { const lb = layerLabel(n); return lb.from ? lb.from + (lb.inside.length ? ' › ' + lb.inside.join(' › ') : '') : 'this drawing'; };
 
   const draw = async () => {
     box.querySelectorAll('.tq-scope button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.s === t.scope)));
@@ -170,7 +178,7 @@ export function totalsView(box, ctx, deps) {
     const sel = [...t.sel].filter(n => res.layers[n]);
     if (sel.length) {
       const sm = ctx.engine.sumTotals(res, sel, 'model'), sp = ctx.engine.sumTotals(res, sel, 'paper');
-      selBox.innerHTML = `<div class="tq-sel"><div class="tq-sel-h"><strong>${esc(sel.length === 1 ? 'Ticked: ' + layerName(sel[0]) : `Ticked: ${sel.length} layers added up`)}</strong>
+      selBox.innerHTML = `<div class="tq-sel"><div class="tq-sel-h"><strong>${esc(sel.length === 1 ? 'Ticked: ' + layerName(sel[0]) : sameOwn(sel) ? `Ticked: ${layerName(sel[0])} in ${sel.length} drawings, added up` : `Ticked: ${sel.length} layers added up`)}</strong>
         <button type="button" class="btn small ghost tq-clear">${iconHTML('reset')}<span>Clear ticks</span></button></div>
         ${sm.objects ? sumHTML(ctx, sm, 'model', '', true) : ''}${sp.objects ? sumHTML(ctx, sp, 'paper', 'On the sheet itself (paper)', false) : ''}
         ${t.form && t.form.set === 'sel' ? '<div class="tq-form-slot"></div>' : ''}</div>`;
@@ -179,30 +187,50 @@ export function totalsView(box, ctx, deps) {
       list.innerHTML = `<li class="tp-empty"><strong>${q ? `No layer named like “${esc(deps.query())}” has objects here` : 'Nothing to count here'}</strong>${!t.hidden && hiddenNoCount ? '<span>Hidden layers are not counted. Tick “Count hidden layers too”.</span>' : ''}</li>`;
       return finishForm();
     }
-    let html = '';
-    for (const L of shown) {
-      const m = ctx.engine.sumTotals(res, [L.name], 'model'), p = ctx.engine.sumTotals(res, [L.name], 'paper');
-      const ticked = t.sel.has(L.name), open = t.open === L.name;
+    const units = unitsFor('model', ctx.doc.units, null), lp = luprecOf(ctx.doc);
+    // one row: a layer (set = its name) or the layers of one name in several drawings (set = 'same:<name>')
+    const rowHTML = (set, L, names) => {
+      const m = ctx.engine.sumTotals(res, names, 'model'), p = ctx.engine.sumTotals(res, names, 'paper');
+      const ticked = names.every(n => t.sel.has(n)), open = t.open === set;
       const bits = [];
-      const units = unitsFor('model', ctx.doc.units, null), lp = luprecOf(ctx.doc);
       if (m.lengthN) { const x = lengthParts(m.length, units, lp); bits.push(x.m || x.drawing); }
       if (m.hatchN) { const x = areaParts(m.hatchArea, units, lp); bits.push('filled ' + (x.m2 || x.drawing)); }
       if (m.outlineN) { const x = areaParts(m.outlineArea, units, lp); bits.push('outlines ' + (x.m2 || x.drawing)); }
       const objs = m.objects + p.objects;
-      const sub = [plural(objs, 'object', 'objects'), ...bits].join(' · ');
-      const vis = deps.isVisible(L);
-      html += `<li class="tq-row${open ? ' open' : ''}${ticked ? ' on' : ''}" data-name="${esc(L.name)}">
-        <div class="tq-main"><label class="tq-tick" title="Tick to add this layer to the sum"><input type="checkbox"${ticked ? ' checked' : ''} aria-label="Tick layer ${esc(layerName(L.name))}"></label>
+      const same = names.length > 1;
+      const sub = [...(same ? [plural(names.length, 'drawing', 'drawings')] : []), plural(objs, 'object', 'objects'), ...bits].join(' · ');
+      const hid = names.filter(n => { const X = deps.layers().find(y => y.name === n); return X && !deps.isVisible(X); }).length;
+      const inside = same ? [] : layerLabel(L.name).inside; // a drawing attached inside the attached drawing
+      let h = `<li class="tq-row${same ? ' tq-same' : ''}${open ? ' open' : ''}${ticked ? ' on' : ''}" data-set="${esc(set)}"${same ? '' : ` data-name="${esc(L.name)}"`}>
+        <div class="tq-main"><label class="tq-tick" title="${same ? 'Tick to add all layers of this name to the sum' : 'Tick to add this layer to the sum'}"><input type="checkbox"${ticked ? ' checked' : ''} aria-label="Tick ${same ? 'every layer named' : 'layer'} ${esc(layerName(L.name))}"></label>
         <span class="tp-swatch" data-css="background:${cssColor(L.rgb)}"></span>
-        <button type="button" class="tq-name" aria-expanded="${open}" title="${esc(L.name)}"><span class="tq-n">${esc(layerName(L.name))}</span><span class="tq-sub">${esc(sub)}</span>${!vis ? '<span class="ly-note">Hidden layer, counted because you asked</span>' : ''}</button></div>`;
+        <button type="button" class="tq-name" aria-expanded="${open}" title="${esc(same ? names.join('\n') : L.name)}"><span class="tq-n">${esc(layerName(L.name))}</span>${inside.length ? `<span class="ly-sub">inside ${esc(inside.join(' › '))}</span>` : ''}<span class="tq-sub">${esc(sub)}</span>${hid ? `<span class="ly-note">${same ? plural(hid, 'hidden layer', 'hidden layers') + ', counted because you asked' : 'Hidden layer, counted because you asked'}</span>` : ''}</button></div>`;
       if (open) {
-        html += '<div class="tq-det">';
-        if (m.objects) html += sumHTML(ctx, m, 'model', '', true) + kindsHTML(ctx, m, 'model');
-        if (p.objects) html += sumHTML(ctx, p, 'paper', 'On the sheet itself (paper)', false) + kindsHTML(ctx, p, 'paper');
-        if (t.form && t.form.set === L.name) html += '<div class="tq-form-slot"></div>';
-        html += '</div>';
+        h += '<div class="tq-det">';
+        if (same) h += `<p class="tp-note">Added up: ${esc(names.map(drawingOf).join(', '))}.</p>`;
+        if (m.objects) h += sumHTML(ctx, m, 'model', '', true) + kindsHTML(ctx, m, 'model');
+        if (p.objects) h += sumHTML(ctx, p, 'paper', 'On the sheet itself (paper)', false) + kindsHTML(ctx, p, 'paper');
+        if (t.form && t.form.set === set) h += '<div class="tq-form-slot"></div>';
+        h += '</div>';
       }
-      html += '</li>';
+      return h + '</li>';
+    };
+    const head = (title, n, tip) => `<li class="tq-group"><p class="ly-g-h"${tip ? ` title="${esc(tip)}"` : ''}>${title}<span class="tp-pill">${fmtNum(n, 0)}</span></p></li>`;
+    let html = '';
+    // the same layer name in several drawings (this one and attached ones), added up
+    const byOwn = new Map();
+    for (const L of shown) { const k = ownKey(L.name); if (!byOwn.has(k)) byOwn.set(k, []); byOwn.get(k).push(L); }
+    const same = [...byOwn.entries()].filter(([, a]) => a.length > 1).sort((a, b) => a[0].localeCompare(b[0], undefined, { numeric: true }));
+    if (same.length) {
+      html += head('<span class="ly-g-n">Same name in several drawings, added up</span>', same.length, 'A layer name used by this drawing and by attached drawings (or by several attached drawings): one row adds them all up');
+      for (const [k, a] of same) html += rowHTML('same:' + k, a[0], a.map(L => L.name));
+    }
+    // every layer, under its drawing: this drawing's own layers first, then each attached drawing (as Show and hide)
+    const anyXref = shown.some(L => layerLabel(L.name).from);
+    const groups = anyXref && deps.group ? deps.group(shown) : [{ from: null, layers: shown }];
+    for (const g of groups) {
+      if (anyXref) html += head(g.from ? `<span class="ly-g-t">Attached drawing</span><span class="ly-g-n">${esc(g.from)}</span>` : '<span class="ly-g-n">This drawing’s own layers</span>', g.layers.length, g.from ? 'Layers of the drawing ' + g.from + ', attached to this one (an external reference, xref)' : '');
+      for (const L of g.layers) html += rowHTML(L.name, L, [L.name]);
     }
     list.innerHTML = html;
     finishForm();
@@ -217,7 +245,7 @@ export function totalsView(box, ctx, deps) {
     slot.scrollIntoView({ block: 'nearest' });
   }
   const openForm = (set, qid) => {
-    const names = set === 'sel' ? [...t.sel].filter(n => res.layers[n]) : [set];
+    const names = set === 'sel' ? [...t.sel].filter(n => res.layers[n]) : namesOf(set);
     const sum = ctx.engine.sumTotals(res, names, 'model');
     const x = quantities(ctx, sum, 'model').find(y => y.id === qid);
     if (!x) return;
@@ -231,7 +259,7 @@ export function totalsView(box, ctx, deps) {
     if (e.target.closest('.tq-clear')) { t.sel.clear(); t.form = null; draw(); return; }
     if (e.target.closest('.tq-tickall')) { for (const L of shown) t.sel.add(L.name); draw(); return; }
     const add = e.target.closest('.tq-add');
-    if (add) { const row = add.closest('.tq-row'); openForm(row ? row.dataset.name : 'sel', add.dataset.q); return; }
+    if (add) { const row = add.closest('.tq-row'); openForm(row ? row.dataset.set : 'sel', add.dataset.q); return; }
     if (e.target.closest('.tq-cancel')) { t.form = null; draw(); return; }
     if (e.target.closest('.tq-ok')) {
       const f = t.form; if (!f) return;
@@ -245,12 +273,12 @@ export function totalsView(box, ctx, deps) {
       return;
     }
     const nm = e.target.closest('.tq-name');
-    if (nm && !e.target.closest('.tq-form')) { const row = nm.closest('.tq-row'); t.open = t.open === row.dataset.name ? null : row.dataset.name; if (t.form && t.form.set !== 'sel') t.form = null; draw(); }
+    if (nm && !e.target.closest('.tq-form')) { const row = nm.closest('.tq-row'); t.open = t.open === row.dataset.set ? null : row.dataset.set; if (t.form && t.form.set !== 'sel') t.form = null; draw(); }
   });
   box.addEventListener('change', (e) => {
     if (e.target === hid) { t.hidden = hid.checked; t.form = null; res = null; draw(); return; }
     const tick = e.target.closest('.tq-tick input');
-    if (tick) { const n = tick.closest('.tq-row').dataset.name; if (tick.checked) t.sel.add(n); else t.sel.delete(n); if (t.form && t.form.set === 'sel') t.form = null; draw(); }
+    if (tick) { for (const n of namesOf(tick.closest('.tq-row').dataset.set)) { if (tick.checked) t.sel.add(n); else t.sel.delete(n); } if (t.form && t.form.set === 'sel') t.form = null; draw(); }
   });
   box.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.classList.contains('tq-name') && e.target.tagName === 'INPUT') { e.preventDefault(); const ok = box.querySelector('.tq-ok'); if (ok) ok.click(); } });
   input.addEventListener('input', () => { deps.setQuery(input.value); draw(); });
@@ -272,11 +300,25 @@ export function totalsView(box, ctx, deps) {
         for (const kd of KIND_ORDER) { const K = s.kinds[kd]; if (K && K.n) kinds.push([L.name, paper ? 'Paper (mm)' : 'Model', kw(kd, 2), K.n, K.lengthN ? K.length : '', K.areaN ? K.area : '', K.closed, K.noArea]); }
       }
     }
+    // one row per layer name used in several drawings, added up
+    const sameRows = [['Layer name (in several drawings)', 'Drawings', 'Space', 'Objects', 'Length (m)', `Length (${u})`, 'Closed outlines', 'Outline area (m2)', `Outline area (${u}2)`, 'Filled areas', 'Filled area (m2)', `Filled area (${u}2)`, 'No area (crosses itself)', 'Partly outside the views', 'Layers added up']];
+    const groupsByOwn = new Map();
+    for (const L of deps.layers()) if (res.layers[L.name]) { const key = ownKey(L.name); if (!groupsByOwn.has(key)) groupsByOwn.set(key, []); groupsByOwn.get(key).push(L.name); }
+    for (const names of groupsByOwn.values()) {
+      if (names.length < 2) continue;
+      for (const sp of ['model', 'paper']) {
+        if (!names.some(n => res.layers[n][sp])) continue;
+        const s = ctx.engine.sumTotals(res, names, sp);
+        const paper = sp === 'paper';
+        sameRows.push([layerName(names[0]), names.length, paper ? 'Paper (mm)' : 'Model', s.objects, paper || !k ? '' : s.length * k, s.length, s.outlineN, paper || !k ? '' : s.outlineArea * k * k, s.outlineArea, s.hatchN, paper || !k ? '' : s.hatchArea * k * k, s.hatchArea, s.noArea, s.partial, names.join(', ')]);
+      }
+    }
+    const sheets = [{ name: 'By layer', rows }, ...(sameRows.length > 1 ? [{ name: 'Same name added up', rows: sameRows }] : []), { name: 'By kind', rows: kinds }];
     const base = String(ctx.doc.name || 'drawing').replace(/\.(dwg|dxf)$/i, '').replace(/[^\p{L}\p{N} ._-]+/gu, '_').slice(0, 80) + '_quantities_' + (t.scope === 'all' ? 'whole-drawing' : model ? 'model' : sheetName(ctx, ctx.sheetIdx).replace(/[^\p{L}\p{N}._-]+/gu, '_'));
     try {
       const X = await import('./xlsx.js');
-      if (kind === 'csv') { saveBlob(new Blob([X.makeCsv([...rows, [], ...kinds])], { type: 'text/csv;charset=utf-8' }), base + '.csv'); ctx.ui.toast('Downloaded ' + base + '.csv. Look in your Downloads folder.', false, 'ok'); }
-      else { saveBlob(new Blob([X.makeXlsx([{ name: 'By layer', rows }, { name: 'By kind', rows: kinds }])], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), base + '.xlsx'); ctx.ui.toast('Downloaded ' + base + '.xlsx. Look in your Downloads folder.', false, 'ok'); }
+      if (kind === 'csv') { saveBlob(new Blob([X.makeCsv(sheets.flatMap((sh, i) => (i ? [[], ...sh.rows] : sh.rows)))], { type: 'text/csv;charset=utf-8' }), base + '.csv'); ctx.ui.toast('Downloaded ' + base + '.csv. Look in your Downloads folder.', false, 'ok'); }
+      else { saveBlob(new Blob([X.makeXlsx(sheets)], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), base + '.xlsx'); ctx.ui.toast('Downloaded ' + base + '.xlsx. Look in your Downloads folder.', false, 'ok'); }
     } catch (err) { console.error(err); ctx.ui.toast('The table could not be saved. ' + (err && err.message ? err.message : ''), true); }
   };
   box.querySelector('.tq-xlsx').onclick = () => exportIt('xlsx');

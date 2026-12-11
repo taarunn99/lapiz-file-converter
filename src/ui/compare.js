@@ -342,7 +342,8 @@ function startCompare(api, job) {
       return;
     }
     if (tok !== runTok || crec.closed) return;
-    console.info('compared', j.recA.name, 'and', j.recB.name, Math.round(performance.now() - t0) + ' ms', res.counts);
+    // for whoever reads the browser console while testing (not an error): what was compared and how long it took
+    console.debug(`Compared ${j.recA.name} and ${j.recB.name} in ${Math.round(performance.now() - t0)} ms: ${res.counts.changes} changes in ${res.counts.areas} areas, ${res.counts.layers} layer changes`);
     crec.res = res;
     crec.current = 0;
     showResult();
@@ -367,7 +368,7 @@ function startCompare(api, job) {
     ul.innerHTML = '';
     for (const l of r.layerChanges) {
       const li = document.createElement('li');
-      li.textContent = 'Layer ' + l.layer + ': ' + l.what + ' ' + l.from + ' is now ' + l.to + ' (' + l.objects + (l.objects === 1 ? ' object' : ' objects') + ' on it).';
+      li.textContent = 'Layer ' + l.layer + ': ' + (l.text || l.from + ' is now ' + l.to) + ' (' + l.objects + (l.objects === 1 ? ' object' : ' objects') + ' on it).';
       ul.appendChild(li);
     }
     let how = 'Objects count as the same when every point matches within ' + r.tolerance.text + ' (one ten-millionth of the size of the drawings), with the same layer, colour, line type, line weight and text. AutoCAD object numbers (handles) are not used.';

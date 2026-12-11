@@ -47,6 +47,25 @@
 .bk-why { font-size: 11.5px; color: var(--gold-ink); overflow-wrap: anywhere; }
 .bk-why mark { background: #f6dc8c; color: var(--ink); border-radius: 3px; padding: 0 1px; }
 .bk-big { width: 140px; height: 140px; border: 1px solid var(--line); border-radius: 10px; background: #fff; align-self: flex-start; }
+/* what a search found, added up; symbols far outside the plan */
+.bk-total { display: flex; flex-direction: column; gap: 6px; }
+.bk-total[hidden] { display: none; }
+.bk-total p { font-size: 13px; line-height: 1.45; color: var(--ink); overflow-wrap: anywhere; margin: 0; }
+.bk-total-h { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; padding: 6px 10px; background: var(--blue-50); border: 1px solid var(--blue-100); border-radius: 12px; }
+.bk-total-l { font-weight: 600; color: var(--ink-2); }
+.bk-total-n { font-family: var(--display); font-size: 22px; font-weight: 700; color: var(--blue); font-variant-numeric: tabular-nums; }
+.bk-total-k { font-size: 12.5px; color: var(--ink-2); min-width: 0; }
+.bk-total .bk-total-far { display: flex; gap: 6px; align-items: flex-start; color: var(--gold-ink); background: var(--gold-50); border: 1px solid var(--gold-100); border-radius: 10px; padding: 6px 8px; }
+.bk-total-far .ico { flex: none; width: 16px; height: 16px; margin-top: 2px; }
+.bk-total-far span { min-width: 0; }
+.bk-total .bk-total-tag { font-size: 12px; color: var(--ink-2); }
+.bk-more-d { font-size: 12.5px; color: var(--ink-2); }
+.bk-more-d summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; color: var(--blue); font-weight: 500; list-style-position: inside; overflow-wrap: anywhere; }
+.bk-more-d summary::-webkit-details-marker { margin-right: 6px; }
+.bk-more-d p { font-size: 12.5px; color: var(--ink-2); line-height: 1.45; margin: 0 0 4px; }
+.bk-far { display: flex; gap: 4px; align-items: flex-start; font-size: 11.5px; line-height: 1.35; color: var(--gold-ink); overflow-wrap: anywhere; }
+.bk-head .bk-far .ico { width: 14px; height: 14px; flex: none; margin-top: 1px; color: inherit; }
+.bk-far-d { color: var(--gold-ink); }
 
 /* ---------- find ---------- */
 .fd-sub { font-size: 11.5px; font-weight: 600; color: var(--ink-2); padding: 8px 8px 4px; border-top: 1px dashed var(--line-2) !important; }

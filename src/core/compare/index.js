@@ -584,9 +584,20 @@ function compareLayers(dA, dB, placeA, placeB) {
     if (!!LA.frozen !== !!LB.frozen) diffs.push({ what: 'frozen', from: LA.frozen ? 'frozen' : 'not frozen', to: LB.frozen ? 'frozen' : 'not frozen' });
     const pa = LA.plotFlag === 0 || LA.plotFlag === false, pb = LB.plotFlag === 0 || LB.plotFlag === false;
     if (pa !== pb) diffs.push({ what: 'printed', from: pa ? 'not printed' : 'printed', to: pb ? 'not printed' : 'printed' });
-    for (const d of diffs) out.push({ layer: nameB, ...d, objects: used.get(k) });
+    for (const d of diffs) out.push({ layer: nameB, ...d, text: layerChangeText(d), objects: used.get(k) });
   }
   return out.sort((x, y) => x.layer.localeCompare(y.layer));
+}
+// A layer change in plain words, each word once: "colour 253 is now light grey (9)", "no longer frozen".
+export function layerChangeText(d) {
+  const named = (v) => /^colour |^RGB /.test(v) ? v.replace(/^RGB /, 'colour RGB ') : 'colour ' + v;
+  if (d.what === 'colour') return named(d.from) + ' is now ' + d.to;
+  if (d.what === 'linetype') return 'line type ' + d.from + ' is now ' + d.to;
+  if (d.what === 'lineweight') return (d.from === 'default' ? 'the default line weight' : 'line weight ' + d.from) + ' is now ' + (d.to === 'default' ? 'the default' : d.to);
+  if (d.what === 'shown') return 'now switched ' + d.to;
+  if (d.what === 'frozen') return d.to === 'frozen' ? 'now frozen' : 'no longer frozen';
+  if (d.what === 'printed') return d.to === 'printed' ? 'now printed' : 'now set not to print';
+  return d.from + ' is now ' + d.to;
 }
 
 // ---------- what to draw ----------

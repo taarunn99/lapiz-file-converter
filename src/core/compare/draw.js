@@ -252,7 +252,7 @@ export function listLines(res) {
   }
   if (res.layerChanges.length) {
     out.push({ text: 'Layer changes', bold: true });
-    for (const l of res.layerChanges) out.push({ text: 'Layer ' + l.layer + ': ' + l.what + ' ' + l.from + ' is now ' + l.to + ' (' + l.objects + (l.objects === 1 ? ' object' : ' objects') + ' on it)' });
+    for (const l of res.layerChanges) out.push({ text: 'Layer ' + l.layer + ': ' + (l.text || l.from + ' is now ' + l.to) + ' (' + l.objects + (l.objects === 1 ? ' object' : ' objects') + ' on it)' });
   }
   return out;
 }

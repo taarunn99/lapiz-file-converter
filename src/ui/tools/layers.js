@@ -141,7 +141,7 @@ function withViews(box, ctx, layersPanel) {
     box.querySelectorAll('.ly-views button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.v === (s.view || 'list'))));
     body.innerHTML = '';
     if (s.view === 'qty') {
-      const v = totalsView(body, ctx, { layers: () => layers(ctx), isVisible: (L) => isVisible(ctx, L), query: () => s.q || '', setQuery: (q) => { s.q = q; }, version: () => layersVersion(ctx) });
+      const v = totalsView(body, ctx, { layers: () => layers(ctx), isVisible: (L) => isVisible(ctx, L), query: () => s.q || '', setQuery: (q) => { s.q = q; }, version: () => layersVersion(ctx), group: groupLayers });
       s.refresh = v.refresh;
       clean = () => { v.cleanup(); if (s.refresh === v.refresh) s.refresh = null; };
     } else { const c = layersPanel(body); clean = typeof c === 'function' ? c : null; }
