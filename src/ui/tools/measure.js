@@ -238,17 +238,25 @@ function viewNote(s, p) {
   if (p.space === 'sheet') return 'Measured on the paper in paper millimetres.';
   if (p.space === 'paper') return 'Measured on the paper (the layout sheet), in paper millimetres.';
   const vp = viewportOf(s, p.viewportId);
-  if (vp) return 'Measured in the model through a viewport' + (vp.scaleText ? ' at ' + vp.scaleText : '') + ', in real drawing units.';
+  if (vp) return 'Measured in the drawing through a view (viewport)' + (vp.scaleText ? ' at ' + vp.scaleText : '') + ', so this is the real size.';
   return null;
 }
 function plainViewWarning(space) {
   return space === 'paper'
-    ? 'These points are in different viewports, so this is measured on the paper in paper millimetres, as AutoCAD does. For real sizes, measure inside one viewport.'
-    : 'These points are in different viewports or spaces, which can have different scales. Measure inside one viewport.';
+    ? 'These points are in different views (viewports) of the drawing, so this is measured on the paper in paper millimetres, as AutoCAD does. For real sizes, measure inside one view.'
+    : 'These points are in different views of the drawing, which can have different scales. Measure inside one view.';
 }
 function unitsLine(u) {
   if (u.known) return null;
   return 'This drawing does not say its units, so values are in drawing units only.';
+}
+// Measured on the paper (a layout sheet): millimetres of paper, never shown as metres of the site.
+const onPaper = (space) => space === 'paper' || space === 'sheet';
+const PAPER_SUB = 'On the paper, not a real size';
+function paperWhy(pts) {
+  return (pts || []).some(p => p && p.space === 'model')
+    ? 'Not a real size: the points are in different views of the drawing, so this is the distance on the sheet of paper. Measure inside one view for real sizes.'
+    : 'Not a real size: this was measured on the sheet of paper, outside the views of the drawing.';
 }
 
 async function readLength(s, live) {
@@ -265,8 +273,9 @@ async function readLength(s, live) {
   const mixed = pts.some(p => !sameView(p, pts[0]));
   const warning = segs.map(g => g.warning).find(Boolean) || (mixed ? plainViewWarning(space) : null);
   const lines = [];
+  const paper = onPaper(space);
   if (lp.mm && u.name !== 'mm') lines.push(['Millimetres', lp.mm]);
-  const inM = (v) => (u.toMeters ? C.fmt(v * u.toMeters, 2) + ' m' : C.fmt(v, luprec(s)));
+  const inM = (v) => (paper ? C.fmt(v, luprec(s)) + ' mm' : u.toMeters ? C.fmt(v * u.toMeters, 2) + ' m' : C.fmt(v, luprec(s)));
   if (pts.length === 2) {
     const g = segs[0];
     if (Number.isFinite(g.dx)) lines.push(['Across (X)', inM(Math.abs(g.dx))]);
@@ -276,14 +285,14 @@ async function readLength(s, live) {
   } else {
     lines.push(['Parts', String(segs.length)]);
     const last = C.lengthParts(segs[segs.length - 1].value, u, luprec(s));
-    lines.push(['Last part', last.m || last.drawing]);
+    lines.push(['Last part', paper ? last.drawing : last.m || last.drawing]);
   }
   const acc = warning ? { exact: false, text: 'See the warning below.' } : accuracyText(pts, engineExact, pts.length === 2 ? 'Both ends' : 'Every point');
   return {
-    kind: s.lengthKind === 'chain' ? 'Running total length' : 'Length',
-    big: lp.m || lp.drawing, sub: lp.m ? lp.drawing + (space === 'paper' || space === 'sheet' ? ' on the paper' : ' in the drawing') : null, lines, acc, warning, note: viewNote(s, { ...pts[0], space }) || unitsLine(u),
-    qty: lp.valueM, unit: 'm', value: total, valueUnits: u.name, exact: acc.exact && !warning,
-    baseM: lp.valueM, baseWord: 'length', pts, segValues: segs.map(g => g.value), units: u,
+    kind: (s.lengthKind === 'chain' ? 'Running total length' : 'Length') + (paper ? ' on the paper' : ''),
+    big: paper ? lp.drawing : lp.m || lp.drawing, sub: paper ? PAPER_SUB : lp.m ? lp.drawing + ' in the drawing' : null, lines, acc, warning, note: paper ? paperWhy(pts) : viewNote(s, { ...pts[0], space }) || unitsLine(u),
+    qty: paper ? NaN : lp.valueM, unit: 'm', value: total, valueUnits: u.name, exact: acc.exact && !warning,
+    baseM: paper ? NaN : lp.valueM, baseWord: 'length', pts, segValues: segs.map(g => g.value), units: u, paper,
     complete: !live && (s.lengthKind === 'one' ? s.pts.length === 2 : !!s.finished),
   };
 }
@@ -319,15 +328,17 @@ async function readArea(s, live) {
     if (p.sign > 0) addPerM += p.perimeter * k;
   }
   const dec = luprec(s);
-  const big = known ? C.fmt(netM2, 2) + ' m²' : C.fmt(netDraw, dec) + ' sq units';
-  const paperArea = all.some(p => p.units.source === 'paper');
-  const sub = known && sameU ? C.areaParts(netDraw, u0, dec).drawing + (paperArea ? ' on the paper' : ' in the drawing') : null;
+  // on the paper: paper mm2 only, never m2 of the site; paper and drawing parts cannot be added up
+  const paperN = all.filter(p => p.units.source === 'paper').length, paper = paperN === all.length, mixedPaper = paperN > 0 && !paper;
+  if (paper || mixedPaper) known = false;
+  const big = mixedPaper ? 'Cannot add these' : paper ? C.areaParts(netDraw, u0, dec).drawing : known ? C.fmt(netM2, 2) + ' m²' : C.fmt(netDraw, dec) + ' sq units';
+  const sub = paper ? PAPER_SUB : known && sameU ? C.areaParts(netDraw, u0, dec).drawing + ' in the drawing' : null;
   const lines = [];
   const perimDraw = all.filter(p => p.sign > 0).reduce((a, p) => a + p.perimeter, 0);
   if (known) lines.push([all.length > 1 ? 'Edge length of added areas' : 'Perimeter', C.fmt(addPerM, 2) + ' m']);
-  else lines.push(['Perimeter', C.fmt(perimDraw, dec) + ' units']);
+  else if (!mixedPaper) lines.push([all.length > 1 ? 'Edge length of added areas' : 'Perimeter', C.fmt(perimDraw, dec) + (paper ? ' mm' : ' units')]);
   const exact = all.every(p => p.exact);
-  const warning = all.map(p => p.warning).find(Boolean) || null;
+  const warning = all.map(p => p.warning).find(Boolean) || (mixedPaper ? 'Some parts were measured on the paper and some in the drawing, so they cannot be added up. Undo the part on the paper, or measure every part inside the same view.' : null);
   const cornerPts = withMids(all.flatMap(p => p.pts || []));
   let acc;
   if (warning) acc = { exact: false, text: 'See the warning below.' };
@@ -336,10 +347,10 @@ async function readArea(s, live) {
   else acc = { exact: false, text: 'The drawing only gives this approximately (for example a curve stored as an approximation).' };
   const curveNote = all.some(p => p.curvesByTool) ? 'Curved sides are added with exact arc formulas.' : null;
   return {
-    kind: all.length > 1 ? 'Area, total' : s.areaSign < 0 && cur ? 'Area to take away' : 'Area',
-    big, sub, lines, acc, warning, note: [viewNote(s, all[0].pts ? all[0].pts[0] : all[0].ref), curveNote, known ? null : unitsLine(u0)].filter(Boolean).join(' ') || null,
-    qty: known ? netM2 : NaN, unit: 'm2', value: sameU ? netDraw : NaN, valueUnits: u0.name + '2', exact: exact && !warning,
-    baseM: known ? addPerM : NaN, baseWord: 'perimeter', parts: all,
+    kind: (all.length > 1 ? 'Area, total' : s.areaSign < 0 && cur ? 'Area to take away' : 'Area') + (paper ? ' on the paper' : ''),
+    big, sub, lines, acc, warning, note: paper ? paperWhy(all.flatMap(p => p.pts || [p.ref])) : [viewNote(s, all[0].pts ? all[0].pts[0] : all[0].ref), curveNote, known || mixedPaper ? null : unitsLine(u0)].filter(Boolean).join(' ') || null,
+    qty: known ? netM2 : NaN, unit: 'm2', value: sameU && !mixedPaper ? netDraw : NaN, valueUnits: u0.name + '2', exact: exact && !warning,
+    baseM: known ? addPerM : NaN, baseWord: 'perimeter', parts: all, paper,
     complete: !live && parts.length > 0 && !cur,
   };
 }
@@ -349,9 +360,12 @@ const CROSSING = { kind: 'Area', big: 'No area', lines: [], acc: { exact: false,
 function crosses(pts) { return C.selfIntersects(sheetOutline(pts, true).map(p => [p[0], p[1]])); }
 function hoverAreaReading(s) {
   const h = s.hoverArea, u = h.units, k = u.toMeters || 0;
-  return { kind: 'Area under the pointer', big: u.known ? C.fmt(h.res.area * k * k, 2) + ' m²' : C.fmt(h.res.area, luprec(s)) + ' sq units',
-    lines: [['Perimeter', u.known ? C.fmt(h.res.perimeter * k, 2) + ' m' : C.fmt(h.res.perimeter, luprec(s)) + ' units']],
-    acc: { exact: h.res.exact !== false, text: verb() + ' to use this area.' }, preview: true, qty: NaN, unit: 'm2' };
+  // an outline that crosses or touches itself has no area (AutoCAD shows none): never show it as 0.00
+  if (h.res.area == null || h.res.noArea || !Number.isFinite(h.res.area)) return { kind: 'Area under the pointer', big: 'No area', lines: [], acc: { exact: false, text: h.res.note || 'No area: the outline crosses or touches itself.' }, preview: true, qty: NaN, unit: 'm2' };
+  const paper = u.source === 'paper', dec = luprec(s);
+  return { kind: 'Area under the pointer' + (paper ? ', on the paper' : ''), big: paper ? C.fmt(h.res.area, dec) + ' mm²' : u.known ? C.fmt(h.res.area * k * k, 2) + ' m²' : C.fmt(h.res.area, dec) + ' sq units',
+    lines: [['Perimeter', paper ? C.fmt(h.res.perimeter, dec) + ' mm' : u.known ? C.fmt(h.res.perimeter * k, 2) + ' m' : C.fmt(h.res.perimeter, dec) + ' units']],
+    acc: { exact: h.res.exact !== false, text: verb() + ' to use this area.' + (paper ? ' ' + PAPER_SUB + '.' : '') }, preview: true, qty: NaN, unit: 'm2' };
 }
 
 function readAngle(s) {
@@ -387,9 +401,10 @@ function readRadius(s) {
   const p = s.pick;
   if (!p) return null;
   const g = p.info.geom || {};
-  const u = unitsOf(s, p.info.space || p.space);
+  const space = p.info.space || p.space, paper = onPaper(space);
+  const u = unitsOf(s, space);
   const dec = luprec(s);
-  const L = (v) => { const lp = C.lengthParts(v, u, dec); return lp.m ? lp.m + (u.name !== 'm' ? '  (' + lp.drawing + ')' : '') : lp.drawing; };
+  const L = (v) => { const lp = C.lengthParts(v, u, dec); return lp.m && !paper ? lp.m + (u.name !== 'm' ? '  (' + lp.drawing + ')' : '') : lp.drawing; };
   const lines = [];
   if (Number.isFinite(g.diameter) || Number.isFinite(g.radius)) lines.push(['Diameter', L(Number.isFinite(g.diameter) ? g.diameter : 2 * g.radius)]);
   const isArc = Number.isFinite(g.totalAngleDeg) && Math.abs(g.totalAngleDeg) < 359.999999;
@@ -397,10 +412,12 @@ function readRadius(s) {
   if (isArc) lines.push(['Arc angle', C.fmt(g.totalAngleDeg, 2) + '°']);
   const lp = C.lengthParts(g.radius, u, dec);
   const exact = p.info.exact !== false;
-  return { kind: isArc ? 'Radius of the arc' : 'Radius of the circle', big: 'R ' + (lp.m || lp.drawing), lines,
+  // the radius in the drawing's own units too (AutoCAD shows it with LUPREC decimals): 0.06 m alone hides 56.25 mm
+  return { kind: (isArc ? 'Radius of the arc' : 'Radius of the circle') + (paper ? ' on the paper' : ''), big: 'R ' + (paper ? lp.drawing : lp.m || lp.drawing),
+    sub: paper ? PAPER_SUB : lp.m && u.name !== 'm' ? 'R ' + lp.drawing + ' in the drawing' : null, lines,
     acc: { exact, text: exact ? 'Taken from the ' + (isArc ? 'arc' : 'circle') + ' in the drawing.' : (p.info.note || 'This value is approximate.') },
-    note: viewNote(s, p) || unitsLine(u),
-    qty: Number.isFinite(g.length) && u.toMeters ? g.length * u.toMeters : NaN, unit: 'm', value: g.length, valueUnits: u.name, exact,
+    note: paper ? paperWhy([p]) : viewNote(s, p) || unitsLine(u),
+    qty: Number.isFinite(g.length) && u.toMeters && !paper ? g.length * u.toMeters : NaN, unit: 'm', value: g.length, valueUnits: u.name, exact, paper,
     saveLabel: isArc ? 'arc length' : 'edge length', complete: true };
 }
 function readCount(s) {
@@ -921,7 +938,7 @@ function renderReadout(s) {
   if (r.sub) h += `<div class="ms-sub">${esc(r.sub)}</div>`;
   if (r.lines && r.lines.length) h += `<dl class="ms-lines">${r.lines.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl>`;
   if (r.parts && r.parts.length > 1) {
-    h += `<ul class="ms-parts">${r.parts.map((p, i) => { const k = p.units.toMeters || 0; const v = p.units.known ? C.fmt(p.area * k * k, 2) + ' m²' : C.fmt(p.area, luprec(s)); return `<li class="${p.sign < 0 ? 'cut' : ''}"><span>${p.sign < 0 ? 'Taken away' : 'Added'}${p.current ? ' (being drawn)' : ''}</span><span>${p.sign < 0 ? '-' : '+'}${esc(v)}</span></li>`; }).join('')}</ul>`;
+    h += `<ul class="ms-parts">${r.parts.map((p, i) => { const k = p.units.toMeters || 0; const v = p.units.source === 'paper' ? C.fmt(p.area, luprec(s)) + ' mm²' : p.units.known ? C.fmt(p.area * k * k, 2) + ' m²' : C.fmt(p.area, luprec(s)); return `<li class="${p.sign < 0 ? 'cut' : ''}"><span>${p.sign < 0 ? 'Taken away' : 'Added'}${p.current ? ' (being drawn)' : ''}</span><span>${p.sign < 0 ? '-' : '+'}${esc(v)}</span></li>`; }).join('')}</ul>`;
   }
   if (r.acc && r.acc.text && (!r.acc.exact || r.preview)) h += `<div class="ms-acc ${r.acc.exact ? 'exact' : 'approx'}"><span class="dot"></span><span>${esc(r.acc.text)}</span></div>`;
   else if (r.acc && r.acc.exact && r.acc.text) h += `<p class="ms-why">${esc(r.acc.text)}</p>`;
@@ -1162,7 +1179,7 @@ function drawOverlay(g, ctx) {
         const a = V.sheetToScreen(s.pts[i].xmm, s.pts[i].ymm), b = V.sheetToScreen(s.pts[i + 1].xmm, s.pts[i + 1].ymm);
         if (Math.hypot(b.x - a.x, b.y - a.y) < 70) continue;
         const lp = C.lengthParts(s.result.segValues[i], s.result.units, luprec(s));
-        O.pill(g, (a.x + b.x) / 2, (a.y + b.y) / 2, lp.m || lp.drawing, { bg: col, small: true });
+        O.pill(g, (a.x + b.x) / 2, (a.y + b.y) / 2, s.result.paper ? lp.drawing : lp.m || lp.drawing, { bg: col, small: true });
       }
     }
   }
