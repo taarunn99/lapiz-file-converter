@@ -53,18 +53,21 @@ const fmtDate = (t) => new Date(t).toLocaleString(undefined, { dateStyle: 'mediu
 function safeName(s) {
   return String(s).replace(/\.(dwg|dxf)$/i, '').replace(/[^\p{L}\p{N} ._-]+/gu, '_').replace(/\s+/g, ' ').trim().slice(0, 120) || 'drawing';
 }
+// A file that this phone or tablet can hand to its share menu (WhatsApp, email, Save to Files), or null where the
+// browser cannot share files (most computers, older phones): those download it as before.
+function shareableFile(blob, name, type) {
+  try {
+    if (!matchMedia('(pointer: coarse)').matches || !navigator.canShare || typeof File !== 'function') return null;
+    const f = new File([blob], name, { type: type || blob.type || 'application/octet-stream' });
+    return navigator.canShare({ files: [f] }) ? f : null;
+  } catch (e) { return null; }
+}
 // Hand a finished file to the user. Phones and tablets that can share files get a choice: share it (WhatsApp,
 // email, Save to Files) or download it. A fresh tap is needed for both on iPhone, which is why they are buttons.
-// Computers download straight away, as before.
+// Computers download straight away, as before. The bytes are handed over as they were made, in both cases.
 function deliver(data, name, type, note = '') {
   const blob = data instanceof Blob ? data : new Blob([data], { type });
-  let file = null;
-  try {
-    if (matchMedia('(pointer: coarse)').matches && navigator.canShare && typeof File === 'function') {
-      const f = new File([blob], name, { type });
-      if (navigator.canShare({ files: [f] })) file = f;
-    }
-  } catch (e) { file = null; }
+  const file = shareableFile(blob, name, type);
   if (!file) {
     download(blob, name, type);
     toast('Downloaded ' + name + '. Look in your Downloads folder.' + note, false, 'ok');
@@ -72,6 +75,9 @@ function deliver(data, name, type, note = '') {
   }
   readySheet(file, blob, note);
 }
+// what the ready sheet calls the file, and its icon
+const FILE_KINDS = [[/\.pdf$/i, 'PDF', 'pdf'], [/\.png$/i, 'picture', 'image'], [/\.xlsx$/i, 'Excel file', 'pdf'], [/\.csv$/i, 'CSV file', 'pdf'],
+  [/\.glb$/i, '3D file', 'cube'], [/\.json$/i, 'markups file', 'pdf']];
 let sheetOpen = null;
 function readySheet(file, blob, note) {
   if (sheetOpen) sheetOpen.close();
@@ -79,8 +85,9 @@ function readySheet(file, blob, note) {
   back.className = 'sheet-back';
   const dlg = document.createElement('div');
   dlg.className = 'ready-sheet'; dlg.setAttribute('role', 'dialog'); dlg.setAttribute('aria-modal', 'true'); dlg.setAttribute('aria-labelledby', 'readyTitle');
-  const what = /\.pdf$/i.test(file.name) ? 'PDF' : /\.png$/i.test(file.name) ? 'picture' : '3D file';
-  dlg.innerHTML = `<div class="rs-head"><span class="dl-ico">${icon(what === 'picture' ? 'image' : what === 'PDF' ? 'pdf' : 'cube')}</span>
+  const kind = FILE_KINDS.find(k => k[0].test(file.name)) || [null, 'file', 'pdf'];
+  const what = kind[1];
+  dlg.innerHTML = `<div class="rs-head"><span class="dl-ico">${icon(kind[2])}</span>
     <div class="rs-title"><p id="readyTitle"></p><p class="rs-file"></p></div>
     <button class="btn ghost icon rs-x" type="button" aria-label="Close">${icon('x')}</button></div>
     <p class="rs-help"></p>
@@ -112,11 +119,43 @@ function download(data, name, type) {
   const blob = data instanceof Blob ? data : new Blob([data], { type });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
-  a.href = url; a.download = name;
+  a.href = url; a.download = name; a.dataset.lfcDirect = '1';
   document.body.appendChild(a); a.click(); a.remove();
   // iPhone and iPad Safari fetch the file only after the user taps Download in its prompt: keep the link for 5 minutes
   setTimeout(() => URL.revokeObjectURL(url), 5 * 60 * 1000);
 }
+
+// Files the tools make themselves (takeoff Excel and CSV, symbol and schedule lists) are saved with a download link.
+// On phones and tablets that can share files, that link is caught and the same choice is offered: Share or save,
+// or Download. The file is the one the tool made (its Blob, untouched). Computers, and phones that cannot share
+// files, download as before. A link clicked from a Share or Download button of such a choice is left alone.
+const madeBlobs = new Map(); // object URL -> WeakRef(Blob), until the URL is revoked
+if (typeof WeakRef === 'function') {
+  const make = URL.createObjectURL, revoke = URL.revokeObjectURL;
+  URL.createObjectURL = function (o) {
+    const u = make.call(URL, o);
+    if (o instanceof Blob) {
+      if (madeBlobs.size > 64) for (const [k, r] of madeBlobs) if (!r.deref()) madeBlobs.delete(k);
+      madeBlobs.set(u, new WeakRef(o));
+    }
+    return u;
+  };
+  URL.revokeObjectURL = function (u) { madeBlobs.delete(u); return revoke.call(URL, u); };
+}
+let pressed = null; // what the person clicked; a link a tool clicks while handling that click belongs to it
+window.addEventListener('click', (e) => {
+  const t = e.target;
+  const a = t && t.closest ? t.closest('a[download]') : null;
+  if (!a) { pressed = t; setTimeout(() => { if (pressed === t) pressed = null; }, 0); return; }
+  if (a.dataset.lfcDirect || !/^blob:/.test(a.href)) return;
+  if (pressed && pressed.closest && pressed.closest('.mk-ready, .ready-sheet')) return;
+  const ref = madeBlobs.get(a.href), blob = ref && ref.deref();
+  if (!blob) return;
+  const file = shareableFile(blob, a.download || 'file', blob.type);
+  if (!file) return;
+  e.preventDefault(); e.stopPropagation();
+  readySheet(file, blob, '');
+}, true);
 const isCad = (name) => /\.(dwg|dxf)$/i.test(name);
 // A drawing whose name lost its .dwg or .dxf ending (some phone apps do that): recognised by its first bytes.
 async function sniffCad(f) {
@@ -241,7 +280,27 @@ function activate(rec) {
   docPanel.innerHTML = '';
   docPanel.appendChild(rec.el);
   if (rec.viewer) requestAnimationFrame(() => rec.viewer.resize());
+  requestAnimationFrame(() => showInStrip(docTabs, rec.tab));
 }
+
+// A tab strip that scrolls sideways (open files, sheets): the chosen tab is scrolled into view, and the strip
+// shows a soft edge where more tabs are hidden.
+function showInStrip(strip, a) {
+  if (!strip || !a || !a.isConnected) return;
+  if (strip.scrollWidth > strip.clientWidth + 1) {
+    const l = a.offsetLeft - strip.offsetLeft, r = l + a.offsetWidth;
+    if (l < strip.scrollLeft + 8) strip.scrollTo({ left: Math.max(0, l - 24), behavior: 'smooth' });
+    else if (r > strip.scrollLeft + strip.clientWidth - 8) strip.scrollTo({ left: r - strip.clientWidth + 24, behavior: 'smooth' });
+  }
+  stripEdges(strip);
+}
+function stripEdges(strip) {
+  const over = strip.scrollWidth > strip.clientWidth + 1;
+  strip.classList.toggle('more-l', over && strip.scrollLeft > 4);
+  strip.classList.toggle('more-r', over && strip.scrollLeft + strip.clientWidth < strip.scrollWidth - 4);
+}
+docTabs.addEventListener('scroll', () => stripEdges(docTabs), { passive: true });
+window.addEventListener('resize', () => { if (active && active.tab) showInStrip(docTabs, active.tab); });
 
 function closeDoc(rec) {
   const i = docs.indexOf(rec);
@@ -255,6 +314,7 @@ function closeDoc(rec) {
   if (rec.v3d) rec.v3d.dispose();
   rec.tab.remove();
   docs.splice(i, 1);
+  stripEdges(docTabs);
   if (active === rec) {
     if (docs.length) activate(docs[Math.min(i, docs.length - 1)]);
     else { docPanel.innerHTML = ''; docsEl.classList.add('hidden'); drop.classList.remove('compact'); active = null; }
@@ -306,6 +366,8 @@ async function load(rec) {
   if (rec.el.isConnected) await Promise.race([ready, new Promise(res => setTimeout(res, 20000))]);
   rec.onFirstFrame = null;
   const score = ld.score;
+  // phones and tablets: the drawing and its tool bar fill the screen as the loader lifts
+  if (rec === active && autoReveal()) revealViewer(rec);
   ld.finish();
   const gone = () => { if (rec.loader === ld) { ld.destroy(); rec.loader = null; } status.classList.add('hidden'); status.classList.remove('overlay', 'done'); };
   if (!rec.el.isConnected || matchMedia('(prefers-reduced-motion: reduce)').matches) setTimeout(gone, rec.el.isConnected ? 160 : 0);
@@ -416,7 +478,7 @@ function setupViewer(rec) {
   // so they are usually ready before the sheet is first drawn (the first fit then leaves room for the tool bar)
   const startTools = (m) => {
     if (rec.closed || rec.tools) return null;
-    rec.tools = m.createToolHost({ rec, engine, stage: $('.stage', el), canvas, viewer: rec.viewer, toast, selectSheet: (i) => selectSheet(rec, i) });
+    rec.tools = m.createToolHost({ rec, engine, stage: $('.stage', el), canvas, viewer: rec.viewer, toast, deliver, selectSheet: (i) => selectSheet(rec, i) });
     if (rec.show3d) rec.tools.show(false); else rec.tools.setSheet(rec.sheetIdx);
     return rec.tools;
   };
@@ -443,6 +505,9 @@ function setupViewer(rec) {
   $('.fit', el).onclick = () => rec.show3d ? rec.v3d && rec.v3d.fit() : rec.viewer.fit();
   $('.fit2', el).onclick = () => $('.fit', el).onclick();
   $('.full', el).onclick = () => toggleFull(rec);
+  // phones and tablets: from the drawing to the downloads and back (the downloads are below the drawing there)
+  $('.stage-dl', el).onclick = () => goDownloads(rec);
+  $('.dl-back', el).onclick = () => revealViewer(rec, true);
   $('.zin', el).onclick = () => rec.viewer.zoomBy(1.25);
   $('.zout', el).onclick = () => rec.viewer.zoomBy(0.8);
   const cm = $('.colorMode', el), mp = $('.modelPaper', el);
@@ -490,7 +555,7 @@ function looksEmpty(doc) {
 
 // Nothing to download from a drawing with nothing in it (the files would be blank).
 function setDownloads(rec) {
-  rec.el.querySelectorAll('.downloads button, .downloads select').forEach(b => {
+  rec.el.querySelectorAll('.downloads button:not(.dl-back), .downloads select').forEach(b => {
     b.disabled = !!rec.empty;
     if (rec.empty) b.title = 'Nothing to download: nothing could be read from this drawing.'; else if (b.title.startsWith('Nothing to download')) b.removeAttribute('title');
   });
@@ -573,6 +638,46 @@ function showActiveTab(el) {
   if (l < strip.scrollLeft + 8) strip.scrollTo({ left: Math.max(0, l - 24), behavior: 'smooth' });
   else if (r > strip.scrollLeft + strip.clientWidth - 8) strip.scrollTo({ left: r - strip.clientWidth + 24, behavior: 'smooth' });
 }
+
+// ---------- phones and tablets: the drawing first, the downloads one tap away ----------
+// Where the downloads sit below the drawing (narrow screens), a drawing that has just opened is scrolled so that
+// its sheet tabs, the drawing and the tool bar fill the screen (the sheet area is sized to the screen in
+// styles.css). The Download button on the drawing goes down to the downloads; Back to the drawing comes back.
+const autoReveal = () => matchMedia('(max-width: 1100px)').matches;
+function revealViewer(rec, smooth = false) {
+  if (!rec || !rec.el.isConnected || fullRec) return;
+  const tabs = $('.sheet-tabs', rec.el), stage = $('.stage', rec.el);
+  // a phone held sideways: the drawing alone fills the screen
+  const target = window.innerHeight < 560 || !tabs.offsetHeight ? stage : tabs;
+  const top = target.getBoundingClientRect().top + window.scrollY - 8;
+  window.scrollTo({ top: Math.max(0, Math.round(top)), behavior: smooth && !reducedMotion() ? 'smooth' : 'auto' });
+}
+const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+function goDownloads(rec) {
+  const go = (smooth) => {
+    const col = $('.dl-col', rec.el);
+    if (!col || !col.isConnected) return;
+    col.scrollIntoView({ block: 'start', behavior: smooth && !reducedMotion() ? 'smooth' : 'auto' });
+    const first = col.querySelector('button.dl:not(:disabled)');
+    if (first) first.focus({ preventScroll: true });
+  };
+  if (fullRec !== rec) { go(true); return; }
+  exitFull();
+  // leaving full screen finishes after the browser's own event (or the history step, which also puts the page back
+  // where it was): then straight down to the downloads
+  const t0 = performance.now();
+  const wait = () => { if (!fullRec || performance.now() - t0 > 1500) setTimeout(() => go(false), 120); else requestAnimationFrame(wait); };
+  wait();
+}
+// Turning a phone or tablet: a drawing that filled the screen fills it again in the new direction.
+matchMedia('(orientation: landscape)').addEventListener('change', () => {
+  const rec = active;
+  if (!rec || !rec.viewer || fullRec || !autoReveal()) return;
+  const r = $('.stage', rec.el).getBoundingClientRect(), vh = window.innerHeight;
+  const before = Math.max(0, Math.min(r.bottom, vh) - Math.max(r.top, 0)) / Math.max(1, Math.min(r.height, vh));
+  if (before < 0.5) return; // the person was looking at something else
+  setTimeout(() => revealViewer(rec), 250);
+});
 
 // ---------- full screen ----------
 // The sheet fills the screen. Real full screen where the browser allows it (Android, computers, iPad);

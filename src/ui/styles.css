@@ -249,6 +249,10 @@ img { display: block; max-width: 100%; height: auto; }
 }
 .doc-tab .x .ico { width: 16px; height: 16px; }
 .doc-tab .x:hover { background: var(--rose-50); color: var(--rose-ink); }
+/* more tabs than fit: a soft edge on the side where tabs are hidden (main.js stripEdges) */
+.doc-tabs.more-r { -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent); mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent); }
+.doc-tabs.more-l { -webkit-mask-image: linear-gradient(to left, #000 calc(100% - 36px), transparent); mask-image: linear-gradient(to left, #000 calc(100% - 36px), transparent); }
+.doc-tabs.more-l.more-r { -webkit-mask-image: linear-gradient(to right, transparent, #000 36px, #000 calc(100% - 36px), transparent); mask-image: linear-gradient(to right, transparent, #000 36px, #000 calc(100% - 36px), transparent); }
 
 .panel { padding: var(--s5); }
 
@@ -472,6 +476,14 @@ select:disabled { opacity: .55; cursor: not-allowed; }
 .btn.ctl .ico { width: 20px; height: 20px; }
 .stage-ctl .fit2 { display: none; }
 .stage-sheet { display: none; }
+/* phones and tablets: Download on the sheet goes down to the downloads, Back to the drawing comes back up.
+   Wide screens have the downloads beside the drawing, so neither is shown there (except in full screen). */
+.stage-dl { display: none; position: absolute; z-index: 4; top: 10px; right: 10px; gap: 6px; font-weight: 600; color: var(--blue); }
+.dl-back { display: none; align-self: flex-start; margin-top: var(--s2); gap: 6px; }
+@media (max-width: 1100px) {
+  .stage-dl { display: inline-flex; }
+  .dl-back { display: inline-flex; }
+}
 
 /* full screen: real full screen where the browser allows it, otherwise the sheet covers the page */
 .stage:fullscreen { height: 100%; border: 0; border-radius: 0; }
@@ -490,6 +502,9 @@ html.lfc-full, html.lfc-full body { overflow: hidden; }
   border: 1px solid var(--line); border-radius: 999px; padding: 6px 14px;
 }
 .stage.is-full .stage-hint { left: calc(12px + env(safe-area-inset-left)); bottom: calc(14px + env(safe-area-inset-bottom)); }
+.stage.is-full .stage-dl { display: inline-flex; top: calc(12px + env(safe-area-inset-top)); right: calc(12px + env(safe-area-inset-right)); }
+.stage.is-full .stage-sheet { max-width: calc(100% - 190px); }
+.stage:has(.view3d:not(.hidden)) .stage-dl { display: none; }
 .stage-hint { transition: opacity .3s ease; }
 .stage.touched .stage-hint { opacity: 0; }
 
@@ -682,7 +697,7 @@ html.lfc-full, html.lfc-full body { overflow: hidden; }
   .steps li { flex-direction: row; gap: 12px; }
   .drop.compact .drop-sub-compact { display: none; }
   .panel { padding: var(--s4) var(--s3); }
-  .doc-tab { max-width: min(260px, 70vw); }
+  .doc-tab { max-width: min(210px, 52vw); }
   .sheet-tabs { flex-wrap: nowrap; overflow-x: auto; margin: 0 calc(-1 * var(--s3)); padding: 2px var(--s3) 4px; scrollbar-width: none; }
   .sheet-tabs::-webkit-scrollbar { display: none; }
   .step-hint { padding-left: 0; }
@@ -691,8 +706,9 @@ html.lfc-full, html.lfc-full body { overflow: hidden; }
   .settings-group .lbl { flex-direction: column; align-items: stretch; gap: 4px; }
   .settings-group .lbl .ico { display: none; }
   .settings-group select { width: 100%; }
-  /* the drawing gets most of the screen; the view settings move below it */
-  .stage { height: clamp(340px, calc(100vh - 210px), 720px); height: clamp(340px, calc(100svh - 210px), 720px); }
+  /* the drawing gets the screen: with the sheet tabs above it, it fills the screen once opened (main.js scrolls
+     there); the view settings move below it */
+  .stage { height: max(340px, calc(100vh - 78px)); height: max(340px, calc(100svh - 78px)); }
   .view-col > .toolbar { order: 3; }
   .toolbar .fit { display: none; } /* the Fit button sits on the sheet, within thumb reach */
   .view-col > .warnings { order: 4; }

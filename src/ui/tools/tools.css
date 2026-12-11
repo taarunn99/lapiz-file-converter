@@ -39,6 +39,8 @@
 .stage.has-tools.tools-short { --tb-btn: 44px; }
 .stage.has-tools.tools-short .tbar-btn .ico { width: 19px; height: 19px; }
 .stage.has-tools.tools-short .tbar-btn { font-size: 10.5px; gap: 1px; }
+/* a short drawing area (a small laptop window): the panel's one line description gives its room to the content */
+.stage.has-tools.tools-short:not(.tools-compact) .tpanel-hint { display: none; }
 
 /* one line telling what the active tool does */
 .tbar-hint {
@@ -63,7 +65,10 @@
 /* computers: an open panel sits beside the drawing, never over it. The drawing (and its overlay) is made narrower,
    so every point of the drawing that can be seen can be clicked. */
 .stage.has-tools.panel-open:not(.tools-compact):not(.tools-off) > .view2d,
-.stage.has-tools.panel-open:not(.tools-compact):not(.tools-off) > .tool-overlay { width: calc(100% - var(--tp-w) - 24px); }
+.stage.has-tools.panel-open:not(.tools-compact):not(.tools-off) > .tool-overlay,
+.stage.has-tools.panel-open:not(.tools-compact):not(.tools-off) > .print-overlay { width: calc(100% - var(--tp-w) - 24px); }
+/* the Download button on the sheet (phones and tablets) stays clear of the panel */
+.stage.has-tools.panel-open:not(.tools-compact) > .stage-dl { right: calc(var(--tp-w) + 24px); }
 
 /* ---------- tool panel ---------- */
 .tpanel {
@@ -95,6 +100,14 @@
 .stage.has-tools.tools-compact .tbar-btn .ico { width: 22px; height: 22px; }
 .stage.has-tools.tools-compact .tbar-btn span { overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
 .stage.has-tools.tools-compact .tbar-hint { left: 12px; right: 12px; top: 10px; max-width: calc(100% - 24px); }
+/* the tool hint and the one-time tip keep clear of the Download button at the top right of the sheet, where that
+   button is shown (styles.css: narrow screens, and full screen) */
+@media (max-width: 1100px) {
+  .stage.has-tools.tools-compact:not(.is-full) .tbar-hint, .stage.has-tools.tools-compact:not(.is-full) .tbar-tip { top: 64px; }
+  .stage.has-tools.tools-compact.tip-on:not(.is-full) .tbar-hint { top: 116px; }
+  .stage.has-tools:not(.tools-compact):not(.panel-open) .tbar-hint { right: 168px; max-width: calc(100% - var(--tb-rail) - 196px); }
+}
+.stage.is-full.has-tools:not(.tools-compact):not(.panel-open) .tbar-hint { right: 168px; max-width: calc(100% - var(--tb-rail) - 196px); }
 .stage.has-tools.tools-compact .tbar-widgets { left: 10px; bottom: calc(var(--tb-bottom) + var(--safe-b, 0px) + 10px); max-width: calc(100% - 140px); }
 .stage.has-tools.tools-compact .stage-ctl { bottom: calc(var(--tb-bottom) + var(--safe-b, 0px) + 10px); right: 10px; }
 .stage.has-tools.tools-compact .tpanel {
@@ -120,7 +133,7 @@
 .stage.has-tools.tools-compact .tpanel-x { width: 44px; height: 44px; }
 .stage.has-tools.tools-compact.panel-open .tbar-widgets, .stage.has-tools.tools-compact.panel-open .stage-ctl { visibility: hidden; }
 .stage.is-full.has-tools { --safe-b: env(safe-area-inset-bottom); }
-.stage.is-full.has-tools.tools-compact .tbar-hint { top: calc(54px + env(safe-area-inset-top)); }
+.stage.is-full.has-tools.tools-compact .tbar-hint { top: calc(68px + env(safe-area-inset-top)); }
 .stage.is-full.has-tools:not(.tools-compact) .tbar { top: calc(56px + env(safe-area-inset-top)); left: calc(12px + env(safe-area-inset-left)); }
 
 /* ---------- panel parts used by the tools ---------- */
@@ -336,10 +349,10 @@
 .tbar-tip p { margin: 0; padding: 8px 0; }
 .tbar-tip-x { width: 44px; height: 44px; flex: none; display: grid; place-items: center; border: 0; background: transparent; color: #fff; cursor: pointer; border-radius: 12px; }
 .tbar-tip-x .ico { width: 18px; height: 18px; }
-.stage.is-full.has-tools .tbar-tip { top: calc(54px + env(safe-area-inset-top)); }
+.stage.is-full.has-tools .tbar-tip { top: calc(68px + env(safe-area-inset-top)); }
 /* the tool's one line instruction goes below the tip while the tip shows */
 .stage.has-tools.tip-on .tbar-hint { top: 62px; }
-.stage.is-full.has-tools.tip-on .tbar-hint { top: calc(106px + env(safe-area-inset-top)); }
+.stage.is-full.has-tools.tip-on .tbar-hint { top: calc(120px + env(safe-area-inset-top)); }
 
 /* ---------- phones: every control in the panels at least 44 px ---------- */
 .stage.has-tools.tools-compact .tp-seg button { min-height: 44px; }

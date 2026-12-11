@@ -72,6 +72,12 @@ label.pr-field .pr-lbl { margin-bottom: 0; }
 }
 .pr-pickbar[hidden] { display: none; }
 .pr-pickbar .btn { flex: none; }
+.pr-pickbar .btn[hidden] { display: none; }
+/* after picking (phones and tablets): the words on one line, Paper and scale and Close under them */
+.pr-pickbar.picked { flex-wrap: wrap; justify-content: flex-end; }
+.pr-pickbar.picked .pr-pickmsg { flex: 1 1 100%; }
+.pr-picknext { background: var(--blue); border-color: var(--blue); color: #fff; font-weight: 600; }
+.pr-picknext:hover { background: var(--blue-hover); border-color: var(--blue-hover); }
 .stage.print-picking .tbar-hint, .stage.print-picking .stage-hint { display: none; }
 .stage.print-picking .view2d { cursor: crosshair; }
 

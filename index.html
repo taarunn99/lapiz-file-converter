@@ -42,6 +42,7 @@
     <symbol id="i-shrink" viewBox="0 0 24 24"><path d="M19.5 10H14V4.5M14 10l6-6M4.5 14H10v5.5M10 14l-6 6"/></symbol>
     <symbol id="i-share" viewBox="0 0 24 24"><path d="M12 14.5V3.5m0 0L8 7.5m4-4 4 4"/><path d="M8.5 10.5H7a2 2 0 0 0-2 2V19a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6.5a2 2 0 0 0-2-2h-1.5"/></symbol>
     <symbol id="i-drop" viewBox="0 0 24 24"><path d="M12 3.5s-6 6.6-6 10.6a6 6 0 0 0 12 0c0-4-6-10.6-6-10.6z"/></symbol>
+    <symbol id="i-up" viewBox="0 0 24 24"><path d="M12 19.5V5m0 0-5.5 5.5M12 5l5.5 5.5"/></symbol>
     <symbol id="i-move" viewBox="0 0 24 24"><path d="M12 3v18M3 12h18M9.5 5.5 12 3l2.5 2.5M9.5 18.5 12 21l2.5-2.5M5.5 9.5 3 12l2.5 2.5M18.5 9.5 21 12l-2.5 2.5"/></symbol>
   </svg>
 
@@ -194,6 +195,7 @@
                 <button class="btn ctl full" type="button" title="Full screen" aria-label="Full screen" aria-pressed="false"><svg class="ico"><use href="#i-expand"/></svg></button>
               </div>
               <p class="stage-sheet" aria-hidden="true"></p>
+              <button class="btn ctl stage-dl" type="button" title="Go to the downloads: PDF, PNG picture, print to scale"><svg class="ico"><use href="#i-download"/></svg><span>Download</span></button>
               <div class="busy hidden">
                 <div class="busy-card">
                   <div class="busy-head">
@@ -218,6 +220,7 @@
             <div class="step-head">
               <h2 class="step-h"><span class="step-num" aria-hidden="true">3</span>Download</h2>
               <p class="step-hint">Files are made on this computer and saved to your Downloads folder.</p>
+              <button class="btn small dl-back" type="button"><svg class="ico"><use href="#i-up"/></svg><span>Back to the drawing</span></button>
             </div>
             <div class="dl-group dl2d">
               <button class="btn dl primary pdfAll" type="button">

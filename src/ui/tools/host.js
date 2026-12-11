@@ -205,6 +205,15 @@ export function createToolHost(opts) {
       // show another sheet of this drawing; resolves when it is on screen
       selectSheet: (idx) => selectSheet(idx),
       icon: iconHTML,
+      // hand a file the tool made to the person: phones that can share files get Share or Download, computers
+      // download it (main.js deliver; the bytes are not changed)
+      deliver: (data, name, type) => {
+        if (opts.deliver) return opts.deliver(data, name, type);
+        const blob = data instanceof Blob ? data : new Blob([data], { type });
+        const url = URL.createObjectURL(blob), a = document.createElement('a');
+        a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 5 * 60 * 1000);
+      },
     },
   };
 
@@ -363,8 +372,46 @@ export function createToolHost(opts) {
     const key = o.owner ? o.owner.id : (active !== VIEW && title === active.label ? active.id : 'panel:' + (title || ''));
     if (wasHidden || key !== panelKey) { panelKey = key; setSize(o.size || rememberedSize(key), { remember: false }); }
     else dropCover();
+    if (wasHidden) bringStageIntoView();
+    fitPanelToWindow();
     requestOverlay();
   }
+
+  // ---------- computers: the panel stays inside the window ----------
+  // The side panel fills the drawing area from top to bottom. Where part of the drawing area is outside the window
+  // (a short window, the page scrolled, the Model's extra settings row), the panel is cut to the part on screen, so
+  // its buttons (Save, Undo, Close shape...) are never below the bottom of the window; its content scrolls inside
+  // it (.tpanel-body). A panel keeps at least PANEL_MIN_H; then its bottom, where the buttons are, is kept in view.
+  const PANEL_INSET = 12, PANEL_MIN_H = 260;
+  let winRaf = 0;
+  function fitPanelToWindow() {
+    if (winRaf) { cancelAnimationFrame(winRaf); winRaf = 0; }
+    const clear = () => { if (panel.style.top || panel.style.bottom) { panel.style.top = ''; panel.style.bottom = ''; } };
+    if (panel.hidden || ctx.isPhone || destroyed || hidden) { clear(); return; }
+    const sr = stage.getBoundingClientRect();
+    const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+    if (!sr.height || !vh) { clear(); return; }
+    let top = Math.max(PANEL_INSET, Math.round(PANEL_INSET - sr.top));
+    let bottom = Math.max(PANEL_INSET, Math.round(sr.bottom - vh + PANEL_INSET));
+    if (sr.height - top - bottom < PANEL_MIN_H) {
+      top = Math.max(PANEL_INSET, Math.round(sr.height - bottom - PANEL_MIN_H));
+      if (sr.height - top - bottom < PANEL_MIN_H) bottom = Math.max(PANEL_INSET, Math.round(sr.height - top - PANEL_MIN_H));
+    }
+    if (top === PANEL_INSET && bottom === PANEL_INSET) { clear(); return; }
+    panel.style.top = top + 'px'; panel.style.bottom = bottom + 'px';
+  }
+  // a panel that opens while the bottom of the drawing area is a little below the window: the page scrolls just
+  // enough to show the whole drawing area (when it fits in the window), so the panel gets its full height
+  function bringStageIntoView() {
+    if (ctx.isPhone || stage.classList.contains('is-full') || document.fullscreenElement || document.webkitFullscreenElement) return;
+    const sr = stage.getBoundingClientRect(), vh = window.innerHeight || 0;
+    if (!vh || sr.bottom <= vh || sr.height > vh - 16) return;
+    const dy = Math.round(Math.min(sr.bottom - vh + 8, sr.top - 8));
+    if (dy > 0) window.scrollBy({ top: dy, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+  }
+  const onWindowMove = () => { if (!winRaf && !panel.hidden && !ctx.isPhone) winRaf = requestAnimationFrame(fitPanelToWindow); };
+  window.addEventListener('scroll', onWindowMove, { passive: true });
+  window.addEventListener('resize', onWindowMove);
   // byHost: the host switches tools (keep the tool); otherwise the person closed it
   function closePanel(byHost) {
     if (panel.hidden) return;
@@ -373,7 +420,7 @@ export function createToolHost(opts) {
     const c = panelCleanup; panelCleanup = null;
     if (c) { try { c(); } catch (e) { console.error(e); } }
     panel.hidden = true; panelOwner = null; panelKey = ''; dropCover();
-    panel.style.height = '';
+    panel.style.height = ''; panel.style.top = ''; panel.style.bottom = '';
     pBody.innerHTML = '';
     stage.classList.remove('panel-open');
     delete stage.dataset.panelSize;
@@ -502,6 +549,7 @@ export function createToolHost(opts) {
     heights = null;
     applyHeight();
     if (!panel.hidden && ctx.isPhone) stage.dataset.panelSize = panelSize; else delete stage.dataset.panelSize;
+    fitPanelToWindow();
   }
   const ro = new ResizeObserver(layout);
   ro.observe(stage);
@@ -651,6 +699,7 @@ export function createToolHost(opts) {
   }
   function setSheet() {
     cancelPresses();
+    onWindowMove(); // the settings row above the drawing can change height with the sheet
     for (const t of [...widgets, ...tools]) if (t.onSheet && (started.has(t) || t.always || widgets.includes(t))) { try { t.onSheet(ctx); } catch (e) { console.error(t.id, e); } }
     requestOverlay();
     if (sheetWait) { const r = sheetWait; sheetWait = null; requestAnimationFrame(() => requestAnimationFrame(r)); }
@@ -672,6 +721,9 @@ export function createToolHost(opts) {
     for (const t of [...tools, ...widgets]) if (t.dispose) { try { t.dispose(ctx); } catch (e) { /* ignore */ } }
     store.flush && store.flush();
     ro.disconnect();
+    window.removeEventListener('scroll', onWindowMove);
+    window.removeEventListener('resize', onWindowMove);
+    if (winRaf) cancelAnimationFrame(winRaf);
     document.removeEventListener('keydown', onKey);
     stage.removeEventListener('pointerdown', onDown, true);
     stage.removeEventListener('pointermove', onMove, true);

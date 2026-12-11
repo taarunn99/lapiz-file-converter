@@ -243,7 +243,7 @@ export function mountPrint(rec, { engine, run, toast }) {
   canvas.insertAdjacentElement('afterend', ov);
   const bar = document.createElement('div');
   bar.className = 'pr-pickbar'; bar.hidden = true; bar.setAttribute('role', 'status');
-  bar.innerHTML = '<span class="pr-pickmsg"></span><button class="btn small pr-pickx" type="button">Cancel</button>';
+  bar.innerHTML = '<span class="pr-pickmsg"></span><button class="btn small pr-picknext" type="button" hidden>Paper and scale</button><button class="btn small pr-pickx" type="button">Cancel</button>';
   stage.appendChild(bar);
 
   // ---------- state per sheet ----------
@@ -536,7 +536,7 @@ export function mountPrint(rec, { engine, run, toast }) {
     const key = show ? [vs.s, vs.x, vs.y, W, H, rec.sheetIdx, S.picking ? JSON.stringify([S.picking.a, S.picking.view]) : '', S.plan ? S.plan.printed && S.plan.printed.join() : ''].join('|') : 'off';
     // a sheet change (tab, Model paper size) updates the card
     const sk = rec.sheetIdx + '|' + rec.modelPaper + '|' + (rec.show3d ? 3 : 2);
-    if (sk !== S.sheetKey) { S.sheetKey = sk; if (S.picking) stopPick(); if (S.open) { update(true); return; } }
+    if (sk !== S.sheetKey) { S.sheetKey = sk; if (S.picking) stopPick(); hidePicked(); if (S.open) { update(true); return; } }
     if (key === S.last) return;
     S.last = key;
     if (ov.width !== W || ov.height !== H) { ov.width = W; ov.height = H; }
@@ -552,8 +552,31 @@ export function mountPrint(rec, { engine, run, toast }) {
       g.fillStyle = color; g.beginPath(); g.roundRect ? g.roundRect(x, y - 20, w, 20, 5) : g.rect(x, y - 20, w, 20); g.fill();
       g.fillStyle = '#fff'; g.fillText(txt, x + 6, y - 6);
     };
+    // the window as picked (sheet mm), with its size in words; kept on the drawing while the card is open
+    const st0 = stOf();
+    const winTxt = (w) => {
+      const u = S.plan && S.plan.realPerSheet, ww = Math.abs(w.x1 - w.x0), wh = Math.abs(w.y1 - w.y0);
+      return u ? realLen(ww * u) + ' x ' + realLen(wh * u) : fmt(ww, 1) + ' x ' + fmt(wh, 1) + ' mm of the sheet';
+    };
+    let vr = null;
+    try { vr = rec.tools && rec.tools.ctx && rec.tools.ctx.viewer.visibleRect ? rec.tools.ctx.viewer.visibleRect() : null; } catch (e) { vr = null; }
+    vr = vr || { x0: 0, y0: 0, x1: canvas.width / v.dpr, y1: canvas.height / v.dpr };
+    // a label under the window's bottom left corner (above it when there is no room below), inside the free part
+    const winLabel = (r, txt, color) => {
+      g.font = '600 12px system-ui, sans-serif';
+      const w = g.measureText(txt).width + 12;
+      const below = r[1] + r[3] + 24 <= vr.y1 - 4;
+      const lx = Math.min(Math.max(r[0], vr.x0 + 6), vr.x1 - w - 6);
+      const ly = below ? Math.max(r[1] + r[3] + 24, vr.y0 + 26) : Math.min(Math.max(r[1] - 4, vr.y0 + 26), vr.y1 - 6);
+      label(txt, lx, ly, color);
+    };
     if (S.picking) {
       const pk = S.picking, vw = pk.view;
+      // the window picked before stays outlined (dashed) until a new one is picked
+      if (st0.window && st0.area === 'window' && !vw) {
+        const w = st0.window, r = rect([w.x0, w.y0, w.x1, w.y1]);
+        if (r) { g.strokeStyle = 'rgba(19,67,192,.75)'; g.lineWidth = 2; g.setLineDash([4, 4]); g.strokeRect(...r); g.setLineDash([]); winLabel(r, 'Window now: ' + winTxt(w), 'rgba(19,67,192,.85)'); }
+      }
       if (vw) {
         const r = rect([Math.min(vw.a.xmm, vw.b.xmm), Math.min(vw.a.ymm, vw.b.ymm), Math.max(vw.a.xmm, vw.b.xmm), Math.max(vw.a.ymm, vw.b.ymm)]);
         if (r) { g.fillStyle = 'rgba(19,67,192,.10)'; g.fillRect(...r); g.strokeStyle = '#1343c0'; g.lineWidth = 2; g.setLineDash([6, 4]); g.strokeRect(...r); g.setLineDash([]); }
@@ -580,12 +603,11 @@ export function mountPrint(rec, { engine, run, toast }) {
       const st = stOf();
       const txt = (p.paperLabel.split(' ')[0] || 'Paper') + (st.scale === 'n' ? ' at 1:' + fmt(+st.n, 2) : st.scale === 'fit' ? ', fitted' : st.scale === 'half' ? ' at half size' : ' at 1:1') + (p.cut ? ', parts cut off' : '');
       // the label at the frame's top left corner, kept inside the part of the drawing the tool bar and panel leave free
-      let vr = null;
-      try { vr = rec.tools && rec.tools.ctx && rec.tools.ctx.viewer.visibleRect ? rec.tools.ctx.viewer.visibleRect() : null; } catch (e) { vr = null; }
-      vr = vr || { x0: 0, y0: 0, x1: canvas.width / v.dpr, y1: canvas.height / v.dpr };
       const lx = Math.min(Math.max(rp[0], vr.x0 + 6), vr.x1 - 160), ly = Math.min(Math.max(rp[1], vr.y0 + 26), vr.y1 - 6);
       label(txt, lx, ly, p.cut ? '#a3222b' : '#19633f');
     }
+    // the picked window, named on the drawing (the paper frame above says where it lands)
+    if (ra && !whole && st0.area === 'window' && st0.window) winLabel(ra, 'Window to print: ' + winTxt(st0.window), '#1343c0');
   }
 
   // ---------- picking a window on the drawing ----------
@@ -595,6 +617,7 @@ export function mountPrint(rec, { engine, run, toast }) {
     S.picking = { a: null, view: null, drag: null, touches: new Map(), multi: false };
     stage.classList.add('print-picking');
     const coarse = matchMedia('(pointer: coarse)').matches;
+    pickedBar(false);
     bar.querySelector('.pr-pickmsg').textContent = coarse ? 'Tap one corner of the area to print, then the opposite corner. Drag to move, pinch to zoom.' : 'Drag a box over the area to print, or click two opposite corners. Scroll to zoom.';
     bar.hidden = false;
     window.addEventListener('pointerdown', onDown, true);
@@ -629,9 +652,21 @@ export function mountPrint(rec, { engine, run, toast }) {
     st.window = w; st.area = 'window'; st.lost = false;
     stopPick();
     update();
-    const r = card.getBoundingClientRect();
-    if (r.bottom < 0 || r.top > window.innerHeight - 80) card.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    const r = card.getBoundingClientRect(), sr = stage.getBoundingClientRect();
+    // computers: the card is beside the drawing, both stay in view
+    if (r.left >= sr.right - 1) { if (r.bottom < 0 || r.top > window.innerHeight - 80) card.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); return; }
+    // phones and tablets: the card is below the drawing. The drawing stays on screen with the window outlined on it,
+    // and a bar takes the person on to paper and scale when they are ready.
+    pickedBar(true);
   }
+  // the bar on the drawing after a window is picked (on): its words and buttons; off: back to the picking words
+  function pickedBar(on) {
+    bar.classList.toggle('picked', on);
+    bar.querySelector('.pr-picknext').hidden = !on;
+    bar.querySelector('.pr-pickx').textContent = on ? 'Close' : 'Cancel';
+    if (on) { bar.querySelector('.pr-pickmsg').textContent = 'Window picked. It stays outlined in blue on the drawing while Print to scale is open.'; bar.hidden = false; }
+  }
+  function hidePicked() { if (bar.classList.contains('picked')) { pickedBar(false); bar.hidden = true; } }
   const onCanvas = (e) => e.target === canvas || e.target === ov;
   function onDown(e) {
     const pk = S.picking; if (!pk) return;
@@ -700,7 +735,12 @@ export function mountPrint(rec, { engine, run, toast }) {
   }
   function onDbl(e) { if (S.picking && onCanvas(e)) { e.stopPropagation(); e.preventDefault(); } }
   function onKey(e) { if (S.picking && e.key === 'Escape') { e.stopPropagation(); e.preventDefault(); stopPick(); update(); } }
-  bar.querySelector('.pr-pickx').addEventListener('click', () => { stopPick(); update(); });
+  bar.querySelector('.pr-pickx').addEventListener('click', () => { if (S.picking) { stopPick(); update(); } else hidePicked(); });
+  bar.querySelector('.pr-picknext').addEventListener('click', () => {
+    hidePicked();
+    card.scrollIntoView({ block: 'start', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+    const pdf = $('.pr-pdf'); if (pdf) pdf.focus({ preventScroll: true });
+  });
 
   // ---------- events ----------
   head.addEventListener('click', () => setOpen(!S.open));
@@ -710,6 +750,7 @@ export function mountPrint(rec, { engine, run, toast }) {
     body.hidden = !on;
     card.classList.toggle('open', on);
     if (!on && S.picking) stopPick();
+    if (!on) hidePicked();
     if (on) { update(true); tick(); } else { S.last = ''; tick(); }
   }
   $('.pr-area').addEventListener('click', (e) => {
