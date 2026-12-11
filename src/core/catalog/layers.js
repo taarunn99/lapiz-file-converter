@@ -80,8 +80,10 @@ function layerRgb(L) {
 // Objects per layer, as drawn: model space and every layout's paper space, block contents counted once per block
 // reference (MINSERT: rows x columns), objects on layer 0 inside blocks counted on the block reference's layer.
 // A block reference, a dimension, a table, an attribute each count as one object (dimension and table insides are not
-// counted). own: objects stored in the drawing whose own layer is this layer (model, paper and block definitions,
-// each object counted once).
+// counted). Attributes are counted with their block reference (once, also when the reader lists them as entities too);
+// attribute definitions inside a block are not drawn (the reference shows its attributes), so they are not counted.
+// own: objects stored in the drawing whose own layer is this layer (model, paper and block definitions, attributes
+// included, each object counted once).
 export function layerCounts(drawing) {
   const { db, blocks } = drawing;
   const drawn = new Map(), stored = new Map();
@@ -101,6 +103,7 @@ export function layerCounts(drawing) {
   }
   function countEntity(e, inherit, m, stack) {
     if (e.type === 'VIEWPORT' && e.viewportId === 1) return;
+    if (e.type === 'ATTRIB' || (e.type === 'ATTDEF' && inherit != null)) return;
     const eff = e.layer === '0' && inherit != null ? inherit : (e.layer || '0');
     add(m, eff, 1);
     if (e.type === 'INSERT') {

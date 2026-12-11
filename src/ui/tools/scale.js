@@ -65,8 +65,12 @@ export function emptyViewsOf(ix, nViews) {
     try { G = ix.geom(id); } catch (e) { G = null; }
     if (!G || !G.v || !(G.v.s > 0)) { shows[vi] = true; todo.delete(vi); continue; }
     const v = G.v;
+    let ol = null;
+    try { ol = ix.outline(id) || []; } catch (e) { ol = []; }
+    // an object without an outline to test (a picture, for example) counts as shown
+    if (!ol.some(pl => pl && pl.length)) { shows[vi] = true; todo.delete(vi); continue; }
     let vis = false;
-    for (const pl of ix.outline(id) || []) {
+    for (const pl of ol) {
       for (let k = 0; k < pl.length && !vis; k++) {
         const a = pl[k], b = pl[k + 1] || a, steps = b === a ? 1 : 16;
         for (let j = 0; j < steps && !vis; j++) {

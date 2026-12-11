@@ -46,7 +46,8 @@ export function symbolMatch(b, q) {
   if (!t) return { name: false, why: [] };
   const has = (x) => String(x == null ? '' : x).toLowerCase().includes(t);
   const lb = blockLabel(b.name);
-  const name = has(b.label || lb.label) || has(lb.own);
+  // a code name (A$C69EE63EB) is matched only when a code is typed: its letters A to F would match any word
+  const name = has(b.label || lb.label) || (lb.unnamed ? /[$*]/.test(t) && has(lb.own) : has(lb.own));
   const why = [];
   for (const [tag, m] of Object.entries(b.attributes || {})) {
     const vals = Object.entries(m).filter(([v]) => has(v));
@@ -178,23 +179,28 @@ export default {
       const q = s.q.trim();
       const matched = [];
       for (const b of all) { const m = q ? symbolMatch(b, q) : { name: false, why: [] }; if (m) matched.push({ b, m }); }
-      // name matches first, then matches by value or layer (each by count)
-      if (q) matched.sort((x, y) => (y.m.name - x.m.name) || y.b.count - x.b.count);
+      // name matches first, then matches by value or layer (each by count); symbols that draw nothing last
+      matched.sort((x, y) => (!!x.b.empty - !!y.b.empty) || (q ? (y.m.name - x.m.name) : 0) || y.b.count - x.b.count || String(x.b.displayName || x.b.name).localeCompare(String(y.b.displayName || y.b.name)));
       current = matched.map(x => x.b);
       const total = all.reduce((a, b) => a + b.count, 0);
       count.textContent = all.length ? `${fmtNum(all.length, 0)} kinds, ${fmtNum(total, 0)} in total${q ? `. ${current.length} match` : ''}` : '';
       box.querySelector('.bk-exp').hidden = !all.length;
       if (!all.length) { list.innerHTML = `<li class="tp-empty">${iconHTML('tool-blocks')}<strong>No symbols here</strong><span>${sc.sheetIdx == null ? 'This drawing has no symbols (blocks).' : 'Try Whole drawing.'}</span></li>`; return; }
       if (!current.length) { list.innerHTML = `<li class="tp-empty"><strong>No symbol named like “${esc(s.q)}”</strong><span>Names, values (such as door numbers) and layers were searched. Find (the text search) may find it as plain text.</span></li>`; return; }
+      // the same name from the same attached drawing twice (from different drawings inside it): say which
+      const seenAs = new Map();
+      for (const { b } of matched) { const k = shownName(b) + '|' + (b.from || ''); seenAs.set(k, (seenAs.get(k) || 0) + 1); }
       list.innerHTML = matched.map(({ b, m }, i) => {
         const name = shownName(b);
         const open = s.open === b.name;
-        const fromLine = [b.unnamed && b.layers && b.layers.length ? `on layer ${ownLayer(b.layers[0])}${b.layers.length > 1 ? ` and ${b.layers.length - 1} more` : ''}` : '', b.from ? `from ${b.from}` : ''].filter(Boolean).join(', ');
+        const twin = !b.unnamed && seenAs.get(name + '|' + (b.from || '')) > 1;
+        const from = b.from ? `from ${b.from}${twin && b.inside && b.inside.length ? ' › ' + b.inside.join(' › ') : ''}` : '';
+        const fromLine = [b.unnamed && b.layers && b.layers.length ? `on layer ${ownLayer(b.layers[0])}${b.layers.length > 1 ? ` and ${b.layers.length - 1} more` : ''}` : '', from, b.empty ? 'draws nothing' : ''].filter(Boolean).join(', ');
         let det = '';
         if (open) {
           const bySheet = Object.entries(b.bySheet || {}).filter(([, n]) => n > 0);
           det = '<div class="bk-det">';
-          det += `<canvas class="bk-big" data-block="${esc(b.name)}" width="140" height="140" role="img" aria-label="Picture of the symbol"></canvas>`;
+          if (!b.empty) det += `<canvas class="bk-big" data-block="${esc(b.name)}" width="140" height="140" role="img" aria-label="Picture of the symbol"></canvas>`;
           det += `<p class="bk-line"><span>Name in the file</span>${esc(b.name)}</p>`;
           if (b.from) det += `<p class="bk-line"><span>Comes from</span>the attached drawing ${esc(b.from)}${b.inside && b.inside.length ? ', inside ' + esc(b.inside.join(' › ')) : ''}</p>`;
           if (b.dynamic && b.variants && b.variants.length) det += `<p class="bk-line"><span>Copies</span>${fmtNum(b.variants.length, 0)} changed ${b.variants.length === 1 ? 'copy' : 'copies'} of this symbol (stored as ${esc(b.variants.slice(0, 3).join(', '))}${b.variants.length > 3 ? '...' : ''}) are counted here</p>`;

@@ -12,10 +12,10 @@
 .ly-undo[hidden] { display: none; }
 .ly-undo .btn { flex: none; min-height: 36px; }
 .ly-list .ly-group { border-top: 0; }
-.ly-g-h { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 6px; padding: 12px 2px 4px; font-size: 12px; color: var(--ink-2); }
-.ly-g-t { font-weight: 500; }
-.ly-g-n { font-weight: 600; color: var(--ink-2); overflow-wrap: anywhere; }
-.ly-g-h .tp-pill { margin-left: auto; align-self: center; }
+.ly-g-h { display: flex; align-items: center; gap: 6px; padding: 12px 2px 4px; font-size: 12px; color: var(--ink-2); }
+.ly-g-t { font-weight: 500; flex: none; }
+.ly-g-n { min-width: 0; font-weight: 600; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ly-g-h .tp-pill { margin-left: auto; flex: none; }
 .ly-list .ly-row { display: block; min-height: 0; }
 .ly-main { display: flex; align-items: center; gap: 6px; min-height: 48px; }
 .ly-main .tp-swatch { margin-left: -2px; }

@@ -192,7 +192,7 @@ export default {
       let html = '';
       for (const g of groups) {
         if (anyXref) {
-          const head = g.from ? `<span class="ly-g-t">From the attached drawing</span><span class="ly-g-n">${esc(g.from)}</span>` : '<span class="ly-g-n">This drawing’s own layers</span>';
+          const head = g.from ? `<span class="ly-g-t">Attached drawing</span><span class="ly-g-n">${esc(g.from)}</span>` : '<span class="ly-g-n">This drawing’s own layers</span>';
           html += `<li class="ly-group"><p class="ly-g-h"${g.from ? ` title="${esc('Layers of the drawing ' + g.from + ', attached to this one (an external reference, xref)')}"` : ''}>${head}<span class="tp-pill">${fmtNum(g.layers.length, 0)}</span></p></li>`;
         }
         for (const L of g.layers) {
@@ -206,13 +206,13 @@ export default {
           <div class="ly-main"><button class="tp-icon-btn ly-eye" type="button" aria-pressed="${on}" aria-label="${on ? 'Hide' : 'Show'} layer ${esc(L.lb.own)}" title="${on ? 'Hide' : 'Show'}">${iconHTML(on ? 'eye' : 'eye-off')}</button>
           <span class="tp-swatch" style="background:${cssColor(L.rgb)}"></span>
           <button type="button" class="ly-name" title="${esc(L.name)}" aria-expanded="${open}"><span class="ly-n">${esc(L.lb.own)}</span>${sub ? `<span class="ly-sub">${esc(sub)}</span>` : ''}${noteText ? `<span class="ly-note">${esc(noteText)}</span>` : ''}</button>
-          <span class="ly-count" title="Objects on this layer">${fmtNum(L.count || 0, 0)}</span>
+          <span class="ly-count" title="Objects drawn on this layer">${fmtNum(L.count || 0, 0)}</span>
           <button class="tp-icon-btn ly-only" type="button" aria-label="Show only layer ${esc(L.lb.own)}" title="Show only this layer"${isolatedName(ctx) === L.name ? ' aria-pressed="true"' : ''}>${iconHTML('target')}</button></div>`;
           if (open) {
             html += '<div class="ly-det">';
             html += `<p class="ly-line"><span>Full name</span><b>${esc(L.name)}</b></p>`;
             if (L.lb.from) html += `<p class="ly-line"><span>Comes from</span>the attached drawing ${esc(L.lb.from)}${L.lb.inside.length ? ', inside ' + esc(L.lb.inside.join(' › ')) : ''}. An attached drawing (external reference, xref) is another file drawn into this one.</p>`;
-            html += `<p class="ly-line"><span>Objects</span>${fmtNum(L.count || 0, 0)} on this layer</p>`;
+            html += `<p class="ly-line"><span>Objects</span>${fmtNum(L.count || 0, 0)} drawn on this layer (the parts of a symbol count once for every copy of it; symbol values such as door numbers count too)${L.ownCount != null && L.ownCount !== L.count ? `, ${fmtNum(L.ownCount, 0)} stored in the file` : ''}</p>`;
             html += `<p class="ly-line"><span>In the file</span>${esc(note ? note.long : 'Shown and printed.')}</p>`;
             html += `<div class="ly-det-b"><button class="btn small ly-d-eye" type="button">${iconHTML(on ? 'eye-off' : 'eye')}<span>${on ? 'Hide this layer' : 'Show this layer'}</span></button>
               <button class="btn small ghost ly-d-only" type="button">${iconHTML('target')}<span>Show only this layer</span></button></div></div>`;
