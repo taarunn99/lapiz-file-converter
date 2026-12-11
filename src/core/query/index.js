@@ -252,6 +252,37 @@ export class QueryIndex {
     return true;
   }
 
+  // Does view vi show anything? perView counts every object whose box reaches into the view, also objects cut away
+  // by a block's clip (XCLIP) or outside a clipped view's outline; here at least one point of an object's outline
+  // must be seen (the index's own visibility test). Cached per index (the index is rebuilt when layers change).
+  viewShows(vi) {
+    if (!this.perView || !(this.perView[vi] > 0)) return false;
+    if (!this._shows) this._shows = new Map();
+    if (this._shows.has(vi)) return this._shows.get(vi);
+    const v = this.views[vi];
+    let shows = false;
+    for (let id = 0; id < this.n && !shows; id++) {
+      if (this.oView[id] !== vi) continue;
+      let G = null;
+      try { G = this.geom(id); } catch (e) { G = null; }
+      if (!G) continue;
+      // nothing can cut it away: its box reaches into the view's rectangle
+      if (!G.clips && !(v.clip && v.space === 'model' && this.S.kind !== 'model')) { shows = true; break; }
+      let ol = [];
+      try { ol = this.outline(id) || []; } catch (e) { ol = []; }
+      if (!ol.some(pl => pl && pl.length)) { shows = true; break; } // nothing to test (a picture): counted as seen
+      for (const pl of ol) {
+        for (let k = 0; k < pl.length && !shows; k++) {
+          const a = pl[k], b = pl[k + 1] || a, steps = b === a ? 1 : 16;
+          for (let j = 0; j < steps && !shows; j++) if (this.visible(G, sheetToView(v, a[0] + (b[0] - a[0]) * j / steps, a[1] + (b[1] - a[1]) * j / steps))) shows = true;
+        }
+        if (shows) break;
+      }
+    }
+    this._shows.set(vi, shows);
+    return shows;
+  }
+
   // ---------- queries ----------
   // A free (unsnapped) point: the drawing coordinates under a sheet point. Where two or more views of the model
   // overlap, the view is the one that shows something there: views showing nothing are skipped, then the view of the
@@ -263,7 +294,8 @@ export class QueryIndex {
     let vs = viewsAt(S, xmm, ymm);
     if (vs.length <= 1) { const v = vs[0] || pickView(S, xmm, ymm); return v ? pointThrough(doc, S, v, xmm, ymm) : null; }
     const vi = (v) => this.views.indexOf(v);
-    const shown = this.perView ? vs.filter(v => this.perView[vi(v)] > 0) : vs;
+    // views that show nothing here (nothing in them, or all of it cut away by a clip) are skipped
+    const shown = this.perView ? vs.filter(v => this.viewShows(vi(v))) : vs;
     if (shown.length === 1) return pointThrough(doc, S, shown[0], xmm, ymm);
     if (shown.length === 0) return pointThrough(doc, S, vs[vs.length - 1], xmm, ymm);
     vs = shown;
@@ -473,12 +505,15 @@ export class QueryIndex {
     return out;
   }
 
-  // smallest closed object or hatch that contains the point; where there is none (or it is far bigger than the
-  // region the lines around the point enclose), the region traced from those lines (boundary.js, method:'boundary').
+  // What a tap inside gives: the region the lines around the point enclose (boundary.js, method:'boundary') and the
+  // closed objects and hatches that contain the point, as result.choices with plain labels. The default (the result
+  // itself) is the region from the lines when the tap is in a closed region; a closed object with the same area is
+  // that region, and is then the default itself. With no closed region (the lines stop or run out of the view), the
+  // smallest closed object, or the reason there is no area (gap: true, gaps: the open ends nearest the point).
   // opts: { boundary: false (closed objects only), sliced: true (returns a Promise, works in time slices),
   //         islands: 'outer'|'normal'|'ignore' }
   areaAt(xmm, ymm, opts = {}) {
-    let best = null;
+    const objs = [];
     // Inside a view of the model only the model counts (as in AutoCAD, where you work inside the viewport): a
     // paper-space outline around the view (a frame, a title block box) is not the room you tapped.
     const inViews = this.S.kind === 'model' ? null : new Set(viewsAt(this.S, xmm, ymm));
@@ -486,40 +521,55 @@ export class QueryIndex {
       const G = this.geom(id), v = G.v;
       if (inViews && inViews.size && !inViews.has(v)) continue;
       if (!G.own.loops || !G.own.loops.length) continue;
-      // a wipeout is a mask that hides what is under it, not a room or a shape the user sees
-      if (G.ent && G.ent.type === 'WIPEOUT') continue;
+      // a wipeout is a mask that hides what is under it, and a picture's frame is not a shape either
+      if (G.ent && (G.ent.type === 'WIPEOUT' || G.ent.type === 'IMAGE')) continue;
       const q = sheetToView(v, xmm, ymm);
       let ins = false;
       for (const P of G.loops) if (pointInPoly(P, q[0], q[1])) ins = !ins;
       if (!ins || !this.visible(G, q)) continue;
       const g = this.full(G);
-      if (g.geom.area == null) { if (!best) best = { id, area: null, perimeter: null, units: null, exact: false, note: g.note, type: G.ent && G.ent.type, space: v.space, viewportId: v.id, noArea: true }; continue; }
-      // the smallest on the sheet (areas of different views and paper space compared in sheet mm2)
-      const rank = g.geom.area * v.s * v.s;
-      if (!best || best.noArea || rank < best.rank) best = { rank, id, area: g.geom.area, perimeter: g.geom.perimeter != null ? g.geom.perimeter : g.geom.length, units: v.space === 'paper' ? v.unitsName : this.doc.units.name, exact: g.exact !== false, err: g.err || 0, note: g.note || null, type: G.ent && G.ent.type, space: v.space, viewportId: v.id };
+      const base = { id, type: G.ent && G.ent.type, space: v.space, viewportId: v.id, layer: G.ent ? G.ent.layer || '0' : null };
+      if (g.geom.area == null) { objs.push({ ...base, rank: Infinity, area: null, perimeter: null, units: null, exact: false, note: g.note, noArea: true }); continue; }
+      // areas of different views and paper space compared in sheet mm2
+      objs.push({ ...base, rank: g.geom.area * v.s * v.s, area: g.geom.area, perimeter: g.geom.perimeter != null ? g.geom.perimeter : g.geom.length, units: v.space === 'paper' ? v.unitsName : this.doc.units.name, exact: g.exact !== false, err: g.err || 0, note: g.note || null });
     }
-    const rank = best ? best.rank : null;
-    if (best) delete best.rank;
-    if (opts.boundary === false) return best;
-    const g = withBoundary(this, best, rank, xmm, ymm, opts);
+    objs.sort((a, b) => a.rank - b.rank);
+    for (const o of objs) delete o.rank;
+    if (opts.boundary === false) { const b = objs[0] || null; if (b) delete b.layer; return b; }
+    const g = withBoundary(this, objs, xmm, ymm, opts);
     return opts.sliced ? runSliced(g) : runSync(g);
   }
 }
 
-// A closed object around the point is the answer unless the lines inside it close a region less than half its size
-// (for example a building outline or a floor hatch around a room): then the room is, and the object is offered as
-// .alternative (and the other way round when they differ).
-function* withBoundary(ix, best, rank, xmm, ymm, opts) {
-  if (!best || best.noArea) {
-    const b = yield* traceGen(ix, xmm, ymm, opts);
-    return b && !b.gap ? b : (best || b);
+// plain name of a closed object for a choice: "Hatch on layer Floor tiles"
+const KIND_WORD = { HATCH: 'Hatch', MPOLYGON: 'Hatch', LWPOLYLINE: 'Closed outline', POLYLINE2D: 'Closed outline', POLYLINE3D: 'Closed outline', POLYLINE: 'Closed outline', CIRCLE: 'Circle', ELLIPSE: 'Ellipse', SPLINE: 'Closed curve', SOLID: 'Filled shape', TRACE: 'Filled shape', REGION: 'Region', '3DFACE': 'Flat face' };
+export const LINES_LABEL = 'Room outline from the lines';
+function objectLabel(o) {
+  const ly = o.layer != null ? String(o.layer).split('$0$').pop() : null;
+  return (KIND_WORD[o.type] || 'Closed shape') + (ly ? ' on layer ' + ly : '');
+}
+const sameRegion = (o, b) => o.space === b.space && o.viewportId === b.viewportId && o.area != null && Math.abs(o.area - b.area) <= 1e-9 * Math.max(Math.abs(b.area), 1e-300);
+function* withBoundary(ix, objs, xmm, ymm, opts) {
+  const b = yield* traceGen(ix, xmm, ymm, opts);
+  const oc = objs.filter(o => !o.noArea).slice(0, 4).map(o => { const c = { ...o, kind: 'object', label: objectLabel(o) }; delete c.layer; return c; });
+  if (b && !b.gap) {
+    const lines = { ...b, kind: 'lines', label: LINES_LABEL };
+    const same = oc.find(o => sameRegion(o, b));
+    const first = same ? { ...same, note: [same.note, b.note].filter(Boolean).join(' ') || null, traced: lines } : lines;
+    const choices = [first];
+    // the same outline with the closed shapes inside counted (furniture, columns: floor finishes often run under them)
+    if (!same && b.islands > 0 && !oc.some(o => sameRegion(o, { ...b, area: b.outerArea }))) choices.push({ ...lines, kind: 'lines-whole', label: 'Room outline from the lines, shapes inside counted', area: b.outerArea, perimeter: b.outerPerimeter, islands: 0, islandArea: 0, loops: b.loops.slice(0, 1), note: 'The closed shapes inside (' + b.islands + ') are counted in this area.' });
+    for (const o of oc) if (o !== same) choices.push(o);
+    return { ...first, choices: choices.length > 1 ? choices : null, alternative: choices.length > 1 ? choices[1] : null };
   }
-  const k = best.id * 4, B = ix.box, m = 0.5 + 0.05 * Math.max(B[k + 2] - B[k], B[k + 3] - B[k + 1]);
-  const b = yield* traceGen(ix, xmm, ymm, { ...opts, capSheet: [B[k] - m, B[k + 1] - m, B[k + 2] + m, B[k + 3] + m] });
-  if (!b || b.gap) return best;
-  if (b.sheetArea < 0.5 * rank) return { ...b, alternative: best };
-  if (!(Math.abs(b.area - best.area) <= 1e-9 * best.area)) best.alternative = b;
-  return best;
+  const best = oc[0] || (objs[0] ? (() => { const c = { ...objs[0], kind: 'object' }; delete c.layer; return c; })() : null);
+  if (best) {
+    const res = { ...best, choices: oc.length > 1 ? oc : null };
+    // the lines around the point do not close: said so beside the closed object (the open ends, for the screen)
+    if (b && b.gap) res.linesOpen = { note: b.note, gaps: b.gaps || [], openings: b.openings || null, choices: b.choices || null };
+    return res;
+  }
+  return b;
 }
 
 function inRange(c, t) {

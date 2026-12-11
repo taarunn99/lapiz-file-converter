@@ -1,5 +1,6 @@
 // Area at a point from the lines around it, the way AutoCAD's BOUNDARY command and HATCH "pick an internal point"
-// find it: island detection on (style Outer, AutoCAD's initial HPISLANDDETECTION = 1), gap tolerance 0 (HPGAPTOL = 0),
+// find it: island detection on (style Outer, AutoCAD's initial HPISLANDDETECTION = 1), gaps up to 1 mm closed (as
+// AutoCAD's HPGAPTOL does when set; see GAP_MM),
 // boundary set = everything visible in the view under the point (the viewport there, or paper space outside the
 // viewports of a layout; frozen and off layers are not in the index, block clips and the view's own edge are
 // respected). Lines, arcs, circles, ellipses, polylines (bulges as exact arcs), splines (followed within a stated
@@ -87,7 +88,11 @@ function clipCurve(c, polys, keep) {
 // than the gap tolerance. The same rule is used by the walk and by the exact arrangement, so both find the same face.
 // Size the bridges of a face are reported (result.gapsClosed, gapMax), and the area they can change: any other way of
 // closing a gap of size g stays within g of it, so the area moves by at most pi g^2 per gap.
-export const GAP_MM = 0.01; // gap tolerance, in mm (drawing units are converted; see gapTolOf)
+// The tolerance, 1 mm in the drawing: measured on the 16 real plans, the gaps between a line end and the next line
+// on wall, finish, door and stair layers spread evenly from 0.0001 mm to 2 mm (1,561 ends; drafting slips, too
+// small to see on any print), then more of them appear from 2 mm up (real details: joints, offsets), and real
+// openings are hundreds of mm.
+export const GAP_MM = 1; // gap tolerance, in mm (drawing units are converted; see gapTolOf)
 export const GAP_REL = 1e-7; // drawings without units: of the distance from the drawing's origin
 const fullCircle = (e) => e.k === 'A' && Math.abs(e.te - e.ts) >= TAU - 1e-9;
 function prepEdge(e) {
@@ -340,7 +345,7 @@ function* arrange(edges, eps, info, gapTol = 0) {
     }
     for (let k = 1; k < keep.length; k++) {
       const ta = ts[keep[k - 1]], tb = ts[keep[k]];
-      if (e.k === 'L') pieces.push({ k: 'L', a: P[keep[k - 1]], b: P[keep[k]], id: e.id, approx: e.approx, ...(e.src ? { src: e.src, s0: e.s0 + (e.s1 - e.s0) * ta, s1: e.s0 + (e.s1 - e.s0) * tb } : null), ...(e.bridge ? { bridge: true, gap: e.gap, bid: e.bid } : null) });
+      if (e.k === 'L') pieces.push({ k: 'L', a: P[keep[k - 1]], b: P[keep[k]], id: e.id, approx: e.approx, ...(e.src ? { src: e.src, s0: e.s0 + (e.s1 - e.s0) * ta, s1: e.s0 + (e.s1 - e.s0) * tb } : null), ...(e.bridge ? { bridge: true, gap: e.gap, bid: e.bid } : null), ...(e.virtual ? { virtual: true, width: e.width } : null) });
       else {
         const pc = { k: 'A', c: e.c, u: e.u, v: e.v, t0: ta, t1: tb, id: e.id, numeric: e.numeric };
         // a piece that comes back to its start: two halves
@@ -735,15 +740,27 @@ class Walk {
       if (k === ei) back = d > 0 ? bw : fw;
     };
     add(ei, u);
-    this.each(cells, (k) => {
-      if (k === ei) return;
+    // A line as short as the tolerance (a bridge over a gap of a few tolerances) is a point, as in the arrangement:
+    // what meets at its far end meets here too.
+    const done = new Set([ei]), far = [];
+    const collect = (P, cl) => this.each(cl, (k) => {
+      if (done.has(k)) return;
       const f = this.edges[k], b = f.box;
-      if (X[0] < b[0] - eps || X[0] > b[2] + eps || X[1] < b[1] - eps || X[1] > b[3] + eps) return;
+      if (P[0] < b[0] - eps || P[0] > b[2] + eps || P[1] < b[1] - eps || P[1] > b[3] + eps) return;
       let t, dd;
-      if (f.k === 'L') { const rx = f.b[0] - f.a[0], ry = f.b[1] - f.a[1]; t = Math.max(0, Math.min(1, ((X[0] - f.a[0]) * rx + (X[1] - f.a[1]) * ry) / (rx * rx + ry * ry))); dd = Math.hypot(f.a[0] + rx * t - X[0], f.a[1] + ry * t - X[1]); }
-      else { const r = nearest(f, X); if (!r) return; t = normT(f, r.t); if (t == null) return; dd = r.d; t = this.ua(f, t); }
-      if (dd <= eps) add(k, t);
+      if (f.k === 'L') { const rx = f.b[0] - f.a[0], ry = f.b[1] - f.a[1]; t = Math.max(0, Math.min(1, ((P[0] - f.a[0]) * rx + (P[1] - f.a[1]) * ry) / (rx * rx + ry * ry))); dd = Math.hypot(f.a[0] + rx * t - P[0], f.a[1] + ry * t - P[1]); }
+      else { const r = nearest(f, P); if (!r) return; t = normT(f, r.t); if (t == null) return; dd = r.d; t = this.ua(f, t); }
+      if (dd > eps) return;
+      done.add(k);
+      if (f.len <= 4 * eps) { if (far.length < 8) far.push(Math.hypot(f.pa[0] - P[0], f.pa[1] - P[1]) > Math.hypot(f.pb[0] - P[0], f.pb[1] - P[1]) ? f.pa : f.pb); return; }
+      add(k, t);
     });
+    collect(X, cells);
+    for (let i = 0; i < far.length; i++) {
+      const Y = far[i], cl = [];
+      for (let j = Math.floor((Y[1] - eps) / cs); j <= Math.floor((Y[1] + eps) / cs); j++) for (let ii = Math.floor((Y[0] - eps) / cs); ii <= Math.floor((Y[0] + eps) / cs); ii++) cl.push(this.cell(ii, j));
+      collect(Y, cl);
+    }
     if (!back) back = this.branch(ei, u, -d);
     // anticlockwise order; the same direction: the one turning left comes after
     const cmp = (a, b) => (pang(a.ang, a.kap, eps) - pang(b.ang, b.kap, eps)) || (a.kap - b.kap);
@@ -972,6 +989,7 @@ function* traceView(ix, vi, xmm, ymm, opts) {
   const u = ix.doc && ix.doc.units, cellMax = v.space === 'model' && u && u.toMeters ? 0.2 / u.toMeters : Infinity;
   const R = yield* walkView(ix, vi, q, fb, eps, { ...opts, capT: cap, gt, cellMax }, info);
   if (prof) prof.push(['walk', now() - tp, R.W ? R.W.steps : 0, R.W ? R.W.edges.length : 0]);
+  if (opts.debugWalk && R.W) opts.debugWalk(R.W, R);
   if (R.broken) { if (prof) prof.push(['walk lost its way: search box used']); return yield* traceViewBox(ix, vi, xmm, ymm, opts); }
   if (R.none || (cap && R.open)) return { v, vi, q, none: true };
   if (R.open) return { v, vi, q, gap: true, tooBig: R.tooBig, dead: R.dead };
@@ -1008,7 +1026,7 @@ function* traceView(ix, vi, xmm, ymm, opts) {
     if (prof) prof.push(['exact face not inside the box of the walk: search box used', Fo ? Fo.area : null, w.area]);
     return yield* traceViewBox(ix, vi, xmm, ymm, opts);
   }
-  if (prof && Math.abs(Fo.area - w.area) > 1e-6 * Math.abs(w.area)) prof.push(['walk went round a different region', Fo.area, w.area]);
+  if (prof && Math.abs(Fo.area - w.area) > 1e-6 * Math.abs(w.area)) prof.push(['walk went round a different region', Fo.area, w.area, opts.profPoly ? { walk: poly.map(p => [p[0] + q[0], p[1] + q[1]]), exact: polyOf(T, Fo, ptol).map(p => [p[0] + q[0], p[1] + q[1]]), V: v.V } : null]);
   return { v, vi, q, T, Fo, info, eps, gt, ptol, rounds: 1, pieces: T.pieces.length, steps: W.steps };
 }
 
@@ -1099,11 +1117,12 @@ function resultOf(ix, R, style) {
   for (const I of isl) { const F = splineFix(T, I.c), a = -F.area; area += (I.depth % 2 ? 1 : -1) * a; islandArea += I.depth % 2 ? -a : a; per += F.perimeter; }
   const used = [Fo, ...isl.map(I => I.c)];
   let approx = false, numeric = false, arcs = 0;
-  const objs = new Set(), gaps = new Map();
+  const objs = new Set(), gaps = new Map(), gapAt = [];
   for (const c of used) for (const e of c.list) {
     if (T.cyc[e ^ 1] === c.id) continue; // a line hanging into the face: not part of its outline
     const p = T.pieces[e >> 1];
-    if (p.bridge) { gaps.set(p.bid, p.gap); continue; } // a tiny gap closed (not an object)
+    if (p.bridge) { if (!gaps.has(p.bid)) gapAt.push({ xmm: (T.vx[p.va] + q[0]) * v.s + v.t[0], ymm: (T.vy[p.va] + q[1]) * v.s + v.t[1], size: p.gap }); gaps.set(p.bid, p.gap); continue; } // a tiny gap closed (not an object)
+    if (p.virtual) continue; // an opening closed for the test of leakOf
     if (p.approx) approx = true;
     if (p.numeric) numeric = true;
     if (p.k === 'A') arcs++;
@@ -1121,7 +1140,9 @@ function resultOf(ix, R, style) {
     if ((e.type === 'ARC' || e.type === 'CIRCLE' || e.type === 'ELLIPSE') && (/door|dr\b/i.test(ly) || (top && /door|dr\b/i.test(top.name || '')))) doorArcs++;
   }
   const plan = isPlan(v.V);
-  const exact = !approx && !numeric && plan;
+  // closed gaps whose bound could show in the 9th digit make the value approximate (tiny ones keep it exact)
+  let gapArea0 = 0; for (const g of gaps.values()) gapArea0 += Math.PI * g * g;
+  const exact = !approx && !numeric && plan && !(gapArea0 > 1e-9 * Math.abs(area));
   const loops = [];
   for (const c of used) for (const run of polyOf(T, c, R.ptol, true)) if (run.length > 1) loops.push(run.map(toS));
   const notes = [];
@@ -1140,7 +1161,7 @@ function resultOf(ix, R, style) {
     id: null, method: 'boundary', area: Math.abs(area), perimeter: per, units, exact, err: 0,
     note: notes.join(' ') || null, type: 'BOUNDARY', space: v.space, viewportId: v.id,
     loops, outerArea: FoA.area, outerPerimeter: FoA.perimeter, islands: isl.length, islandArea, islandStyle: style,
-    gapsClosed: gaps.size, gapMax, gapTol: R.gt || 0, gapAreaMax: gapArea,
+    gapsClosed: gaps.size, gapMax, gapTol: R.gt || 0, gapAreaMax: gapArea, gapPoints: gapAt.sort((a, b) => b.size - a.size).slice(0, 20),
     bounding: { objects: objs.size, layers: [...layers].sort((a, b) => b[1] - a[1]).map(([name, n]) => ({ name, n })), types, blocks: [...blocks].map(([name, n]) => ({ name, n })), arcs, doorArcs },
     key: 'b' + v.id + ':' + Fo.area.toPrecision(15) + ':' + Fo.box.map(x => (x + 0).toPrecision(10)).join(','),
     stats: { pieces: R.pieces, rounds: R.rounds, splines: info.splines, walkSteps: R.steps != null ? R.steps : null },
@@ -1199,6 +1220,90 @@ function gapFromDead(ix, R) {
   return { ...base, gaps, note: 'The lines around this point do not close: there is a gap near here. Close the gap in the drawing, or use Tap corners.' };
 }
 
+// ---------- regions that run out through an opening (an open terrace) ----------
+// Lines that stop inside the region (a terrace edge drawn short of a column, a railing) leave an opening, and the
+// region found runs on into the area beyond it. For this test only, each such open end is joined by a straight line
+// to the nearest side of the region (no farther than OPEN_MAX_MM); if the part around the point is then less than
+// half of the region, the lines around the point do not close: no area is given (gap: true, open: true), with the
+// open ends (gaps, nearest the point first), the openings, and as choices the area with the openings closed by
+// straight lines and the whole region the lines enclose.
+const OPEN_MAX_MM = 5000;
+const mmPerUnitOf = (ix, v) => { const u = ix.doc && ix.doc.units; return v.space === 'paper' ? (v.unitMM || 1) : (u && u.toMeters ? u.toMeters * 1000 : null); };
+function areaText(a, mmU, units) {
+  if (mmU) { const m2 = a * mmU * mmU / 1e6; return (m2 >= 100 ? m2.toFixed(1) : m2.toFixed(2)) + ' m2'; }
+  return fmtLen(a) + ' square ' + (units || 'drawing units');
+}
+function* leakOf(ix, R, style, r) {
+  const { T, Fo, eps, v, q } = R;
+  const dead = [];
+  for (const e of Fo.list) if (T.next[e] === (e ^ 1)) { const w = T.org[e ^ 1]; dead.push([T.vx[w], T.vy[w]]); }
+  if (!dead.length) return null;
+  const mmU = mmPerUnitOf(ix, v);
+  const maxW = mmU ? OPEN_MAX_MM / mmU : 0.5 * Math.sqrt(Math.abs(Fo.area));
+  // the sides of the region (not the lines hanging into it)
+  const sides = [];
+  for (const e of Fo.list) if (T.cyc[e ^ 1] !== Fo.id) sides.push(T.pieces[e >> 1]);
+  const virt = [];
+  for (const D of dead) {
+    let best = null;
+    for (const p of sides) { const x = nearest(p, D); if (x && x.d > 4 * eps && x.d <= maxW && (!best || x.d < best.d)) best = x; }
+    if (best) virt.push({ k: 'L', a: [D[0], D[1]], b: [best.p[0], best.p[1]], virtual: true, id: -1, width: best.d });
+  }
+  if (!virt.length) return null;
+  yield;
+  // the region again, with the openings closed: its own lines (outline, lines hanging into it) and its islands are
+  // all that can bound the part around the point
+  const use = new Set();
+  for (const e of Fo.list) use.add(e >> 1);
+  for (const I of islandsOf(T, Fo, R.ptol, style === 'ignore' ? 'normal' : style, eps)) for (const e of I.c.list) use.add(e >> 1);
+  const edges = [];
+  for (const i of use) {
+    const p = T.pieces[i];
+    if (p.bridge) continue;
+    const e = p.k === 'L' ? { k: 'L', a: [T.vx[p.va], T.vy[p.va]], b: [T.vx[p.vb], T.vy[p.vb]], id: p.id, approx: p.approx } : { k: 'A', c: p.c, u: p.u, v: p.v, t0: p.t0, t1: p.t1, id: p.id, numeric: p.numeric };
+    if (p.src) { e.src = p.src; e.s0 = p.s0; e.s1 = p.s1; }
+    if (p.virtual) { e.virtual = true; e.width = p.width; }
+    e.box = ebox(e); edges.push(e);
+  }
+  for (const e of virt) { e.box = ebox(e); edges.push(e); }
+  const info = { splines: 0, clipped: false, numeric: false };
+  const A = yield* arrange(edges, eps, info, R.gt);
+  const T2 = topology(A);
+  const cand = T2.cycles.filter(c => c.area > eps * c.perimeter * 4 && boxHas(c.box, 0, 0)).sort((a, b) => a.area - b.area);
+  let F2 = null;
+  for (const c of cand) if (pointInPoly(polyOf(T2, c, R.ptol), 0, 0)) { F2 = c; break; }
+  if (!F2 || !(F2.area < 0.5 * Fo.area)) return null;
+  const r2 = resultOf(ix, { ...R, T: T2, Fo: F2, info }, style);
+  delete r2._face;
+  // the openings on the smaller region's outline, and their open ends
+  const toS = (p) => ({ xmm: (p[0] + q[0]) * v.s + v.t[0], ymm: (p[1] + q[1]) * v.s + v.t[1] });
+  const seen = new Set(), openings = [];
+  for (const e of F2.list) {
+    const p = T2.pieces[e >> 1];
+    if (!p.virtual || seen.has(p)) continue;
+    seen.add(p);
+  }
+  for (const w of virt) {
+    const on = [...seen].some(p => Math.hypot(T2.vx[p.va] - w.a[0], T2.vy[p.va] - w.a[1]) <= 2 * eps || Math.hypot(T2.vx[p.vb] - w.a[0], T2.vy[p.vb] - w.a[1]) <= 2 * eps);
+    if (on) openings.push({ a: toS(w.a), b: toS(w.b), width: w.width });
+  }
+  if (!openings.length) return null;
+  openings.sort((x, y) => Math.hypot(x.a.xmm - toS([0, 0]).xmm, x.a.ymm - toS([0, 0]).ymm) - Math.hypot(y.a.xmm - toS([0, 0]).xmm, y.a.ymm - toS([0, 0]).ymm));
+  const units = r.units;
+  const n = openings.length;
+  const note = 'The lines around this point are open: they stop short at ' + (n === 1 ? '1 place' : n + ' places') + ' near here (marked), so the area runs on past '
+    + (n === 1 ? 'it' : 'them') + ' into a larger area of ' + areaText(r.area, mmU, units) + '. Use Tap corners to measure this part, or close the opening.';
+  const closedNote = 'The opening' + (n === 1 ? ' is' : 's are') + ' closed with ' + (n === 1 ? 'a straight line' : 'straight lines') + ' from the end of the line' + (n === 1 ? '' : 's') + ' to the nearest side.';
+  return {
+    id: null, method: 'boundary', area: null, perimeter: null, noArea: true, gap: true, open: true, exact: false, type: 'BOUNDARY', space: v.space, viewportId: v.id, units,
+    gaps: openings.map(o => o.a).slice(0, 2), openings, note,
+    choices: [
+      { ...r2, kind: 'lines-closed', label: 'If the opening is closed with a straight line', note: [closedNote, r2.note].filter(Boolean).join(' '), openingsClosed: n, exact: false },
+      { ...r, kind: 'lines', label: 'Everything the lines enclose, past the opening' },
+    ],
+  };
+}
+
 // ---------- entry points ----------
 // The face around a sheet point in each view there; the smallest closed one on the sheet wins. Returns the
 // result, a gap result ({ gap:true, noArea:true, note, gaps }) or null (no lines around the point).
@@ -1208,7 +1313,7 @@ export function* traceGen(ix, xmm, ymm, opts = {}) {
   if (S.kind === 'model') views = [0];
   else {
     const at = viewsAt(S, xmm, ymm);
-    if (at.length) views = at.map(v => ix.views.indexOf(v)).filter(i => i >= 0 && ix.perView[i] > 0);
+    if (at.length) views = at.map(v => ix.views.indexOf(v)).filter(i => i >= 0 && (ix.viewShows ? ix.viewShows(i) : ix.perView[i] > 0));
     else views = S.paperView ? [ix.views.indexOf(S.paperView)].filter(i => i >= 0) : [];
   }
   // a face found before that holds the point: no new search (faces kept are complete, whatever limited the search)
@@ -1225,12 +1330,15 @@ export function* traceGen(ix, xmm, ymm, opts = {}) {
     if (R.Fo && !R.gap) {
       const r = resultOf(ix, R, style);
       const rank = r.outerArea * R.v.s * R.v.s;
-      if (!best || rank < best.rank) best = { rank, r };
+      if (!best || rank < best.rank) best = { rank, r, R };
     } else if (!gap) gap = R.dead ? gapFromDead(ix, R) : gapOf(ix, R);
   }
   if (best) {
-    const r = best.r, face = r._face; delete r._face;
+    let r = best.r;
+    const face = r._face; delete r._face;
     r.sheetArea = best.rank;
+    // lines that stop inside the region: does it run out through an opening into a much larger area?
+    if (opts.open !== false) { const tl = now(); const L = yield* leakOf(ix, best.R, style, r); if (opts.profile) opts.profile.push(['open test', now() - tl, !!L]); if (L) r = L; }
     cache.unshift({ style, face, res: r });
     if (cache.length > 12) cache.pop();
     return r;
