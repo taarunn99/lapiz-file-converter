@@ -1338,3 +1338,32 @@ export function blockSchedule(doc, o = {}) {
   const sc = sceneOf(doc, o);
   return catalogSchedule(doc, sc, layerStates(doc.drawing, sc.view ? sc.view.ov : null), o);
 }
+
+// ---------- compare revisions (src/core/compare) ----------
+// Compare sheet ia of drawing a (the older revision) with sheet ib of drawing b (the newer): what is only in a (green),
+// only in b (red) and the same (grey), grouped into change areas. Both drawings as the viewer shows them, without the
+// layers hidden in either. o: { onProgress, isCancelled }. Nothing in the drawings or their normal exports changes.
+export async function compareSheets(a, ia, b, ib, o = {}) {
+  const m = await import('./core/compare/index.js');
+  return m.compareSheets(compareSource(a), ia, compareSource(b), ib, { ...o, modelPaper: b.modelPaper || 'auto' });
+}
+function compareSource(doc) {
+  return {
+    doc, name: doc.name, drawing: doc.drawing, overrides: doc.layerOverrides || null,
+    view(ov) {
+      const v = viewFor(doc, { layerOverrides: ov }), mp = doc.modelPaper || 'auto';
+      return { drawing: v ? v.drawing : doc.drawing, sheet: (i) => (v ? v.sheet(i) : doc.sheetsRaw[i]), geometry: (i) => (v ? v.geometry(geometry(doc, i, mp), i) : geometry(doc, i, mp)) };
+    },
+  };
+}
+// Draw a comparison in the viewer (same contract as renderSheetToCanvas, plus o.current: the area to show strongest).
+export async function renderCompareToCanvas(cmp, canvas, o = {}) {
+  const d = await import('./core/compare/draw.js');
+  return d.renderCompareToCanvas(cmp, canvas, { ...o, fonts });
+}
+// The comparison as a PDF (the sheet with the colours and clouds and a legend, then the list of changes).
+export async function exportComparePDF(cmp, o = {}) {
+  const d = await import('./core/compare/draw.js');
+  if (!isNode) await registerBrowserFonts();
+  return d.exportComparePDF(cmp, fonts, o);
+}

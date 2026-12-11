@@ -460,9 +460,19 @@ function setupViewer(rec) {
   $('.pdf3d', el).onclick = () => runExport(rec, 'pdf3d');
   // Print to scale: a card under the PNG picture (paper, scale, window); it makes the file through runExport
   try { rec.print = mountPrint(rec, { engine, toast, run: (kind, print) => runExport(rec, kind, print) }); } catch (e) { console.error(e); }
+  // Compare revisions (src/ui/compare.js): "Compare with..." for this sheet; the comparison opens in its own tab
+  import('./compare.js').then((m) => { if (!rec.closed) rec.compareUi = m.mountCompare(rec, compareApi); }).catch((e) => console.error(e));
   // open on the tab AutoCAD would show for this file (its current layout or the Model)
   selectSheet(rec, (doc && doc.activeSheet) || 0);
 }
+
+// What compare.js may use: the open drawings, opening another file, its own tab, downloads, full screen.
+const compareApi = {
+  docs, toast, deliver, engine: () => engine,
+  open: (name, bytes) => { openDoc(name, bytes, true); return docs[docs.length - 1]; },
+  addTab: (crec) => { docs.push(crec); addTab(crec); docsEl.classList.remove('hidden'); drop.classList.add('compact'); activate(crec); },
+  close: (crec) => closeDoc(crec), toggleFull: (crec) => toggleFull(crec),
+};
 
 // True only when the drawing clearly has nothing to show (no model objects, no paper objects).
 // Any doubt (unknown engine data) returns false, so no notice is shown.
