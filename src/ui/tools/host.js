@@ -61,7 +61,13 @@ export function createToolHost(opts) {
   const tools = opts.tools || DEFAULT_TOOLS;
   const widgets = opts.widgets || DEFAULT_WIDGETS;
   const engine = engineFor(opts.engine);
+  // host state, declared first: the viewer may call back (onView, fitInsets) at any time once they are set
   let hidden = false, destroyed = false;
+  let active = VIEW;
+  const started = new Set(); // tools that have been active at least once (they may keep drawing, e.g. markups)
+  let coverCache = null;     // what the tool bar and panel cover, until the layout changes
+  const dropCover = () => { coverCache = null; };
+  let overlayRaf = 0;
   // per file settings: in memory until the browser's copy is read, then the browser's copy (with any changes made
   // meanwhile on top)
   let fileStore = null;
@@ -155,7 +161,6 @@ export function createToolHost(opts) {
   };
 
   // ---------- overlay ----------
-  let overlayRaf = 0;
   function requestOverlay() { if (!overlayRaf && !destroyed) overlayRaf = requestAnimationFrame(drawOverlayNow); }
   function drawOverlayNow() {
     overlayRaf = 0;
@@ -185,8 +190,6 @@ export function createToolHost(opts) {
   };
 
   // ---------- tools ----------
-  let active = VIEW;
-  const started = new Set(); // tools that have been active at least once (they may keep drawing, e.g. markups)
   const byId = new Map(tools.map(t => [t.id, t]));
   const ready = (async () => {
     try {
@@ -304,8 +307,6 @@ export function createToolHost(opts) {
 
   // what the panel and bars cover on the drawing, CSS px (for zoomTo and Fit). Kept until the layout changes, so
   // readouts that ask on every frame of a gesture never make the browser lay the page out again.
-  let coverCache = null;
-  const dropCover = () => { coverCache = null; };
   function panelCover() {
     if (coverCache) return coverCache;
     coverCache = measureCover();
