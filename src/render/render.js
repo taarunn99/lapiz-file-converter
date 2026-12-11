@@ -175,6 +175,10 @@ function makeStyler(drawing, opts, dashScaleMM) {
     let lw = p.lw == null ? lwDefault : p.lw;
     if (opts.ctb && opts.plotLineweight) { const l = opts.plotLineweight(p.color, opts.colorMode, opts.ctb, p); if (l != null) lw = l; }
     if (opts.plotLineweights === false) lw = 0; // page setup does not plot lineweights: thinnest line
+    if (opts.screenLw) { // on-screen Model sheet (engine.js screenLwOf): pixel widths as AutoCAD's Model tab
+      const v = opts.screenLw, px = 1 / v.pxPerMM;
+      lw = v.display ? Math.max(Math.min(lw, lw * v.fitPxPerMM / v.pxPerMM), px) : px;
+    }
     let dash = null;
     if (p.dash && opts.linetypes !== false) {
       const f = LT * dashScaleMM;

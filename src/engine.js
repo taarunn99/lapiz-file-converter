@@ -652,7 +652,18 @@ function renderOpts(doc, idx, o = {}) {
     plotFillStyle: ctbMod && ctbMod.plotFillStyle ? ctbMod.plotFillStyle : null,
     geometry: geometry(doc, idx, o.modelPaper || doc.modelPaper || 'auto'),
     warn: (w) => doc.warnings.length < 200 && doc.warnings.push(w),
+    screenLw: screenLwOf(doc, idx, o),
   };
+}
+// On-screen viewer only (o.screenLw = { fitPxPerMM } from src/ui/viewer.js; exports never pass it): on the Model sheet
+// lineweights show as AutoCAD's Model tab shows them, not as plotted, so zooming in never turns lines into bars.
+// LWDISPLAY 0: every line 1 device pixel. LWDISPLAY 1: a line keeps the pixel width it has at the fit zoom (narrower
+// when zoomed out), at least 1 device pixel. Layout sheets keep the paper widths (as AutoCAD shows them).
+function screenLwOf(doc, idx, o) {
+  const s = o && o.screenLw;
+  if (!s || !(s.fitPxPerMM > 0) || !(o.pxPerMM > 0) || doc.sheetsRaw[idx].kind !== 'model') return null;
+  const H = doc.drawing.header || {};
+  return { pxPerMM: o.pxPerMM, fitPxPerMM: s.fitPxPerMM, display: H.LWDISPLAY === 1 || H.LWDISPLAY === true };
 }
 
 export function sheetSize(doc, idx, modelPaper = 'auto') { const g = geometry(doc, idx, modelPaper); return [g.widthMM, g.heightMM]; }
@@ -755,7 +766,7 @@ function context2d(c) {
 export async function exportPNG(doc, idx, o = {}) {
   const prog = progressOf(o.onProgress);
   // exports show the drawing as saved unless o.layerOverrides is given (the viewer's overrides are not used)
-  o = { ...o, onProgress: null, prog, layerOverrides: o.layerOverrides || null };
+  o = { ...o, onProgress: null, prog, layerOverrides: o.layerOverrides || null, screenLw: null };
   prog.emit('export', 0, 'Making the picture');
   o.overlay = await overlayFor(doc, idx, o); // markups drawn on top (null: none, the picture is as before)
   const dpi = o.dpi || 300;

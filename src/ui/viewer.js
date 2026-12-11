@@ -215,7 +215,9 @@ export class SheetViewer {
     const t0 = performance.now();
     let failed = false;
     try {
-      await this.render(off, { pxPerMM: qs.s, offsetX: qs.x, offsetY: qs.y });
+      // screenLw: line widths on the Model sheet stay as at the fit zoom (engine.js screenLwOf); exports never pass it
+      const fit = this.fitState();
+      await this.render(off, { pxPerMM: qs.s, offsetX: qs.x, offsetY: qs.y, screenLw: fit ? { fitPxPerMM: fit.s * q } : null });
     } catch (e) { console.error(e); failed = true; }
     if (tok !== this.token) return;
     this._showError(failed);
