@@ -371,6 +371,13 @@ function startCompare(api, job) {
       ul.appendChild(li);
     }
     let how = 'Objects count as the same when every point matches within ' + r.tolerance.text + ' (one ten-millionth of the size of the drawings), with the same layer, colour, line type, line weight and text. AutoCAD object numbers (handles) are not used.';
+    if (r.shift) {
+      const sh = r.shift, mm = (v) => String(+Math.abs(v).toFixed(Math.abs(v) < 10 ? 2 : 1)) + ' mm';
+      const parts = [];
+      if (Math.abs(sh.dx) > 1e-6) parts.push(mm(sh.dx) + (sh.dx > 0 ? ' to the right' : ' to the left'));
+      if (Math.abs(sh.dy) > 1e-6) parts.push(mm(sh.dy) + (sh.dy > 0 ? ' up' : ' down'));
+      how += ' The two sheets are placed differently on the page, so Rev A was moved ' + parts.join(' and ') + ' to line up with Rev B.';
+    }
     if (r.hiddenLayers.length) how += ' Layers you hid are left out: ' + r.hiddenLayers.slice(0, 12).join(', ') + (r.hiddenLayers.length > 12 ? ' and ' + (r.hiddenLayers.length - 12) + ' more' : '') + '.';
     $('.cmp-how').textContent = how;
     showArea();

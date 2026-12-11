@@ -190,6 +190,53 @@ function viewsOf(g, kind, frameVt) {
   return out;
 }
 
+// ---------- lining up two layouts ----------
+// Two layouts can print the same title block a little apart (a page placed 2 mm differently) or have their whole
+// paper space moved. They are compared the way a person lays two prints on top of each other: Rev A is moved by the
+// shift (sheet mm) that puts the most of its 300 largest paper objects (sheet border, title block frames, notes) on
+// objects of Rev B of the same kind, size and text, within the tolerance. Candidate shifts come from the 40 largest
+// objects of each sheet. No shift (as printed) unless another shift lines up more objects, and at least 3.
+// Returns { dx, dy } or null.
+function alignPaper(A, B, tol) {
+  const size = (pc) => [pc.box[3] - pc.box[0], pc.box[4] - pc.box[1]];
+  const order = (list) => list.map(pc => ({ pc, s: size(pc) })).sort((a, b) => (b.s[0] * b.s[1] - a.s[0] * a.s[1]) || (b.s[0] + b.s[1] - a.s[0] - a.s[1]));
+  const oA = order(A), oB = order(B);
+  const tA = oA.slice(0, 40), tB = oB.slice(0, 40);
+  const cand = new Map();
+  const q = Math.max(tol * 4, 1e-9);
+  for (const a of tA) for (const b of tB) {
+    if (a.pc.tok !== b.pc.tok || Math.abs(a.s[0] - b.s[0]) > tol || Math.abs(a.s[1] - b.s[1]) > tol) continue;
+    const dx = b.pc.box[0] - a.pc.box[0], dy = b.pc.box[1] - a.pc.box[1];
+    const k = Math.round(dx / q) + ',' + Math.round(dy / q);
+    const c = cand.get(k);
+    if (c) c.n++; else cand.set(k, { dx, dy, n: 1 });
+  }
+  if (!cand.size) return null;
+  const byTok = new Map();
+  for (const b of B) { const l = byTok.get(b.tok); if (l) l.push(b.box); else byTok.set(b.tok, [b.box]); }
+  const sample = oA.slice(0, 300).map(x => x.pc);
+  const t3 = 3 * tol;
+  const score = (dx, dy) => {
+    let n = 0;
+    for (const a of sample) {
+      const l = byTok.get(a.tok);
+      if (!l) continue;
+      const x0 = a.box[0] + dx, y0 = a.box[1] + dy, x1 = a.box[3] + dx, y1 = a.box[4] + dy;
+      if (l.some(b => Math.abs(b[0] - x0) <= t3 && Math.abs(b[1] - y0) <= t3 && Math.abs(b[3] - x1) <= t3 && Math.abs(b[4] - y1) <= t3)) n++;
+    }
+    return n;
+  };
+  const best = [...cand.values()].sort((a, b) => b.n - a.n).slice(0, 5);
+  const s0 = score(0, 0);
+  let pick = null, ps = s0;
+  for (const c of best) { if (Math.abs(c.dx) <= tol && Math.abs(c.dy) <= tol) continue; const sc = score(c.dx, c.dy); if (sc > ps && sc >= 3) { pick = c; ps = sc; } }
+  return pick ? { dx: pick.dx, dy: pick.dy, lined: ps, asPrinted: s0 } : null;
+}
+function shiftView(w, dx, dy) {
+  const r = (b) => (b ? [b[0] + dx, b[1] + dy, b[2] + dx, b[3] + dy] : b);
+  return { ...w, vt: { ...w.vt, t: [w.vt.t[0] + dx, w.vt.t[1] + dy] }, rect: r(w.rect), clipRect: r(w.clipRect) };
+}
+
 // ---------- plain words ----------
 const KIND_WORDS = {
   LINE: 'line', LWPOLYLINE: 'polyline', POLYLINE2D: 'polyline', POLYLINE3D: '3D polyline', ARC: 'arc', CIRCLE: 'circle',
@@ -278,8 +325,14 @@ export async function compareSheets(srcA, ia, srcB, ib, o = {}) {
     eA.xf = pvA ? pvA.vt : null; eB.xf = pvB ? pvB.vt : null;
     const QA = await runSliced(collectPieces(pA, 'paper', eA, s), s, cancel);
     const QB = await runSliced(collectPieces(pB, 'paper', eB, s), s, cancel);
+    // the two sheets lined up as a person lays two prints on top of each other (see alignPaper)
+    const shift = alignPaper(QA.pieces, QB.pieces, tolP);
+    if (shift) {
+      eA.xf = { ...eA.xf, t: [eA.xf.t[0] + shift.dx, eA.xf.t[1] + shift.dy] };
+      for (const pc of QA.pieces) { pc.box[0] += shift.dx; pc.box[3] += shift.dx; pc.box[1] += shift.dy; pc.box[4] += shift.dy; }
+    }
     const same = await runSliced(matchPieces(QA.pieces, QB.pieces, tolP, s), s, cancel);
-    P = { QA, QB, tol: tolP, size: sizeP, same };
+    P = { QA, QB, tol: tolP, size: sizeP, same, shift };
   }
   prog(0.8, 'Finding the changes');
 
@@ -308,6 +361,7 @@ export async function compareSheets(srcA, ia, srcB, ib, o = {}) {
   } else {
     frame = { w: gB.widthMM, h: gB.heightMM };
     viewsA = viewsOf(gA, 'layout');
+    if (P.shift) viewsA = viewsA.map(w => shiftView(w, P.shift.dx, P.shift.dy));
     viewsB = viewsOf(gB, 'layout');
   }
   await s.pause();
@@ -407,6 +461,8 @@ export async function compareSheets(srcA, ia, srcB, ib, o = {}) {
     sheets: { a: ia, b: ib },
     tolerance: { model: M.tol, paper: P ? P.tol : null, relative: REL_TOL, text: tolText, paperText: P ? fmtTol(P.tol) + ' mm' : null, units },
     hiddenLayers: hidden,
+    // Rev A's sheet moved by this much (mm, right and up) to line up with Rev B, or null (compared as printed)
+    shift: P && P.shift ? { dx: P.shift.dx, dy: P.shift.dy } : null,
     changes: list, areas, layerChanges,
     counts: { changes: list.length, areas: areas.length, changed: list.filter(c => c.kind === 'changed').length, removed: list.filter(c => c.kind === 'removed').length, added: list.filter(c => c.kind === 'added').length, layers: layerChanges.length, samePieces: nSame, onlyAPieces: nA, onlyBPieces: nB },
     ms: Math.round(now() - t0),

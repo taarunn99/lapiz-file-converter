@@ -186,6 +186,7 @@ export async function exportComparePDF(res, fonts, o = {}) {
     title: 'Compare revisions, sheet ' + sheetName + ': ' + summaryText(res),
     a: res.names.a, b: res.names.b,
     note: 'Objects count as the same when they match within ' + res.tolerance.text + ' (one ten-millionth of the drawing size).' +
+      (res.shift ? ' ' + shiftText(res) : '') +
       (res.hiddenLayers.length ? ' Hidden layers left out: ' + res.hiddenLayers.join(', ') + '.' : '') +
       (o.date ? ' Made ' + o.date + ' with Lapiz File Converter.' : ' Made with Lapiz File Converter.'),
   };
@@ -223,6 +224,16 @@ export async function exportComparePDF(res, fonts, o = {}) {
   return pdf.save({ useObjectStreams: true });
 }
 
+// "Rev A's sheet was moved 1.9 mm to the right to line up with Rev B ..." or ''
+export function shiftText(res) {
+  const sh = res.shift;
+  if (!sh) return '';
+  const mm = (v) => String(+Math.abs(v).toFixed(Math.abs(v) < 10 ? 2 : 1)) + ' mm';
+  const parts = [];
+  if (Math.abs(sh.dx) > 1e-6) parts.push(mm(sh.dx) + (sh.dx > 0 ? ' to the right' : ' to the left'));
+  if (Math.abs(sh.dy) > 1e-6) parts.push(mm(sh.dy) + (sh.dy > 0 ? ' up' : ' down'));
+  return 'The two sheets are placed differently on the page, so Rev A was moved ' + parts.join(' and ') + ' to line up with Rev B before comparing.';
+}
 // "12 changes in 5 areas, 1 layer changed"
 export function summaryText(res) {
   const c = res.counts;
