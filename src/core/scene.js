@@ -261,6 +261,8 @@ export function buildDrawing(db, fonts, extra = {}) {
     };
     if (ctx.clip) b.clip = ctx.clip;
     if (tagLayers) b.vis = visOf(ctx, props);
+    // source entity and its placement, for exact measuring and snapping (src/core/query); not used for drawing
+    b.src = e; b.cx = ctx;
     return b;
   }
   function transparencyOf(t) {
@@ -980,6 +982,7 @@ export function buildDrawing(db, fonts, extra = {}) {
       space: ctx.space,
       clip: ctx.clip || null,
       ...(tagLayers ? { visF: visAdd(ctx.visF, props.visF), visO: visAdd(ctx.visO, props.visD) } : null),
+      ins: e, parent: ctx, // the block reference (or dimension, table, leader) and its own place (src/core/query)
     };
   }
   function insertVisible(e, ctx, props) {
@@ -1039,7 +1042,7 @@ export function buildDrawing(db, fonts, extra = {}) {
       }
     }
     if (e.attribs) {
-      const cctx = { ...ctx, byBlock: { color: props.color, ltype: props.ltName, lw: props.lw } };
+      const cctx = { ...ctx, byBlock: { color: props.color, ltype: props.ltName, lw: props.lw }, attOf: e };
       if (tagLayers) cctx.visF = visAdd(ctx.visF, props.visF);
       if (attClip) cctx.clip = attClip;
       for (const a of e.attribs) drawEntity(out, cctx, a);

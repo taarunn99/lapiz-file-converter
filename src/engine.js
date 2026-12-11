@@ -17,6 +17,9 @@ import { LayerView, listLayers as catalogLayers, normalizeOverrides, overridesKe
 import { findText as catalogFind } from './core/catalog/findtext.js';
 import { countBlocks as catalogBlocks } from './core/catalog/blocks.js';
 import { printGeometry, hasPrintOptions } from './core/catalog/print.js';
+import { unitsOf } from './core/query/units.js';
+import { sheetViews, sheetInfo, pickView, sheetToView, viewToWorld, worldToSheetV } from './core/query/sheetinfo.js';
+import { QueryIndex, measureDistance as measureDistanceQ, measurePolygon as measurePolygonQ } from './core/query/index.js';
 
 const isNode = typeof window === 'undefined';
 const nodeImport = (m) => import(/* @vite-ignore */ m);
@@ -505,6 +508,7 @@ export async function openDrawing(buffer, fileName = 'drawing.dwg', opts = {}) {
     warnings.unshift(`Part of this drawing is stored in ${k} other ${one ? 'file that was' : 'files that were'} not included: ${list}. Walls and other parts drawn in ${one ? 'that file are' : 'those files are'} missing. Ask the sender for ${one ? 'this file, then drop it' : 'these files, then drop them'} here together with this drawing.`);
   }
   doc.xrefs = xrefs;
+  doc.units = unitsOf(drawing.header); // INSUNITS: { code, name, toMeters, label }
   doc.missingXrefFiles = xrefFiles; // file names the UI can match against files dropped later
   // content that cannot be shown, one line per kind; then the print colour table note
   let skipped = null;
@@ -1183,3 +1187,61 @@ export function printInfo(doc, idx, o = {}) {
   const r = printGeometry(g, doc.sheetsRaw[idx], o, paperOf(view ? view.sheet(idx) : doc.sheetsRaw[idx]));
   return { paper: r.paper, k: r.k, offset: r.offset, window: r.window, unitsPerMM: r.unitsPerMM, scaleExact: r.scaleExact, area: r.area, centered: r.centered };
 }
+// ---------- units, scale, sheet geometry and the query index (measuring, snapping, object info) ----------
+// Sheet mm: origin at the sheet's lower-left corner, x to the right, y up (the PDF page frame). See src/core/query.
+function queryViews(doc, idx) {
+  if (!doc.units) doc.units = unitsOf(doc.drawing.header);
+  const mp = doc.modelPaper || 'auto';
+  if (!doc.queryViews) doc.queryViews = new Map();
+  const key = idx + '|' + mp;
+  let S = doc.queryViews.get(key);
+  if (!S) { S = sheetViews(doc, idx, geometry(doc, idx, mp)); doc.queryViews.set(key, S); }
+  return S;
+}
+// { kind, paper:{ w, h } mm, units, viewports:[{ id, handle, rect, clip, unitsPerMM, scaleText, twistRad, perspective, on }] }
+export function getSheetInfo(doc, idx) { return sheetInfo(doc, queryViews(doc, idx)); }
+// Drawing coordinates under a sheet point: model space through the viewport there, else paper space.
+export function sheetToWorld(doc, idx, xmm, ymm) {
+  if (!isFinite(xmm) || !isFinite(ymm)) return null;
+  const S = queryViews(doc, idx);
+  const v = pickView(S, xmm, ymm);
+  if (!v) return null;
+  const q = sheetToView(v, xmm, ymm);
+  const w = viewToWorld(v, q[0], q[1]);
+  return { x: w[0], y: w[1], z: w[2], space: v.space, viewportId: v.id, xmm, ymm, units: v.space === 'paper' ? v.unitsName : doc.units.name, unitsPerMM: 1 / v.s, exact: false,
+    paperUnitMM: S.paperView ? S.paperView.unitMM : 1, paperUnits: S.paperView ? S.paperView.unitsName : 'mm' };
+}
+// Sheet position of drawing coordinates: viewportId = a viewport of the sheet (model space), null = paper space on a
+// layout, or the Model sheet itself.
+export function worldToSheet(doc, idx, x, y, z = 0, viewportId = null) {
+  const S = queryViews(doc, idx);
+  const v = S.kind === 'model' ? S.views[0] : viewportId == null ? S.paperView : S.views.find(w => w.id === viewportId);
+  if (!v) return null;
+  const q = worldToSheetV(v, [x, y, z || 0]);
+  return { xmm: q[0], ymm: q[1] };
+}
+// Query index of a sheet (built once per sheet, in time slices; opts.onProgress({ phase:'index', fraction, message })).
+export async function getQueryIndex(doc, idx, opts = {}) {
+  const S = queryViews(doc, idx);
+  if (!doc.queryIndexes) doc.queryIndexes = new Map();
+  let p = doc.queryIndexes.get(S);
+  if (!p) {
+    p = (async () => {
+      const sh = doc.sheetsRaw[idx];
+      // compile what the sheet shows first (sliced, like drawing it)
+      const s = slicer(null);
+      if (sh.kind === 'layout' && !sh._paper && sh.getPaperPrimsG) { const r = await runSliced(sh.getPaperPrimsG(s), s); if (!sh._paper) sh._paper = r.value; }
+      if (sh.kind === 'model' && sh.getPrimsG) await runSliced(sh.getPrimsG(s), s);
+      else if (sh.getModelPrimsG && S.views.length) await runSliced(sh.getModelPrimsG(s), s);
+      return new QueryIndex(doc, S, { fonts }).build(opts.onProgress);
+    })();
+    doc.queryIndexes.set(S, p);
+    p.catch(() => doc.queryIndexes.delete(S));
+  }
+  return p;
+}
+// Distance between two snap results or free points (sheetToWorld results): { value, dx, dy, dz, angleDeg, units,
+// space, exact, warning }.
+export function measureDistance(a, b) { return measureDistanceQ(a, b); }
+// Area and perimeter of the polygon through the points: { area, perimeter, units, exact }.
+export function measurePolygon(points) { return measurePolygonQ(points); }
