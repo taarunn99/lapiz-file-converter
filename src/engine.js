@@ -740,6 +740,7 @@ export async function exportPNG(doc, idx, o = {}) {
   const prog = progressOf(o.onProgress);
   o = { ...o, onProgress: null, prog };
   prog.emit('export', 0, 'Making the picture');
+  o.overlay = await overlayFor(doc, idx, o); // markups drawn on top (null: none, the picture is as before)
   const dpi = o.dpi || 300;
   const [w, h] = sheetSize(doc, idx, o.modelPaper || doc.modelPaper || 'auto');
   const L = { ...PNG_LIMITS, ...(o.limits || {}) }; // o.limits: tests only
@@ -770,6 +771,7 @@ async function pngOneCanvas(doc, idx, o, k, W, H) {
     const c2 = context2d(canvas); c2.fillStyle = '#fff'; c2.fillRect(0, 0, W, H);
     const pr = o.prog ? (p) => o.prog.tick('export', p.fraction * 0.85, 'Making the picture') : null;
     await renderSheetToCanvas(doc, idx, canvas, { ...o, pxPerMM: k, offsetX: 0, offsetY: 0, onProgress: pr });
+    if (o.overlay) drawOverlayCanvas(canvas, o.overlay, k, 0, 0);
     if (o.prog) o.prog.emit('export', 0.9, 'Saving the picture');
     let png;
     if (isNode) png = canvas.toBuffer('image/png');
@@ -810,6 +812,7 @@ async function pngTilesOnce(doc, idx, o, k, W, H, L) {
         const done = (y0 / sh * cols + c) / (Math.ceil(H / sh) * cols);
         const pr = o.prog ? (p) => o.prog.tick('export', 0.95 * (done + p.fraction / (Math.ceil(H / sh) * cols)), 'Making the picture') : null;
         await renderSheetToCanvas(doc, idx, tile, { ...o, pxPerMM: k, offsetX: -x0, offsetY: -y0, onProgress: pr });
+        if (o.overlay) drawOverlayCanvas(tile, o.overlay, k, -x0, -y0);
         const px = ctx.getImageData(0, 0, ww, hh).data;
         if (!strip) enc.addRows(px, hh, ww * 4);
         else for (let r = 0; r < hh; r++) strip.set(px.subarray(r * ww * 4, (r + 1) * ww * 4), (r * W + x0) * 4);
@@ -827,7 +830,8 @@ function concatBytes(parts) {
 }
 
 export async function exportPDF(doc, o = {}) {
-  const { PDFDocument } = await import('pdf-lib');
+  const pdfLib = await import('pdf-lib');
+  const { PDFDocument } = pdfLib;
   const fontkit = (await import('@pdf-lib/fontkit')).default;
   const { PdfDevice } = await import('./render/pdfDevice.js');
   const pdf = await PDFDocument.create();
@@ -848,9 +852,13 @@ export async function exportPDF(doc, o = {}) {
     const sh = doc.sheetsRaw[idx];
     if (sh && sh.kind === 'layout' && !sh._paper && sh.getPaperPrimsG && sliced(o)) { const r = await runSliced(sh.getPaperPrimsG(s), s); if (!sh._paper) sh._paper = r.value; }
   }
+  // markups drawn on top of sheets (o.overlays), and their fonts
+  const overlays = new Map();
+  for (const idx of list) { const ov = await overlayFor(doc, idx, o); if (ov) overlays.set(idx, ov); }
   // embed only the fonts the exported sheets use
-  if (dev.prepareFonts) await dev.prepareFonts(usedFontKeys(doc, list));
+  if (dev.prepareFonts) await dev.prepareFonts(overlays.size ? [...new Set([...usedFontKeys(doc, list), ...OVERLAY_FONTS])] : usedFontKeys(doc, list));
   for (const idx of list) {
+    if (overlays.has(idx)) overlayPdfPage(dev, overlays.get(idx), o, pdfLib);
     if (sliced(o)) {
       prog.emit('export', 0.05 + 0.85 * at / n, n > 1 ? `Drawing sheet ${at + 1} of ${n}` : 'Drawing the sheet');
       const r = await runSliced(renderSheetSliced(doc.drawing, doc.sheetsRaw[idx], dev, renderOpts(doc, idx, o), s), s);
@@ -864,6 +872,54 @@ export async function exportPDF(doc, o = {}) {
   const out = await pdf.save({ useObjectStreams: true });
   prog.emit('done', 1, 'Done');
   return out;
+}
+// ---------- markups over exported sheets ----------
+// o.overlays = { [sheetIdx]: markupDoc } (src/render/markupDraw.js). A sheet without markups is drawn exactly as
+// before. o.markupComments: also write the markups as PDF comments (annotations).
+const OVERLAY_FONTS = ['sans', 'sansBold'];
+async function overlayFor(doc, idx, o) {
+  const mk = o.overlays && o.overlays[idx];
+  if (!mk) return null;
+  const md = await import('./render/markupDraw.js');
+  if (!md.hasMarkups(mk)) return null;
+  await prepareMarkupFonts(mk.items.map(it => [it.text, it.author, it.label]).flat().filter(Boolean));
+  return { md, mk, frame: markupFrame(doc, idx, o.modelPaper || doc.modelPaper || 'auto') };
+}
+// Sheet size (mm) and model scale (paper mm per drawing unit; 1 on layouts) the markups of a sheet are placed in.
+export function markupFrame(doc, idx, modelPaper) {
+  const g = geometry(doc, idx, modelPaper || doc.modelPaper || 'auto');
+  const it = doc.sheetsRaw[idx] && doc.sheetsRaw[idx].kind === 'model' && g.items[0];
+  return { w: g.widthMM, h: g.heightMM, s: it && it.vt && it.vt.scale > 0 ? it.vt.scale : 1 };
+}
+// Fonts markups are written with (bold for stamps, fallbacks for other scripts), ready for canvas and PDF.
+export async function prepareMarkupFonts(strings = []) {
+  if (!fonts) return;
+  await fonts.ensureKeys(OVERLAY_FONTS);
+  if (strings.length) await fonts.ensureFor(strings);
+  if (!isNode) await registerBrowserFonts(); else await registerNodeFonts();
+}
+function drawOverlayCanvas(canvas, ov, k, ox, oy) {
+  const ctx = canvas.getContext('2d');
+  ctx.save();
+  try {
+    const dev = canvasDevice(ctx, { pxPerMM: k, offsetX: ox, offsetY: oy });
+    dev.begin(ov.frame.w, ov.frame.h);
+    ov.md.drawMarkupDoc(dev, ov.mk, { fonts, frame: ov.frame });
+    dev.end();
+  } finally { ctx.restore(); }
+}
+// The markups go at the end of the page's content (the drawing's own content is unchanged), just before the device
+// closes the page; with o.markupComments they are also added as PDF comments.
+function overlayPdfPage(dev, ov, o, pdfLib) {
+  const had = Object.prototype.hasOwnProperty.call(dev, 'end'), prev = dev.end;
+  dev.end = function () {
+    if (had) dev.end = prev; else delete dev.end;
+    try {
+      ov.md.drawMarkupDoc(dev, ov.mk, { fonts, frame: ov.frame });
+      if (o.markupComments) ov.md.addPdfAnnotations(dev.page, ov.mk, { fonts, frame: ov.frame }, pdfLib);
+    } catch (e) { console.warn('Markups could not be added to the PDF', e); }
+    return dev.end();
+  };
 }
 function usedFontKeys(doc, list) {
   const keys = new Set();
