@@ -1060,30 +1060,3 @@ export async function runSliced(g, sliceMs = 12) {
 export function boundaryAt(ix, xmm, ymm, opts) { return runSync(traceGen(ix, xmm, ymm, opts)); }
 export function boundaryAtSliced(ix, xmm, ymm, opts) { return runSliced(traceGen(ix, xmm, ymm, opts)); }
 
-// debugging: the walk of one view (test scripts only)
-export function* walkDebug(ix, vi, xmm, ymm, opts = {}) {
-  const v = ix.views[vi], q = sheetToView(v, xmm, ymm);
-  const R0 = v.rect, c0 = sheetToView(v, R0[0], R0[1]), c1 = sheetToView(v, R0[2], R0[3]);
-  const fb = [Math.min(c0[0], c1[0]), Math.min(c0[1], c1[1]), Math.max(c0[0], c1[0]), Math.max(c0[1], c1[1])];
-  const mag = Math.max(Math.abs(q[0]), Math.abs(q[1]), Math.abs(fb[0]), Math.abs(fb[1]), Math.abs(fb[2]), Math.abs(fb[3]));
-  const eps = Math.max(mag, fb[2] - fb[0], fb[3] - fb[1]) * 1e-9;
-  const info = { splines: 0 };
-  const W = new Walk(ix, vi, q, eps, opts, info);
-  const toS = (p) => [(p[0] + q[0]) * v.s + v.t[0], (p[1] + q[1]) * v.s + v.t[1]];
-  const dir = [Math.cos(RAY), Math.sin(RAY)];
-  const tb = [fb[0] - q[0], fb[1] - q[1], fb[2] - q[0], fb[3] - q[1]];
-  let smax = Infinity;
-  for (const [k, lim] of [[0, tb[0]], [0, tb[2]], [1, tb[1]], [1, tb[3]]]) { const s = dir[k] !== 0 ? lim / dir[k] : Infinity; if (s > 0 && s < smax) smax = s; }
-  const walks = [];
-  let s0 = 0, hit;
-  while ((hit = W.ray(s0, smax)) && walks.length < 6) {
-    const w = W.walk(hit.k, hit.u, hit.d, opts.maxSteps || 20000);
-    walks.push({ broken: w.broken, at: w.at, hit: { ...hit, edge: W.edges[hit.k] && { k: W.edges[hit.k].k, id: W.edges[hit.k].id } }, closed: w.closed, area: w.area, steps: w.pieces.length, poly: W.polygon(w.pieces, SPLINE_TOL_MM / v.s).map(toS), dead: w.dead.map(toS),
-      trace: w.pieces.slice(opts.trace < 0 ? opts.trace : 0, opts.trace > 0 ? opts.trace : undefined).map(p => ({ k: p.k, id: W.edges[p.k].id, type: W.edges[p.k].k, u0: p.u0, u1: p.u1, A: toS(p.A), B: toS(p.B) })) });
-    if (!w.closed || w.area > 0) break;
-    s0 = W.rayExit(w.pieces) + 2 * eps;
-  }
-  yield;
-  return { eps, walks };
-}
-export const _internals = { gather, arrange, topology, edgesOfObject, Walk };
