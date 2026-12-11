@@ -102,21 +102,25 @@ function render(ctx) {
   const vr = V.visibleRect();
   const ref = s.pointer || V.screenToSheet((vr.x0 + vr.x1) / 2, (vr.y0 + vr.y1) / 2);
   const sc = ref ? scaleAt(ctx, ref.xmm, ref.ymm) : null;
-  if (!sc) { box.hidden = true; return; }
-  box.hidden = false;
+  if (!sc) { if (!box.hidden) box.hidden = true; return; }
+  if (box.hidden) box.hidden = false;
   const bar = niceBar(sc.upm, V.pxPerMM(), sc.units, sc.space);
   const u = unitsInfo(unitsOf(ctx));
-  s.ratioEl.textContent = sc.perspective ? '3D view' : (sc.ratio || (sc.space === 'model' ? 'Model' : ''));
-  s.whereEl.textContent = sc.space === 'paper' ? 'Sheet, real paper size'
+  // the page is only touched where something changed (this runs on every frame of a zoom)
+  const set = (e, t) => { if (e.textContent !== t) e.textContent = t; };
+  set(s.ratioEl, sc.perspective ? '3D view' : (sc.ratio || (sc.space === 'model' ? 'Model' : '')));
+  set(s.whereEl, sc.space === 'paper' ? 'Sheet, real paper size'
     : sc.where === 'Viewport' ? (sc.perspective ? 'no scale' : sc.standard ? 'View scale' : 'Not a standard scale')
-      : 'Units: ' + u.long;
-  s.box.classList.toggle('odd', sc.where === 'Viewport' && !sc.standard && !sc.perspective);
+      : 'Units: ' + u.long);
+  const odd = sc.where === 'Viewport' && !sc.standard && !sc.perspective;
+  if (s.box.classList.contains('odd') !== odd) s.box.classList.toggle('odd', odd);
   if (bar && !sc.perspective) {
-    s.barEl.hidden = false;
-    s.barEl.style.width = Math.round(bar.px) + 'px';
-    s.barLbl.textContent = fmtNum(bar.value, 3) + ' ' + bar.short;
-    s.barMid.textContent = fmtNum(bar.value / 2, 3);
-  } else s.barEl.hidden = true;
+    if (s.barEl.hidden) s.barEl.hidden = false;
+    const w = Math.round(bar.px) + 'px';
+    if (s.barEl.style.width !== w) s.barEl.style.width = w;
+    set(s.barLbl, fmtNum(bar.value, 3) + ' ' + bar.short);
+    set(s.barMid, fmtNum(bar.value / 2, 3));
+  } else if (!s.barEl.hidden) s.barEl.hidden = true;
   // coordinates of the pointer, in drawing units
   if (s.pointer && ctx.engine.sheetToWorld) {
     let w = null;
@@ -124,10 +128,10 @@ function render(ctx) {
     if (w) {
       const d = w.space === 'paper' ? 1 : Math.max(0, Math.min(4, Math.ceil(-Math.log10((sc.upm || 1) / Math.max(V.pxPerMM(), 1e-6)))));
       const un = w.space === 'paper' ? 'mm on the sheet' : u.short;
-      s.xyEl.textContent = `X ${fmtNum(w.x, d, true)}   Y ${fmtNum(w.y, d, true)}  ${un}`;
-      s.xyEl.hidden = false;
-    } else s.xyEl.hidden = true;
-  } else s.xyEl.hidden = true;
+      set(s.xyEl, `X ${fmtNum(w.x, d, true)}   Y ${fmtNum(w.y, d, true)}  ${un}`);
+      if (s.xyEl.hidden) s.xyEl.hidden = false;
+    } else if (!s.xyEl.hidden) s.xyEl.hidden = true;
+  } else if (!s.xyEl.hidden) s.xyEl.hidden = true;
 }
 const later = (ctx) => { const s = st(ctx); if (!s.raf) s.raf = requestAnimationFrame(() => render(ctx)); };
 

@@ -261,6 +261,7 @@ export function createToolHost(opts) {
     const wasHidden = panel.hidden;
     panel.hidden = false;
     stage.classList.add('panel-open');
+    dropCover();
     if (wasHidden) { panelSize = o.size || 'half'; panel.dataset.size = panelSize; }
     requestOverlay();
   }
@@ -269,7 +270,7 @@ export function createToolHost(opts) {
     if (panel.hidden) return;
     const c = panelCleanup; panelCleanup = null;
     if (c) { try { c(); } catch (e) { console.error(e); } }
-    panel.hidden = true; panelOwner = null;
+    panel.hidden = true; panelOwner = null; dropCover();
     pBody.innerHTML = '';
     stage.classList.remove('panel-open');
     if (!byHost && active !== VIEW && active.kind === 'panel') activate('view');
@@ -294,12 +295,23 @@ export function createToolHost(opts) {
     else if (dy > 60) { if (panelSize === 'full' && !(quick && dy > 140)) panelSize = 'half'; else { closePanel(false); return; } }
     else if (dy < -40) panelSize = 'full';
     panel.dataset.size = panelSize;
+    dropCover();
   };
   grab.addEventListener('pointerup', endDrag);
+  panel.addEventListener('transitionend', dropCover);
+  panel.addEventListener('animationend', dropCover);
   grab.addEventListener('pointercancel', () => { drag = null; panel.style.transform = ''; });
 
-  // what the panel and bars cover on the drawing, CSS px (for zoomTo and Fit)
+  // what the panel and bars cover on the drawing, CSS px (for zoomTo and Fit). Kept until the layout changes, so
+  // readouts that ask on every frame of a gesture never make the browser lay the page out again.
+  let coverCache = null;
+  const dropCover = () => { coverCache = null; };
   function panelCover() {
+    if (coverCache) return coverCache;
+    coverCache = measureCover();
+    return coverCache;
+  }
+  function measureCover() {
     const sr = stage.getBoundingClientRect();
     const out = { top: 0, right: 0, bottom: 0, left: 0 };
     if (hidden || destroyed) return out;
@@ -316,6 +328,7 @@ export function createToolHost(opts) {
 
   // ---------- layout: phone (bottom bar, bottom sheet) or computer (top bar, side panel) ----------
   function layout() {
+    dropCover();
     const w = stage.clientWidth, h = stage.clientHeight;
     const phone = w < 700;
     if (phone !== ctx.isPhone) { ctx.isPhone = phone; stage.classList.toggle('tools-compact', phone); }
@@ -476,6 +489,7 @@ export function createToolHost(opts) {
 
   function show(on) {
     hidden = !on;
+    dropCover();
     stage.classList.toggle('tools-off', hidden);
     if (hidden) { cancelPresses(); presses.clear(); const g = overlay.getContext('2d'); g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, overlay.width, overlay.height); }
     else requestOverlay();

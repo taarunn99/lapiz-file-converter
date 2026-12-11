@@ -95,7 +95,7 @@ async function go(ctx, i) {
   if (r.sheetIdx !== ctx.sheetIdx) await ctx.ui.selectSheet(r.sheetIdx);
   // zoom so the text is easy to read: about 30 px high on screen, never further out than the whole sheet
   const h = Math.max(r.hMM || 2.5, 0.2);
-  const half = Math.max(h * 14, 6);
+  const half = Math.max(h * 9, 4);
   ctx.viewer.zoomTo({ x0: r.xmm - half, y0: r.ymm - half * 0.6, x1: r.xmm + half, y1: r.ymm + half * 0.6 }, { maxZoom: 30 / h });
   pulse(ctx, r);
 }

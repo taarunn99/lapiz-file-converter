@@ -276,3 +276,5 @@
 .bk-show { align-self: flex-start; }
 /* the open panel carries the tool's hint itself */
 .stage.has-tools.panel-open .tbar-hint { opacity: 0; }
+.stage.has-tools.tools-compact .tbar-widgets { max-width: calc(100% - 160px); }
+.stage.has-tools.tools-compact .sr-xy { white-space: normal; font-size: 11px; }
