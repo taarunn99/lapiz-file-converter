@@ -164,6 +164,7 @@ function hint(s) {
   let h = '';
   if (s.ixMsg) h = s.ixMsg;
   else if (needsUnits(s)) h = 'Answer the units question in the panel first';
+  else if (s.kept) h = 'Saved. Save it again as another item, or ' + v.toLowerCase() + ' the drawing to start a new one';
   else if (s.mode === 'length') {
     const n = s.pts.length;
     if (s.lengthKind === 'one') h = n === 0 ? v + ' where the length starts' : n === 1 ? 'Now ' + v.toLowerCase() + ' where it ends' : 'Save it, or ' + v.toLowerCase() + ' a new start point';
@@ -190,7 +191,7 @@ function needsUnits(s) {
 // ---------- current measurement ----------
 function resetCurrent(s, keepParts = false) {
   s.pts = []; s.arcMid = null; s.hover = null; s.hoverArea = null; s.picks = []; s.pick = null;
-  s.markers = []; s.like = null; s.saving = null; s.finished = false;
+  s.markers = []; s.like = null; s.saving = null; s.finished = false; s.kept = false;
   if (!keepParts) s.parts = [];
   s.seq++;
   s.result = null;
@@ -422,6 +423,8 @@ function readCount(s) {
 async function onTap(s, ev) {
   if (needsUnits(s)) { s.ctx.ui.toast('First answer the units question in the measure panel.'); return; }
   if (s.saving && !s.editing) { s.saving = null; renderSave(s); }
+  // the saved measurement stays on screen (to save it again, e.g. a room's m2 and then its edge as an upstand); a new tap starts a new one
+  if (s.kept) resetCurrent(s);
   const ctx = s.ctx;
   if (!ctx.engine.measureDistance && s.mode !== 'count') { ctx.ui.toast('Measuring is not available in this version of the page. Reload it and try again.', true); return; }
   if (s.mode === 'length' || (s.mode === 'area' && s.areaMethod === 'corners')) {
@@ -728,10 +731,13 @@ function openSave(s, kind) {
     if (!h || !Number.isFinite(r.baseM)) { s.ctx.ui.toast('Pick or type the height first.'); return; }
     s.takeoff.addHeightPreset(h * 1000);
     const hmm = C.fmt(h * 1000, h * 1000 % 1 ? 1 : 0) + ' mm';
-    word = s.mode === 'length' ? 'Upstand ' + hmm : 'Wall ' + hmm;
-    cat = s.mode === 'length' ? 'Upstands' : 'Basement walls';
+    word = s.mode === 'length' || kind === 'height' ? 'Upstand ' + hmm : 'Wall ' + hmm;
+    cat = s.mode === 'length' || kind === 'height' ? 'Upstands' : 'Basement walls';
     if (kind === 'height') { // upstands and skirtings are billed in linear metres with the height stated
-      note = 'Height ' + hmm + ', area ' + C.fmt(r.baseM * h, 2) + ' m²';
+      qty = r.baseM; unit = 'm';
+      if (s.mode !== 'length') { value = NaN; valueUnits = ''; }
+      note = (s.mode === 'length' ? '' : 'Edge of the area outline, ') + 'height ' + hmm + ', upstand area ' + C.fmt(r.baseM, 2) + ' m x ' + C.fmt(h, 3) + ' m = ' + C.fmt(r.baseM * h, 2) + ' m²';
+      note = note.charAt(0).toUpperCase() + note.slice(1);
     } else {
       qty = r.baseM * h; unit = 'm2';
       if (s.mode === 'length') word += ' area';
@@ -773,10 +779,9 @@ function commitSave(s) {
     sheetIdx: ctx.sheetIdx, sheetName: sheetName(ctx, ctx.sheetIdx), scaleText: scaleTextFor(s, fp), space: fp ? fp.space || null : null,
     exact: !!f.exact, value: Number.isFinite(f.value) ? f.value : null, valueUnits: f.valueUnits || '', note: f.note || '', shape: f.shape,
   });
-  ctx.ui.toast('Saved to the takeoff list: ' + name + '.');
+  ctx.ui.toast('Saved to the takeoff list: ' + name + '.' + (s.mode === 'area' && f.kind !== 'height' ? ' The outline stays, so you can also save its edge as an upstand.' : ''));
   s.saving = null;
-  resetCurrent(s);
-  s.height = '';
+  s.kept = true;
   renderAll(s);
   hint(s);
   ctx.viewer.requestOverlay();
@@ -949,13 +954,13 @@ function renderWall(s) {
   const key = s.mode + ':' + s.takeoff.heightPresets.join(',');
   if (box.dataset.for !== key) {
     box.dataset.for = key;
-    box.innerHTML = `<div class="ms-wall-h">${len ? 'Upstand or skirting height' : 'Wall height, for wall area = perimeter x height'}</div>
+    box.innerHTML = `<div class="ms-wall-h">${len ? 'Upstand or skirting height' : 'Upstand or wall height along the edge (perimeter x height)'}</div>
       <div class="ms-cats ms-presets" role="group" aria-label="Height">${s.takeoff.heightPresets.map(mm => `<button type="button" class="ms-cat" data-mm="${mm}" aria-pressed="false">${C.fmt(mm, 0)} mm</button>`).join('')}</div>
       <label class="ms-field"><span>Or type a height</span>
       <div class="ms-wall-row"><input type="text" inputmode="decimal" name="ms-height" autocomplete="off" placeholder="${len ? 'for example 250' : 'for example 3.2'}">
       ${seg('Height unit', [['mm', 'mm'], ['m', 'm']], s.heightUnit)}</div></label>
       <div class="ms-wall-out" aria-live="polite"></div>
-      <div class="ms-acts" style="grid-template-columns:${len ? '1fr 1fr' : '1fr'}">${len ? `<button type="button" class="btn ms-len-save">${SVG(ICON.save)}<span>Save length, m</span></button>` : ''}<button type="button" class="btn ms-wall-save">${SVG(ICON.save)}<span>${len ? 'Save area, m²' : 'Save wall area'}</span></button></div>`;
+      <div class="ms-acts" style="grid-template-columns:1fr 1fr"><button type="button" class="btn ms-len-save">${SVG(ICON.save)}<span>${len ? 'Save length, m' : 'Save edge as upstand, m'}</span></button><button type="button" class="btn ms-wall-save">${SVG(ICON.save)}<span>${len ? 'Save area, m²' : 'Save wall area, m²'}</span></button></div>`;
     const inp = box.querySelector('input');
     inp.value = s.height;
     inp.addEventListener('input', () => { s.height = inp.value; wallOut(s); });
