@@ -341,14 +341,16 @@ async function readArea(s, live) {
   const warning = all.map(p => p.warning).find(Boolean) || (mixedPaper ? 'Some parts were measured on the paper and some in the drawing, so they cannot be added up. Undo the part on the paper, or measure every part inside the same view.' : null);
   const cornerPts = withMids(all.flatMap(p => p.pts || []));
   let acc;
+  const traced = all.filter(p => p.traced);
   if (warning) acc = { exact: false, text: 'See the warning below.' };
+  else if (exact && traced.length && all.every(p => p.method === 'inside')) acc = { exact: true, text: 'Area from the lines around the point.' };
   else if (exact) acc = { exact: true, text: all.every(p => p.method === 'inside') ? 'Taken from the outline of the object in the drawing.' : all.some(p => p.method === 'inside') ? 'Taken from outlines in the drawing and snapped corners.' : 'Every corner snapped to the drawing.' };
   else if (cornerPts.some(p => !p.exact)) acc = accuracyText(cornerPts, true, 'Every corner');
   else acc = { exact: false, text: 'The drawing only gives this approximately (for example a curve stored as an approximation).' };
   const curveNote = all.some(p => p.curvesByTool) ? 'Curved sides are added with exact arc formulas.' : null;
   return {
     kind: (all.length > 1 ? 'Area, total' : s.areaSign < 0 && cur ? 'Area to take away' : 'Area') + (paper ? ' on the paper' : ''),
-    big, sub, lines, acc, warning, note: paper ? paperWhy(all.flatMap(p => p.pts || [p.ref])) : [viewNote(s, all[0].pts ? all[0].pts[0] : all[0].ref), curveNote, known || mixedPaper ? null : unitsLine(u0)].filter(Boolean).join(' ') || null,
+    big, sub, lines, acc, warning, note: paper ? paperWhy(all.flatMap(p => p.pts || [p.ref])) : [viewNote(s, all[0].pts ? all[0].pts[0] : all[0].ref), curveNote, traced.length ? [acc.text === 'Area from the lines around the point.' ? null : 'Area from the lines around the point.', traced[0].note].filter(Boolean).join(' ') : null, known || mixedPaper ? null : unitsLine(u0)].filter(Boolean).join(' ') || null,
     qty: known ? netM2 : NaN, unit: 'm2', value: sameU && !mixedPaper ? netDraw : NaN, valueUnits: u0.name + '2', exact: exact && !warning,
     baseM: known ? addPerM : NaN, baseWord: 'perimeter', parts: all, paper,
     complete: !live && parts.length > 0 && !cur,
@@ -491,7 +493,7 @@ async function tapInside(s, ev) {
   if (!ix || !ix.areaAt) { ctx.ui.toast('Tap inside is not available here. Use Tap corners instead.'); return; }
   s.busy = 'Finding the area'; renderActions(s);
   let r = null;
-  try { r = await ix.areaAt(ev.xmm, ev.ymm); } catch (e) { console.error(e); r = null; }
+  try { r = await ix.areaAt(ev.xmm, ev.ymm, { sliced: true }); } catch (e) { console.error(e); r = null; }
   s.busy = '';
   if (!r) { ctx.ui.toast('No closed outline or hatch around that point. ' + verb() + ' inside a closed shape, or use Tap corners.'); renderActions(s); return; }
   if (r.area == null || r.noArea || !Number.isFinite(r.area)) { ctx.ui.toast(r.note || 'No area: the outline around that point crosses itself.', true); renderActions(s); return; }
@@ -502,10 +504,10 @@ async function tapInside(s, ev) {
   const space = r.space || info.space || (w && w.space) || 'model';
   const viewportId = r.viewportId != null ? r.viewportId : info.viewportId != null ? info.viewportId : (w ? w.viewportId : null);
   let polys = [];
-  try { polys = (await ix.outline(r.id)) || []; } catch (e) { polys = []; }
-  polys = capPolys(C.chainPolys(polys));
+  if (r.id == null && r.loops) polys = capPolys(r.loops); // traced from the lines around the point: its own outline
+  else { try { polys = (await ix.outline(r.id)) || []; } catch (e) { polys = []; } polys = capPolys(C.chainPolys(polys)); }
   const units = unitsOf(s, space);
-  s.parts.push({ sign: s.areaSign, area: r.area, perimeter: r.perimeter, units, exact: r.exact !== false, method: 'inside',
+  s.parts.push({ sign: s.areaSign, area: r.area, perimeter: r.perimeter, units, exact: r.exact !== false, method: 'inside', traced: r.method === 'boundary',
     polys, ref: { space, viewportId, xmm: ev.xmm, ymm: ev.ymm }, type: info.type || r.type || '', id: r.id, note: r.note || info.note || null });
   s.hoverArea = null;
   await recompute(s, false);
@@ -1277,13 +1279,15 @@ async function onHover(s, ev) {
       const ix = s.ixReady.get(s.ctx.sheetIdx);
       if (ix && ix.areaAt) {
         let r = null;
-        try { r = await ix.areaAt(ev.xmm, ev.ymm); } catch (e) { r = null; }
+        try { r = await ix.areaAt(ev.xmm, ev.ymm, { sliced: true, budgetMs: 400 }); } catch (e) { r = null; }
+        if (r && r.gap) r = null;
         if (!r) { if (s.hoverArea) { s.hoverArea = null; if (!s.parts.length) { s.result = null; renderReadout(s); renderActions(s); } s.ctx.viewer.requestOverlay(); } }
-        else if (!s.hoverArea || s.hoverArea.id !== r.id) {
+        else if (!s.hoverArea || s.hoverArea.id !== (r.id != null ? r.id : r.key)) {
           let polys = [];
-          try { polys = capPolys(C.chainPolys((await ix.outline(r.id)) || []), 6000); } catch (e) { polys = []; }
+          if (r.id == null && r.loops) polys = capPolys(r.loops, 6000);
+          else try { polys = capPolys(C.chainPolys((await ix.outline(r.id)) || []), 6000); } catch (e) { polys = []; }
           const info = infoOf(s, ix, r.id) || {};
-          s.hoverArea = { id: r.id, res: r, polys, units: unitsOf(s, info.space || 'model') };
+          s.hoverArea = { id: r.id != null ? r.id : r.key, res: r, polys, units: unitsOf(s, info.space || r.space || 'model') };
           if (!s.parts.length) await recompute(s, true); else s.ctx.viewer.requestOverlay();
         }
       } else getIx(s);

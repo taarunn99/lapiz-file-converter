@@ -512,8 +512,8 @@ function* withBoundary(ix, best, rank, xmm, ymm, opts) {
     const b = yield* traceGen(ix, xmm, ymm, opts);
     return b && !b.gap ? b : (best || b);
   }
-  const k = best.id * 4, B = ix.box;
-  const b = yield* traceGen(ix, xmm, ymm, { ...opts, capSheet: [B[k], B[k + 1], B[k + 2], B[k + 3]] });
+  const k = best.id * 4, B = ix.box, m = 0.5 + 0.05 * Math.max(B[k + 2] - B[k], B[k + 3] - B[k + 1]);
+  const b = yield* traceGen(ix, xmm, ymm, { ...opts, capSheet: [B[k] - m, B[k + 1] - m, B[k + 2] + m, B[k + 3] + m] });
   if (!b || b.gap) return best;
   if (b.sheetArea < 0.5 * rank) return { ...b, alternative: best };
   if (!(Math.abs(b.area - best.area) <= 1e-9 * best.area)) best.alternative = b;

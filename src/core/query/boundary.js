@@ -12,7 +12,7 @@
 // connected groups of curves) are taken out. Areas are exact: straight sides by the shoelace formula, arcs by their
 // closed form (the circular or elliptical segment added), in drawing units of the view (model units through a
 // viewport, never paper units). The search starts near the point and grows until the face closes inside it.
-import { pointAt, derivAt, areaVec, curveLength, sampleCurve, TAU } from './curves.js';
+import { pointAt, derivAt, areaVec, curveLength, sampleCurve, translateCurve, integrate, TAU } from './curves.js';
 import { intersect, nearest, pointInPoly } from './ops2d.js';
 import { sheetToView, worldToView, viewsAt, isPlan } from './sheetinfo.js';
 
@@ -21,8 +21,8 @@ const USE = new Set(['LINE', 'XLINE', 'RAY', 'ARC', 'CIRCLE', 'ELLIPSE', 'LWPOLY
 const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
 const nextTask = typeof setImmediate === 'function' ? () => new Promise(r => setImmediate(r))
   : (typeof MessageChannel !== 'undefined' ? (() => { const ch = new MessageChannel(), q = []; ch.port1.onmessage = () => { const f = q.shift(); if (f) f(); }; return () => new Promise(r => { q.push(r); ch.port2.postMessage(0); }); })() : () => new Promise(r => setTimeout(r, 0)));
-// splines are followed by straight pieces this close to the curve: 0.0001 mm on the sheet
-export const SPLINE_TOL_MM = 1e-4;
+// splines are followed by straight pieces this close to the curve: 0.001 mm on the sheet (0.1 mm at 1:100)
+export const SPLINE_TOL_MM = 1e-3;
 const LIMIT_PIECES = 400000;
 
 // ---------- 2D curve helpers (view coordinates) ----------
@@ -54,7 +54,7 @@ function flatten(c, tol, out) {
   const seg = (t0, p0, t1, p1, d) => {
     const tm = (t0 + t1) / 2, pm = pointAt(c, tm);
     const q1 = pointAt(c, (t0 + tm) / 2), q2 = pointAt(c, (tm + t1) / 2);
-    if (d >= 22 || out.length > 20000 || Math.max(dev(pm, p0, p1), dev(q1, p0, p1), dev(q2, p0, p1)) <= tol) { out.push([p0, p1]); return; }
+    if (d >= 22 || out.length > 20000 || Math.max(dev(pm, p0, p1), dev(q1, p0, p1), dev(q2, p0, p1)) <= tol) { out.push([p0, p1, t0, t1]); return; }
     seg(t0, p0, tm, pm, d + 1); seg(tm, pm, t1, p1, d + 1);
   };
   for (let i = 1; i < S.length; i++) seg(S[i - 1][0], [S[i - 1][1], S[i - 1][2]], S[i][0], [S[i][1], S[i][2]], 0);
@@ -75,7 +75,7 @@ function clipCurve(c, polys, keep) {
     const t0 = ts[i - 1], t1 = ts[i];
     if (t1 === t0) continue;
     if (!keep(pointAt(c, (t0 + t1) / 2))) continue;
-    out.push(c.k === 'L' ? { k: 'L', a: pointAt(c, t0), b: pointAt(c, t1) } : { ...c, t0, t1 });
+    out.push(c.k === 'L' ? { k: 'L', a: pointAt(c, t0), b: pointAt(c, t1), ...(c.src ? { src: c.src, s0: c.s0 + (c.s1 - c.s0) * t0, s1: c.s0 + (c.s1 - c.s0) * t1 } : null) } : { ...c, t0, t1 });
   }
   return out;
 }
@@ -102,57 +102,64 @@ function clipPolysOf(ix, G, id) {
   }
   return out.filter(p => p.length >= 2);
 }
-// Edges (L and A curves, moved so that the point q is the origin) of the objects of view vi whose curves reach into
-// box (view coordinates). Each edge: { k, ..., id, approx }.
+// Edges (L and A curves, moved so that the point q is the origin) of object id whose curves reach into box (view
+// coordinates; null = all). Each edge: { k, ..., id, approx, box }. Splines become straight stand-ins within tol that
+// remember the spline (src) and their parameters on it.
+function edgesOfObject(ix, id, q, tol, info, box, out) {
+  const G = ix.geom(id), e = G.ent;
+  if (!e || !USE.has(e.type)) return;
+  if (e.type === 'POLYLINE2D' && ((e.flag || 0) & 80)) return; // meshes
+  const inBox = (b) => !box || (b[2] >= box[0] && b[0] <= box[2] && b[3] >= box[1] && b[1] <= box[3]);
+  const mv = (c) => (c.k === 'L' ? { k: 'L', a: [c.a[0] - q[0], c.a[1] - q[1]], b: [c.b[0] - q[0], c.b[1] - q[1]] } : { k: 'A', c: [c.c[0] - q[0], c.c[1] - q[1]], u: [c.u[0], c.u[1]], v: [c.v[0], c.v[1]], t0: c.t0, t1: c.t1 });
+  let polys = null;
+  for (const cu of G.curves) {
+    let cs = [];
+    const c = cu.c2;
+    if (c.k === 'L') { if (c.a[0] === c.b[0] && c.a[1] === c.b[1]) continue; cs.push({ k: 'L', a: [c.a[0], c.a[1]], b: [c.b[0], c.b[1]] }); }
+    else if (c.k === 'A') {
+      if (!(Math.hypot(c.u[0], c.u[1]) > 0 && Math.hypot(c.v[0], c.v[1]) > 0) || Math.abs(cr(c.u, c.v)) <= 1e-14 * Math.hypot(c.u[0], c.u[1]) * Math.hypot(c.v[0], c.v[1])) { // seen edge on
+        const S = sampleCurve(c, 8); for (let i = 1; i < S.length; i++) cs.push({ k: 'L', a: [S[i - 1][1], S[i - 1][2]], b: [S[i][1], S[i][2]], approx: true });
+      } else cs.push({ k: 'A', c: [c.c[0], c.c[1]], u: [c.u[0], c.u[1]], v: [c.v[0], c.v[1]], t0: c.t0, t1: c.t1 });
+    } else {
+      // splines: straight pieces within tol, only where they reach into the box
+      const segs = [];
+      const S = sampleCurve(c, 8);
+      let bb = [Infinity, Infinity, -Infinity, -Infinity];
+      for (const s of S) { bb[0] = Math.min(bb[0], s[1]); bb[1] = Math.min(bb[1], s[2]); bb[2] = Math.max(bb[2], s[1]); bb[3] = Math.max(bb[3], s[2]); }
+      if (c.k === 'N') for (const p of c.P) { bb[0] = Math.min(bb[0], p[0]); bb[1] = Math.min(bb[1], p[1]); bb[2] = Math.max(bb[2], p[0]); bb[3] = Math.max(bb[3], p[1]); }
+      if (!inBox(bb)) continue;
+      flatten(c, tol, segs);
+      const src = translateCurve(c, [-q[0], -q[1], 0]); // the curve itself: areas and lengths along it, not its chords
+      for (const [a, b, t0, t1] of segs) if (a[0] !== b[0] || a[1] !== b[1]) cs.push({ k: 'L', a, b, approx: true, src, s0: t0, s1: t1 });
+      info.splines++;
+    }
+    for (let ce of cs) {
+      if (!inBox(ebox(ce))) continue;
+      if (polys === null) polys = clipPolysOf(ix, G, id);
+      const pieces = polys.length ? clipCurve(ce, polys, (m) => ix.visible(G, m)) : [ce];
+      if (polys.length && pieces.length !== 1) info.clipped = true;
+      for (const pc of pieces) {
+        const m = mv(pc);
+        m.id = id; if (ce.approx) m.approx = true;
+        if (pc.src) { m.src = pc.src; m.s0 = pc.s0; m.s1 = pc.s1; }
+        m.box = ebox(m);
+        out.push(m);
+      }
+    }
+  }
+}
+// Edges of the objects of view vi whose curves reach into box (view coordinates, untranslated).
 function* gather(ix, vi, box, q, info) {
   const v = ix.views[vi];
   const sb = [box[0] * v.s + v.t[0], box[1] * v.s + v.t[1], box[2] * v.s + v.t[0], box[3] * v.s + v.t[1]];
   const ids = ix.candidates(sb[0], sb[1], sb[2], sb[3]);
   const edges = [];
   const tol = SPLINE_TOL_MM / v.s;
-  const inBox = (b) => b[2] >= box[0] && b[0] <= box[2] && b[3] >= box[1] && b[1] <= box[3];
-  const mv = (c) => (c.k === 'L' ? { k: 'L', a: [c.a[0] - q[0], c.a[1] - q[1]], b: [c.b[0] - q[0], c.b[1] - q[1]] } : { k: 'A', c: [c.c[0] - q[0], c.c[1] - q[1]], u: [c.u[0], c.u[1]], v: [c.v[0], c.v[1]], t0: c.t0, t1: c.t1 });
   let n = 0;
   for (const id of ids) {
     if (ix.oView[id] !== vi) continue;
     if ((++n & 63) === 0) yield;
-    const G = ix.geom(id), e = G.ent;
-    if (!e || !USE.has(e.type)) continue;
-    if (e.type === 'POLYLINE2D' && ((e.flag || 0) & 80)) continue; // meshes
-    let polys = null;
-    for (const cu of G.curves) {
-      let cs = [];
-      const c = cu.c2;
-      if (c.k === 'L') { if (c.a[0] === c.b[0] && c.a[1] === c.b[1]) continue; cs.push({ k: 'L', a: [c.a[0], c.a[1]], b: [c.b[0], c.b[1]] }); }
-      else if (c.k === 'A') {
-        if (!(Math.hypot(c.u[0], c.u[1]) > 0 && Math.hypot(c.v[0], c.v[1]) > 0) || Math.abs(cr(c.u, c.v)) <= 1e-14 * Math.hypot(c.u[0], c.u[1]) * Math.hypot(c.v[0], c.v[1])) { // seen edge on
-          const S = sampleCurve(c, 8); for (let i = 1; i < S.length; i++) cs.push({ k: 'L', a: [S[i - 1][1], S[i - 1][2]], b: [S[i][1], S[i][2]], approx: true });
-        } else cs.push({ k: 'A', c: [c.c[0], c.c[1]], u: [c.u[0], c.u[1]], v: [c.v[0], c.v[1]], t0: c.t0, t1: c.t1 });
-      } else {
-        // splines: straight pieces within tol, only where they reach into the box
-        const segs = [];
-        const S = sampleCurve(c, 8);
-        let bb = [Infinity, Infinity, -Infinity, -Infinity];
-        for (const s of S) { bb[0] = Math.min(bb[0], s[1]); bb[1] = Math.min(bb[1], s[2]); bb[2] = Math.max(bb[2], s[1]); bb[3] = Math.max(bb[3], s[2]); }
-        if (c.k === 'N') for (const p of c.P) { bb[0] = Math.min(bb[0], p[0]); bb[1] = Math.min(bb[1], p[1]); bb[2] = Math.max(bb[2], p[0]); bb[3] = Math.max(bb[3], p[1]); }
-        if (!inBox(bb)) continue;
-        flatten(c, tol, segs);
-        for (const [a, b] of segs) if (a[0] !== b[0] || a[1] !== b[1]) cs.push({ k: 'L', a, b, approx: true });
-        info.splines++;
-      }
-      for (let ce of cs) {
-        if (!inBox(ebox(ce))) continue;
-        if (polys === null) polys = clipPolysOf(ix, G, id);
-        const pieces = polys.length ? clipCurve(ce, polys, (m) => ix.visible(G, m)) : [ce];
-        if (polys.length && pieces.length !== 1) info.clipped = true;
-        for (const pc of pieces) {
-          const m = mv(pc);
-          m.id = id; if (ce.approx) m.approx = true;
-          m.box = ebox(m);
-          edges.push(m);
-        }
-      }
-    }
+    edgesOfObject(ix, id, q, tol, info, box, edges);
   }
   return edges;
 }
@@ -180,7 +187,8 @@ function* arrange(edges, eps, info) {
   edges.forEach((e, i) => cellsOf(e.box, (c) => { cell[pos[c]++] = i; }));
   const stamp = new Int32Array(n).fill(-1);
   const addSplit = (i, t) => { const e = edges[i]; if (e.k === 'A') { t = normT(e, t); if (t == null) return; } else if (t < 0 || t > 1) { if (t < -1e-9 || t > 1 + 1e-9) return; t = Math.min(1, Math.max(0, t)); } splits[i].push(t); };
-  const ends = (e) => (e.k === 'L' ? [e.a, e.b] : [pointAt(e, e.t0), pointAt(e, e.t1)]);
+  for (const e of edges) if (e.k === 'A') e.ends = [pointAt(e, e.t0), pointAt(e, e.t1)];
+  const ends = (e) => (e.k === 'L' ? [e.a, e.b] : e.ends);
   let tests = 0;
   for (let i = 0; i < n; i++) {
     const A = edges[i], ba = A.box;
@@ -192,13 +200,14 @@ function* arrange(edges, eps, info) {
         const B = edges[j], bb = B.box;
         if (bb[0] > ba[2] + eps || bb[2] < ba[0] - eps || bb[1] > ba[3] + eps || bb[3] < ba[1] - eps) continue;
         tests++;
+        if (A.k === 'L' && B.k === 'L') { lineLine(A, B, i, j, eps, splits); continue; }
         let xs = [];
         try { xs = intersect(A, B); } catch (err) { xs = []; }
         if (xs.length && A.k === 'A' && B.k === 'A' && !(isCirc(A) && isCirc(B))) { A.numeric = true; B.numeric = true; }
         for (const r of xs) { addSplit(i, r.t1); addSplit(j, r.t2); }
         // an end of one on the other (T joints, pieces drawn over each other)
-        for (const p of ends(A)) { const r = nearest(B, p); if (r && r.d <= eps) addSplit(j, r.t); }
-        for (const p of ends(B)) { const r = nearest(A, p); if (r && r.d <= eps) addSplit(i, r.t); }
+        for (const p of ends(A)) if (p[0] >= bb[0] - eps && p[0] <= bb[2] + eps && p[1] >= bb[1] - eps && p[1] <= bb[3] + eps) { const r = nearest(B, p); if (r && r.d <= eps) addSplit(j, r.t); }
+        for (const p of ends(B)) if (p[0] >= ba[0] - eps && p[0] <= ba[2] + eps && p[1] >= ba[1] - eps && p[1] <= ba[3] + eps) { const r = nearest(A, p); if (r && r.d <= eps) addSplit(i, r.t); }
       }
     });
     if ((i & 127) === 127) yield;
@@ -225,7 +234,7 @@ function* arrange(edges, eps, info) {
     }
     for (let k = 1; k < keep.length; k++) {
       const ta = ts[keep[k - 1]], tb = ts[keep[k]];
-      if (e.k === 'L') pieces.push({ k: 'L', a: P[keep[k - 1]], b: P[keep[k]], id: e.id, approx: e.approx });
+      if (e.k === 'L') pieces.push({ k: 'L', a: P[keep[k - 1]], b: P[keep[k]], id: e.id, approx: e.approx, ...(e.src ? { src: e.src, s0: e.s0 + (e.s1 - e.s0) * ta, s1: e.s0 + (e.s1 - e.s0) * tb } : null) });
       else {
         const pc = { k: 'A', c: e.c, u: e.u, v: e.v, t0: ta, t1: tb, id: e.id, numeric: e.numeric };
         // a piece that comes back to its start: two halves
@@ -273,6 +282,44 @@ function* arrange(edges, eps, info) {
     P.push(p);
   }
   return { pieces: P, vx, vy };
+}
+
+// Where two straight pieces a + r t and b + s u cross: [t, u], or null. Decided by the signed distances of each
+// one's ends from the other's line (robust for any angle): they cross only when both ends of each are clearly (more
+// than eps) on opposite sides of the other; ends closer than eps are joints, found separately. The crossing is placed
+// by the same distances, so nearly parallel lines are never cut at a point far off by rounding.
+function llCross(ax, ay, rx, ry, bx, by, sx, sy, eps) {
+  const lr = Math.hypot(rx, ry), ls = Math.hypot(sx, sy);
+  if (!(lr > 0 && ls > 0)) return null;
+  const o1 = (rx * (by - ay) - ry * (bx - ax)) / lr, o2 = (rx * (by + sy - ay) - ry * (bx + sx - ax)) / lr; // b ends from line a
+  if (!((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps))) return null;
+  const o3 = (sx * (ay - by) - sy * (ax - bx)) / ls, o4 = (sx * (ay + ry - by) - sy * (ax + rx - bx)) / ls; // a ends from line b
+  if (!((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps))) return null;
+  return [o3 / (o3 - o4), o1 / (o1 - o2)];
+}
+// Two straight edges: where they cross, and the ends of one lying on the other (within eps). No allocations.
+function lineLine(A, B, i, j, eps, splits) {
+  const ax = A.a[0], ay = A.a[1], rx = A.b[0] - ax, ry = A.b[1] - ay;
+  const bx = B.a[0], by = B.a[1], sx = B.b[0] - bx, sy = B.b[1] - by;
+  const L1 = rx * rx + ry * ry, L2 = sx * sx + sy * sy;
+  const X = llCross(ax, ay, rx, ry, bx, by, sx, sy, eps);
+  if (X) { splits[i].push(X[0]); splits[j].push(X[1]); }
+  const e2 = eps * eps;
+  // ends of B on A
+  for (let k = 0; k < 2; k++) {
+    const px = k ? B.b[0] : bx, py = k ? B.b[1] : by;
+    let t = ((px - ax) * rx + (py - ay) * ry) / L1;
+    if (t <= 0 || t >= 1) continue;
+    const dx = ax + rx * t - px, dy = ay + ry * t - py;
+    if (dx * dx + dy * dy <= e2) splits[i].push(t);
+  }
+  for (let k = 0; k < 2; k++) {
+    const px = k ? A.b[0] : ax, py = k ? A.b[1] : ay;
+    let t = ((px - bx) * sx + (py - by) * sy) / L2;
+    if (t <= 0 || t >= 1) continue;
+    const dx = bx + sx * t - px, dy = by + sy * t - py;
+    if (dx * dx + dy * dy <= e2) splits[j].push(t);
+  }
 }
 
 // Half-edges, faces and their properties.
@@ -380,8 +427,298 @@ function polyOf(T, c, tol, skipDouble) {
 }
 const boxHas = (b, x, y) => x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3];
 
+// ---------- the boundary walk ----------
+// Finds which lines matter without building the arrangement of everything around: a ray from the point to the
+// nearest line, then the boundary of the point's face is walked (at every meeting point the sharpest turn to the left,
+// so the face stays on the left), looking only at lines near the walk (a lazy grid of cells). An anticlockwise walk is
+// the face's outline; a clockwise one is an island (the ray goes on past it). The face is then computed exactly by
+// the arrangement of the lines of its outline and those inside it.
+const RAY = 0.3517; // ray direction (radians): an odd angle, so it practically never runs along a line or through a corner
+class Walk {
+  constructor(ix, vi, q, eps, opts, info) {
+    const v = ix.views[vi];
+    this.ix = ix; this.vi = vi; this.v = v; this.q = q; this.eps = eps; this.info = info;
+    this.tol = SPLINE_TOL_MM / v.s;
+    this.cs = (opts.cellMM || 2) / v.s;
+    this.cells = new Map(); this.objs = new Map(); this.edges = [];
+    this.mark = new Int32Array(1024); this.st = 0;
+    this.steps = 0;
+    this.capT = opts.capT || null;
+  }
+  objEdges(id) {
+    let L = this.objs.get(id);
+    if (L) return L;
+    const out = [];
+    edgesOfObject(this.ix, id, this.q, this.tol, this.info, null, out);
+    L = [];
+    for (const e of out) {
+      e.idx = this.edges.length; this.edges.push(e); L.push(e.idx);
+      const ts = e.k === 'L' ? 0 : e.t0, te = e.k === 'L' ? 1 : e.t1;
+      e.ts = ts; e.te = te;
+      e.len = e.k === 'L' ? Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1]) : Math.max(Math.hypot(e.u[0], e.u[1]), Math.hypot(e.v[0], e.v[1])) * Math.abs(te - ts);
+      e.pa = e.k === 'L' ? e.a : pointAt(e, ts); e.pb = e.k === 'L' ? e.b : pointAt(e, te);
+    }
+    if (this.mark.length < this.edges.length) { const m = new Int32Array(this.edges.length * 2); m.set(this.mark); this.mark = m; }
+    this.objs.set(id, L);
+    return L;
+  }
+  cell(i, j) {
+    const key = (i + 524288) * 1048576 + (j + 524288);
+    let C = this.cells.get(key);
+    if (C) return C;
+    C = [];
+    const cs = this.cs, e = this.eps, v = this.v, q = this.q, ix = this.ix;
+    const x0 = i * cs - e, y0 = j * cs - e, x1 = (i + 1) * cs + e, y1 = (j + 1) * cs + e;
+    const ids = ix.candidates((x0 + q[0]) * v.s + v.t[0], (y0 + q[1]) * v.s + v.t[1], (x1 + q[0]) * v.s + v.t[0], (y1 + q[1]) * v.s + v.t[1]);
+    for (const id of ids) {
+      if (ix.oView[id] !== this.vi) continue;
+      for (const k of this.objEdges(id)) { const b = this.edges[k].box; if (b[2] >= x0 && b[0] <= x1 && b[3] >= y0 && b[1] <= y1) C.push(k); }
+    }
+    this.cells.set(key, C);
+    return C;
+  }
+  // cells crossed by the segment a -> b in order, with the segment parameter where each is left: f(i, j, tExit) -> true to stop
+  dda(a, b, f) {
+    const cs = this.cs;
+    let i = Math.floor(a[0] / cs), j = Math.floor(a[1] / cs);
+    const ib = Math.floor(b[0] / cs), jb = Math.floor(b[1] / cs);
+    const dx = b[0] - a[0], dy = b[1] - a[1];
+    const si = dx > 0 ? 1 : -1, sj = dy > 0 ? 1 : -1;
+    const tdx = dx !== 0 ? Math.abs(cs / dx) : Infinity, tdy = dy !== 0 ? Math.abs(cs / dy) : Infinity;
+    let tx = dx !== 0 ? ((dx > 0 ? (i + 1) * cs : i * cs) - a[0]) / dx : Infinity;
+    let ty = dy !== 0 ? ((dy > 0 ? (j + 1) * cs : j * cs) - a[1]) / dy : Infinity;
+    for (let n = 0; n < 1e6; n++) {
+      const tExit = Math.min(tx, ty, 1);
+      if (f(i, j, tExit)) return;
+      if (i === ib && j === jb) return;
+      if (tx < ty) { i += si; tx += tdx; } else { j += sj; ty += tdy; }
+      if (Math.min(tx, ty) - Math.max(tdx, tdy) > 1 + 1e-12 && tExit >= 1) return;
+    }
+  }
+  each(cellList, fn) {
+    const st = ++this.st;
+    for (const C of cellList) for (const k of C) { if (this.mark[k] === st) continue; this.mark[k] = st; fn(k); }
+  }
+  ua(e, t) { return (t - e.ts) / (e.te - e.ts); }
+  pt(e, u) { return e.k === 'L' ? [e.a[0] + (e.b[0] - e.a[0]) * u, e.a[1] + (e.b[1] - e.a[1]) * u] : pointAt(e, e.ts + (e.te - e.ts) * u); }
+  // The next point along edge ei from u0 in direction d where another line crosses or touches it, or its end.
+  next(ei, u0, d) {
+    const e = this.edges[ei], eps = this.eps;
+    const duMin = 2 * eps / Math.max(e.len, 1e-300);
+    let bestDu = d > 0 ? 1 - u0 : u0;
+    const consider = (t) => { const du = (this.ua(e, t) - u0) * d; if (du > duMin && du < bestDu) bestDu = du; };
+    const test = (k) => {
+      if (k === ei) return;
+      const f = this.edges[k];
+      const fb = f.box, eb = e.box;
+      if (fb[0] > eb[2] + eps || fb[2] < eb[0] - eps || fb[1] > eb[3] + eps || fb[3] < eb[1] - eps) return;
+      if (e.k === 'L' && f.k === 'L') {
+        const ax = e.a[0], ay = e.a[1], rx = e.b[0] - ax, ry = e.b[1] - ay, bx = f.a[0], by = f.a[1], sx = f.b[0] - bx, sy = f.b[1] - by;
+        const L1 = rx * rx + ry * ry;
+        const Xc = llCross(ax, ay, rx, ry, bx, by, sx, sy, eps);
+        if (Xc) consider(Xc[0]);
+        for (const p of [f.a, f.b]) { const t = ((p[0] - ax) * rx + (p[1] - ay) * ry) / L1; if (t < 0 || t > 1) continue; const dx = ax + rx * t - p[0], dy = ay + ry * t - p[1]; if (dx * dx + dy * dy <= eps * eps) consider(t); }
+        return;
+      }
+      let xs = []; try { xs = intersect(e, f); } catch (er) { xs = []; }
+      for (const r of xs) { const t = e.k === 'A' ? normT(e, r.t1) : r.t1; if (t != null) consider(t); }
+      for (const p of [f.pa, f.pb]) if (p[0] >= eb[0] - eps && p[0] <= eb[2] + eps && p[1] >= eb[1] - eps && p[1] <= eb[3] + eps) { const r = nearest(e, p); if (r && r.d <= eps) consider(e.k === 'A' ? normT(e, r.t) : r.t); }
+    };
+    const st = ++this.st;
+    const visit = (i, j) => { for (const k of this.cell(i, j)) { if (this.mark[k] === st) continue; this.mark[k] = st; test(k); } };
+    if (e.k === 'L') {
+      const a = this.pt(e, u0), b = this.pt(e, d > 0 ? 1 : 0);
+      const span = d > 0 ? 1 - u0 : u0;
+      this.dda(a, b, (i, j, tExit) => { visit(i, j); return bestDu <= tExit * span; });
+    } else {
+      const lo = Math.min(u0, d > 0 ? 1 : 0), hi = Math.max(u0, d > 0 ? 1 : 0);
+      const sub = { ...e, t0: e.ts + (e.te - e.ts) * lo, t1: e.ts + (e.te - e.ts) * hi };
+      const b = arcBox(sub), cs = this.cs;
+      for (let j = Math.floor((b[1] - eps) / cs); j <= Math.floor((b[3] + eps) / cs); j++) for (let i = Math.floor((b[0] - eps) / cs); i <= Math.floor((b[2] + eps) / cs); i++) visit(i, j);
+    }
+    return u0 + d * bestDu;
+  }
+  // direction (angle, signed curvature) of edge k leaving parameter u in direction d
+  branch(k, u, d) {
+    const f = this.edges[k];
+    const rem = f.len * (d > 0 ? 1 - u : u);
+    if (f.k === 'L') { const dx = (f.b[0] - f.a[0]) * d, dy = (f.b[1] - f.a[1]) * d; return { k, u, d, ang: Math.atan2(dy, dx), kap: 0, rem }; }
+    const t = f.ts + (f.te - f.ts) * u, s = (f.te > f.ts ? 1 : -1) * d;
+    const D = derivAt(f, t), T = [D[0] * s, D[1] * s], co = Math.cos(t), si = Math.sin(t);
+    const dd = [-(f.u[0] * co + f.v[0] * si), -(f.u[1] * co + f.v[1] * si)], L = Math.hypot(T[0], T[1]);
+    return { k, u, d, ang: Math.atan2(T[1], T[0]), kap: cr(T, dd) / (L * L * L), rem };
+  }
+  // Leaving point X after arriving along edge ei (at u, direction d): the branch just clockwise of the way back.
+  turn(X, ei, u, d) {
+    const eps = this.eps, cs = this.cs, list = [];
+    const cells = [];
+    for (let j = Math.floor((X[1] - eps) / cs); j <= Math.floor((X[1] + eps) / cs); j++) for (let i = Math.floor((X[0] - eps) / cs); i <= Math.floor((X[0] + eps) / cs); i++) cells.push(this.cell(i, j));
+    let back = null;
+    const add = (k, uu) => {
+      const f = this.edges[k];
+      if (f.len <= 4 * eps) return; // shorter than the tolerance
+      const atS = uu * f.len <= 2 * eps || Math.hypot(f.pa[0] - X[0], f.pa[1] - X[1]) <= 2 * eps;
+      const atE = (1 - uu) * f.len <= 2 * eps || Math.hypot(f.pb[0] - X[0], f.pb[1] - X[1]) <= 2 * eps;
+      let fw = null, bw = null;
+      if (f.k === 'A' && Math.abs(f.te - f.ts) >= TAU - 1e-9 && (atS || atE)) { fw = this.branch(k, 0, 1); bw = this.branch(k, 1, -1); } // a whole circle at its seam
+      else { if (!atE) fw = this.branch(k, atS ? 0 : uu, 1); if (!atS) bw = this.branch(k, atE ? 1 : uu, -1); }
+      if (fw) list.push(fw);
+      if (bw) list.push(bw);
+      if (k === ei) back = d > 0 ? bw : fw;
+    };
+    add(ei, u);
+    this.each(cells, (k) => {
+      if (k === ei) return;
+      const f = this.edges[k], b = f.box;
+      if (X[0] < b[0] - eps || X[0] > b[2] + eps || X[1] < b[1] - eps || X[1] > b[3] + eps) return;
+      let t, dd;
+      if (f.k === 'L') { const rx = f.b[0] - f.a[0], ry = f.b[1] - f.a[1]; t = Math.max(0, Math.min(1, ((X[0] - f.a[0]) * rx + (X[1] - f.a[1]) * ry) / (rx * rx + ry * ry))); dd = Math.hypot(f.a[0] + rx * t - X[0], f.a[1] + ry * t - X[1]); }
+      else { const r = nearest(f, X); if (!r) return; t = normT(f, r.t); if (t == null) return; dd = r.d; t = this.ua(f, t); }
+      if (dd <= eps) add(k, t);
+    });
+    if (!back) back = this.branch(ei, u, -d);
+    // anticlockwise order; the same direction: the one turning left comes after
+    const cmp = (a, b) => (Math.abs(a.ang - b.ang) <= 1e-12 ? a.kap - b.kap : a.ang - b.ang);
+    // two branches that stay within the tolerance of each other (the same line drawn twice, a hair apart) are one
+    const same = (a, b) => { const r = Math.max(Math.min(a.rem, b.rem), eps); let da = Math.abs(a.ang - b.ang); if (da > Math.PI) da = 2 * Math.PI - da; return da * r <= 2 * eps && Math.abs(a.kap - b.kap) * r * r <= 4 * eps; };
+    list.sort(cmp);
+    const uniq = [];
+    for (const b of list) { const last = uniq[uniq.length - 1]; if (last && same(last, b)) { if (b === back) uniq[uniq.length - 1] = back; continue; } uniq.push(b); }
+    if (uniq.length > 1 && same(uniq[0], uniq[uniq.length - 1])) { const f = uniq.shift(); if (f === back) uniq[uniq.length - 1] = back; } // around the -pi / pi seam
+    let ib = uniq.indexOf(back);
+    if (ib < 0) { uniq.push(back); uniq.sort(cmp); ib = uniq.indexOf(back); }
+    if (uniq.length === 1) return { b: back, dead: true };
+    return { b: uniq[(ib - 1 + uniq.length) % uniq.length], dead: false };
+  }
+  // Walk the face on the left of edge ei leaving u in direction d. Returns { pieces, closed, area, edges, dead, box }.
+  walk(ei, u, d, maxSteps) {
+    const eps = this.eps;
+    let un = this.next(ei, u, d);
+    let X = this.pt(this.edges[ei], un);
+    let t = this.turn(X, ei, un, d);
+    const start = { X, b: t.b };
+    const dead = t.dead ? [X] : [];
+    let cur = t.b, Xp = X;
+    const pieces = [], used = new Set(), seen = new Set();
+    let area = 0;
+    for (let n = 0; n < maxSteps; n++) {
+      this.steps++;
+      // the same edge left the same way twice without closing: the turns were not consistent (rounding); give up
+      const key = cur.k * 4 + (cur.d > 0 ? 1 : 0) + ':' + Math.round(cur.u * 1e9);
+      if (seen.has(key)) return { pieces, closed: false, area, used, dead, broken: true, at: n };
+      seen.add(key);
+      const e = this.edges[cur.k];
+      un = this.next(cur.k, cur.u, cur.d);
+      X = this.pt(e, un);
+      pieces.push({ k: cur.k, u0: cur.u, u1: un, A: Xp, B: X });
+      used.add(cur.k);
+      if (e.k === 'L') area += 0.5 * cr(Xp, X);
+      else {
+        const t0 = e.ts + (e.te - e.ts) * cur.u, t1 = e.ts + (e.te - e.ts) * un;
+        const av = areaVec({ k: 'A', c: [e.c[0], e.c[1], 0], u: [e.u[0], e.u[1], 0], v: [e.v[0], e.v[1], 0], t0, t1 });
+        area += 0.5 * cr(Xp, pointAt(e, t0)) + av[2] + 0.5 * cr(pointAt(e, t1), X);
+      }
+      if (this.capT && (X[0] < this.capT[0] || X[1] < this.capT[1] || X[0] > this.capT[2] || X[1] > this.capT[3])) return { pieces, closed: false, area, used, dead, outside: true };
+      t = this.turn(X, cur.k, un, cur.d);
+      if (t.dead) dead.push(X);
+      if (Math.hypot(X[0] - start.X[0], X[1] - start.X[1]) <= 2 * eps && ((t.b.k === start.b.k && t.b.d === start.b.d) || (Math.abs(t.b.ang - start.b.ang) * Math.max(Math.min(t.b.rem, start.b.rem), eps) <= 2 * eps && Math.abs(t.b.kap - start.b.kap) <= 1e-9 * Math.max(Math.abs(t.b.kap), 1e-300)))) {
+        area += 0.5 * cr(X, start.X);
+        return { pieces, closed: true, area, used, dead };
+      }
+      cur = t.b; Xp = X;
+    }
+    return { pieces, closed: false, area, used, dead };
+  }
+  // the first line the ray from the origin meets after distance s0: { k, u, d (the point on the left), s } or null
+  ray(s0, smax) {
+    const dir = [Math.cos(RAY), Math.sin(RAY)], eps = this.eps;
+    const a = [dir[0] * s0, dir[1] * s0], b = [dir[0] * smax, dir[1] * smax];
+    const R = { k: 'L', a, b };
+    const len = smax - s0;
+    let best = null;
+    const st = ++this.st;
+    this.dda(a, b, (i, j, tExit) => {
+      for (const k of this.cell(i, j)) {
+        if (this.mark[k] === st) continue; this.mark[k] = st;
+        const f = this.edges[k];
+        let xs = []; try { xs = intersect(R, f); } catch (er) { xs = []; }
+        for (const r of xs) {
+          const s = s0 + r.t1 * len;
+          if (s <= s0 + 2 * eps || (best && s >= best.s)) continue;
+          const t = f.k === 'A' ? normT(f, r.t2) : r.t2;
+          if (t == null) continue;
+          best = { k, t, s };
+        }
+      }
+      return best && best.s <= s0 + tExit * len;
+    });
+    if (!best) return null;
+    const f = this.edges[best.k], u = f.k === 'L' ? best.t : this.ua(f, best.t);
+    const T = this.branch(best.k, u, 1);
+    // the point is on the left of the walk direction: cross(direction, -ray) > 0
+    const left = Math.cos(T.ang) * -dir[1] - Math.sin(T.ang) * -dir[0] > 0;
+    return { k: best.k, u, d: left ? 1 : -1, s: best.s };
+  }
+  // farthest point where the ray crosses the pieces of a walk
+  rayExit(pieces) {
+    const dir = [Math.cos(RAY), Math.sin(RAY)], far = 1e300;
+    let sMax = 0;
+    let ext = 0; for (const p of pieces) ext = Math.max(ext, Math.abs(p.A[0]), Math.abs(p.A[1]));
+    const R = { k: 'L', a: [0, 0], b: [dir[0] * ext * 4, dir[1] * ext * 4] };
+    void far;
+    for (const p of pieces) {
+      const e = this.edges[p.k];
+      const lo = Math.min(p.u0, p.u1), hi = Math.max(p.u0, p.u1);
+      const sub = e.k === 'L' ? { k: 'L', a: this.pt(e, lo), b: this.pt(e, hi) } : { ...e, t0: e.ts + (e.te - e.ts) * lo, t1: e.ts + (e.te - e.ts) * hi };
+      let xs = []; try { xs = intersect(R, sub); } catch (er) { xs = []; }
+      for (const r of xs) sMax = Math.max(sMax, r.t1 * ext * 4);
+    }
+    return sMax;
+  }
+  polygon(pieces, ptol) {
+    const out = [];
+    for (const p of pieces) {
+      const e = this.edges[p.k];
+      if (!out.length) out.push(p.A);
+      if (e.k === 'A') {
+        const R = Math.max(Math.hypot(e.u[0], e.u[1]), Math.hypot(e.v[0], e.v[1])), sweep = Math.abs(e.te - e.ts) * Math.abs(p.u1 - p.u0);
+        const n = Math.max(2, Math.min(4096, Math.ceil(sweep * Math.sqrt(R / (8 * ptol)))));
+        for (let k = 1; k < n; k++) out.push(this.pt(e, p.u0 + (p.u1 - p.u0) * k / n));
+      }
+      out.push(p.B);
+    }
+    return out;
+  }
+}
+
+function* walkView(ix, vi, q, fb, eps, opts, info) {
+  const W = new Walk(ix, vi, q, eps, opts, info);
+  const ptol = SPLINE_TOL_MM / W.v.s;
+  // the ray goes no further than the view
+  const dir = [Math.cos(RAY), Math.sin(RAY)];
+  const tb = [fb[0] - q[0], fb[1] - q[1], fb[2] - q[0], fb[3] - q[1]];
+  let smax = Infinity;
+  for (const [k, lim] of [[0, tb[0]], [0, tb[2]], [1, tb[1]], [1, tb[3]]]) { const s = dir[k] !== 0 ? lim / dir[k] : Infinity; if (s > 0 && s < smax) smax = s; }
+  if (!(smax > 0 && isFinite(smax))) return { none: true };
+  const maxSteps = opts.maxSteps || 20000;
+  const t0 = now(), budget = opts.budgetMs || 4000;
+  let s0 = 0, hit, deadAll = [], walks = 0;
+  while ((hit = W.ray(s0, smax))) {
+    const w = W.walk(hit.k, hit.u, hit.d, maxSteps);
+    walks++;
+    yield;
+    deadAll = deadAll.concat(w.dead);
+    if (w.broken) return { W, broken: true };
+    if (!w.closed) return { W, open: true, tooBig: true, dead: deadAll };
+    if (w.area > eps * 1e-3) return { W, w, ptol, walks };
+    s0 = W.rayExit(w.pieces) + 2 * eps; // an island: the face's outline is further along the ray
+    if (now() - t0 > budget) return { W, open: true, tooBig: true, dead: deadAll };
+  }
+  return walks ? { W, open: true, dead: deadAll } : { none: true };
+}
+
 // ---------- one view ----------
-function* traceView(ix, vi, xmm, ymm, opts) {
+function* traceViewBox(ix, vi, xmm, ymm, opts) {
   const v = ix.views[vi], S = ix.S;
   const q = sheetToView(v, xmm, ymm);
   // the view's area (view coordinates): everything the search can ever reach
@@ -437,6 +774,101 @@ function* traceView(ix, vi, xmm, ymm, opts) {
   }
 }
 
+// One view: the walk finds the outline and the lines inside it; the face is then computed exactly from those lines
+// only. If the walk and the exact computation disagree (never seen), the search box method decides.
+function* traceView(ix, vi, xmm, ymm, opts) {
+  if (opts.method === 'box') return yield* traceViewBox(ix, vi, xmm, ymm, opts);
+  const v = ix.views[vi];
+  const q = sheetToView(v, xmm, ymm);
+  const R0 = v.rect, c0 = sheetToView(v, R0[0], R0[1]), c1 = sheetToView(v, R0[2], R0[3]);
+  let fb = [Math.min(c0[0], c1[0]), Math.min(c0[1], c1[1]), Math.max(c0[0], c1[0]), Math.max(c0[1], c1[1])];
+  const mag = Math.max(Math.abs(q[0]), Math.abs(q[1]), Math.abs(fb[0]), Math.abs(fb[1]), Math.abs(fb[2]), Math.abs(fb[3]));
+  const eps = Math.max(mag, fb[2] - fb[0], fb[3] - fb[1]) * 1e-9;
+  let cap = null;
+  if (opts.capSheet) {
+    const c = opts.capSheet, a = sheetToView(v, c[0], c[1]), b = sheetToView(v, c[2], c[3]);
+    cap = [Math.min(a[0], b[0]) - q[0], Math.min(a[1], b[1]) - q[1], Math.max(a[0], b[0]) - q[0], Math.max(a[1], b[1]) - q[1]];
+    fb = [Math.max(fb[0], cap[0] + q[0]), Math.max(fb[1], cap[1] + q[1]), Math.min(fb[2], cap[2] + q[0]), Math.min(fb[3], cap[3] + q[1])];
+  }
+  const info = { splines: 0, clipped: false, numeric: false };
+  const prof = opts.profile, tp = prof ? now() : 0;
+  const R = yield* walkView(ix, vi, q, fb, eps, { ...opts, capT: cap }, info);
+  if (prof) prof.push(['walk', now() - tp, R.W ? R.W.steps : 0, R.W ? R.W.edges.length : 0]);
+  if (R.broken) { if (prof) prof.push(['walk lost its way: search box used']); return yield* traceViewBox(ix, vi, xmm, ymm, opts); }
+  if (R.none || (cap && R.open)) return { v, vi, q, none: true };
+  if (R.open) return { v, vi, q, gap: true, tooBig: R.tooBig, dead: R.dead };
+  const W = R.W, w = R.w, ptol = R.ptol;
+  const poly = W.polygon(w.pieces, ptol);
+  const bx = [Infinity, Infinity, -Infinity, -Infinity];
+  for (const p of poly) { if (p[0] < bx[0]) bx[0] = p[0]; if (p[1] < bx[1]) bx[1] = p[1]; if (p[0] > bx[2]) bx[2] = p[0]; if (p[1] > bx[3]) bx[3] = p[1]; }
+  if (cap && (bx[0] < cap[0] || bx[1] < cap[1] || bx[2] > cap[2] || bx[3] > cap[3])) return { v, vi, q, none: true };
+  // the lines of the outline, and the lines inside it (islands)
+  const set = new Set(w.used);
+  const cs = W.cs, ti = now();
+  for (let j = Math.floor((bx[1] - eps) / cs); j <= Math.floor((bx[3] + eps) / cs); j++) {
+    for (let i = Math.floor((bx[0] - eps) / cs); i <= Math.floor((bx[2] + eps) / cs); i++) {
+      for (const k of W.cell(i, j)) {
+        if (set.has(k)) continue;
+        const e = W.edges[k], b = e.box;
+        if (b[0] < bx[0] - eps || b[1] < bx[1] - eps || b[2] > bx[2] + eps || b[3] > bx[3] + eps) continue;
+        if (pointInPoly(poly, e.pa[0], e.pa[1])) set.add(k);
+      }
+    }
+    if (((j - bx[1]) & 7) === 0) yield;
+  }
+  const edges = [...set].map(k => ({ ...W.edges[k] }));
+  if (prof) prof.push(['inside', now() - ti, edges.length]);
+  const ta = prof ? now() : 0;
+  const A = yield* arrange(edges, eps, info);
+  const T = topology(A);
+  if (prof) prof.push(['arrange', now() - ta, A.pieces.length, info.tests]);
+  const cand = T.cycles.filter(c => c.area > eps * c.perimeter * 4 && boxHas(c.box, 0, 0)).sort((a, b) => a.area - b.area);
+  let Fo = null;
+  for (const c of cand) if (pointInPoly(polyOf(T, c, ptol), 0, 0)) { Fo = c; break; }
+  if (!Fo || Math.abs(Fo.area - w.area) > 1e-6 * Math.abs(w.area)) {
+    if (prof) prof.push(['walk and exact faces differ: search box used', Fo ? Fo.area : null, w.area]);
+    return yield* traceViewBox(ix, vi, xmm, ymm, opts);
+  }
+  return { v, vi, q, T, Fo, info, eps, ptol, rounds: 1, pieces: T.pieces.length, steps: W.steps };
+}
+
+// Signed area and outline length of a cycle with spline sides taken along the spline itself (between the points where
+// its straight stand-ins were cut), not along the stand-ins. Runs of stand-ins of one spline are integrated at once.
+function splineFix(T, c) {
+  let area = c.area, per = c.perimeter;
+  const L = c.list, n = L.length;
+  // a run must not start in the middle of one: start after a piece that is not the same spline
+  let s0 = 0;
+  const at = (k) => { const e = L[(k + n) % n], p = T.pieces[e >> 1], back = e & 1; return { e, p, a: back ? p.s1 : p.s0, b: back ? p.s0 : p.s1 }; };
+  if (L.some(e => T.pieces[e >> 1].src)) {
+    for (let k = 0; k < n; k++) { const x = at(k), y = at(k - 1); if (!x.p.src || !y.p.src || y.p.src !== x.p.src || y.b !== x.a) { s0 = k; break; } }
+  } else return { area, perimeter: per };
+  for (let k = 0; k < n;) {
+    const x = at(s0 + k);
+    if (!x.p.src) { k++; continue; }
+    let j = k + 1, chord = 0, chordLen = 0, onEdge = T.cyc[x.e ^ 1] !== c.id;
+    const first = x; let last = x;
+    chord += (x.e & 1 ? -1 : 1) * T.parea[x.e >> 1]; chordLen += onEdge ? T.plen[x.e >> 1] : 0;
+    while (j < n) {
+      const y = at(s0 + j);
+      if (y.p.src !== x.p.src || y.a !== last.b || (T.cyc[y.e ^ 1] !== c.id) !== onEdge) break;
+      chord += (y.e & 1 ? -1 : 1) * T.parea[y.e >> 1]; chordLen += onEdge ? T.plen[y.e >> 1] : 0;
+      last = y; j++;
+    }
+    const C = x.p.src, a = first.a, b = last.b;
+    const lo = Math.min(a, b), hi = Math.max(a, b);
+    if (hi > lo) {
+      const I = integrate((t) => { const p = pointAt(C, t), d = derivAt(C, t); return 0.5 * (p[0] * d[1] - p[1] * d[0]); }, [lo, lo + (hi - lo) / 2, hi], 1e-13).value * (b >= a ? 1 : -1);
+      const ue = first.e & 1 ? first.p.vb : first.p.va, we = last.e & 1 ? last.p.va : last.p.vb;
+      const U = [T.vx[ue], T.vy[ue]], W = [T.vx[we], T.vy[we]];
+      area += 0.5 * cr(U, pointAt(C, a)) + I + 0.5 * cr(pointAt(C, b), W) - chord;
+      if (onEdge) per += curveLength({ ...C, a: lo, b: hi }).value - chordLen;
+    }
+    k = j;
+  }
+  return { area, perimeter: per };
+}
+
 // Islands of the face (style 'outer': closed groups directly inside it; 'normal': nested ones alternate; 'ignore').
 function islandsOf(T, Fo, ptol, style, eps) {
   if (style === 'ignore') return [];
@@ -470,8 +902,9 @@ function resultOf(ix, R, style) {
   const toS = (p) => [(p[0] + q[0]) * v.s + v.t[0], (p[1] + q[1]) * v.s + v.t[1]];
   const units = v.space === 'paper' ? v.unitsName : ix.doc.units.name;
   const isl = islandsOf(T, Fo, R.ptol, style, R.eps);
-  let area = Fo.area, islandArea = 0, per = Fo.perimeter;
-  for (const I of isl) { const a = -I.c.area; area += (I.depth % 2 ? 1 : -1) * a; islandArea += I.depth % 2 ? -a : a; per += I.c.perimeter; }
+  const FoA = splineFix(T, Fo);
+  let area = FoA.area, islandArea = 0, per = FoA.perimeter;
+  for (const I of isl) { const F = splineFix(T, I.c), a = -F.area; area += (I.depth % 2 ? 1 : -1) * a; islandArea += I.depth % 2 ? -a : a; per += F.perimeter; }
   const used = [Fo, ...isl.map(I => I.c)];
   let approx = false, numeric = false, arcs = 0;
   const objs = new Set();
@@ -501,15 +934,19 @@ function resultOf(ix, R, style) {
   const notes = [];
   if (isl.length) notes.push(isl.length + (isl.length === 1 ? ' closed shape inside was' : ' closed shapes inside were') + ' taken out, as AutoCAD does.');
   if (doorArcs) notes.push('Door swing lines bound part of this area, as they do in AutoCAD.');
-  if (approx) notes.push('Some sides are curves stored as splines, followed within ' + SPLINE_TOL_MM + ' mm on the sheet.');
+  // which layers the outline follows (a grid or furniture layer can be hidden to measure without its lines)
+  const short = (n) => String(n).split('$0$').pop();
+  const ln = [...layers.keys()].sort((a, b) => layers.get(b) - layers.get(a)).map(short).filter((x, i, A) => A.indexOf(x) === i);
+  if (ln.length) notes.push('The outline follows lines on the layer' + (ln.length > 1 ? 's ' : ' ') + (ln.length > 4 ? ln.slice(0, 4).join(', ') + ' and ' + (ln.length - 4) + ' more' : ln.length > 1 ? ln.slice(0, -1).join(', ') + ' and ' + ln[ln.length - 1] : ln[0]) + '.');
+  if (approx) notes.push('Some sides are curves stored as splines: their area is added along the curve, and where they meet other lines is found within ' + SPLINE_TOL_MM + ' mm on the sheet, so the value is very close but not exact.');
   if (!plan) notes.push('Measured as seen in this view, which does not look straight down on the drawing.');
   return {
     id: null, method: 'boundary', area: Math.abs(area), perimeter: per, units, exact, err: 0,
     note: notes.join(' ') || null, type: 'BOUNDARY', space: v.space, viewportId: v.id,
-    loops, outerArea: Fo.area, outerPerimeter: Fo.perimeter, islands: isl.length, islandArea, islandStyle: style,
+    loops, outerArea: FoA.area, outerPerimeter: FoA.perimeter, islands: isl.length, islandArea, islandStyle: style,
     bounding: { objects: objs.size, layers: [...layers].sort((a, b) => b[1] - a[1]).map(([name, n]) => ({ name, n })), types, blocks: [...blocks].map(([name, n]) => ({ name, n })), arcs, doorArcs },
     key: 'b' + v.id + ':' + Fo.area.toPrecision(15) + ':' + Fo.box.map(x => (x + 0).toPrecision(10)).join(','),
-    stats: { pieces: R.pieces, rounds: R.rounds, splines: info.splines },
+    stats: { pieces: R.pieces, rounds: R.rounds, splines: info.splines, walkSteps: R.steps != null ? R.steps : null },
     _face: { vi: R.vi, outer: polyOf(T, Fo, R.ptol).map(p => [p[0] + q[0], p[1] + q[1]]), holes: isl.map(I => polyOf(T, I.c, R.ptol).map(p => [p[0] + q[0], p[1] + q[1]])) },
   };
 }
@@ -552,6 +989,19 @@ function gapOf(ix, R) {
   return { ...base, gaps, note: 'The lines around this point do not close: there is a gap near here. Close the gap in the drawing, or use Tap corners.' };
 }
 
+// Gap result from the open ends met by the walk (sheet mm, nearest the point first).
+function gapFromDead(ix, R) {
+  const { v, q } = R;
+  const base = { id: null, method: 'boundary', area: null, perimeter: null, noArea: true, gap: true, exact: false, type: 'BOUNDARY', space: v.space, viewportId: v.id, units: v.space === 'paper' ? v.unitsName : ix.doc.units.name };
+  const ends = R.dead.slice().sort((a, b) => Math.hypot(a[0], a[1]) - Math.hypot(b[0], b[1]));
+  const gaps = [];
+  for (const p of ends) { if (gaps.length >= 2) break; const g = { xmm: (p[0] + q[0]) * v.s + v.t[0], ymm: (p[1] + q[1]) * v.s + v.t[1] }; if (!gaps.some(h => Math.hypot(h.xmm - g.xmm, h.ymm - g.ymm) < 1e-9)) gaps.push(g); }
+  const r = v.rect, onEdge = (g) => ix.S.kind !== 'model' && v.space === 'model' && Math.min(Math.abs(g.xmm - r[0]), Math.abs(g.xmm - r[2]), Math.abs(g.ymm - r[1]), Math.abs(g.ymm - r[3])) < 1e-6 * (r[2] - r[0] + r[3] - r[1]);
+  if (gaps.length && gaps.every(onEdge)) return { ...base, gaps, note: 'The lines around this point run out of this view of the drawing, so there is no closed area here. Use Tap corners instead.' };
+  if (!gaps.length) return { ...base, gaps, note: R.tooBig ? 'The lines around this point do not close near it. Tap inside a closed room or shape, or use Tap corners.' : 'There is no closed outline around this point. Tap inside a closed room or shape, or use Tap corners.' };
+  return { ...base, gaps, note: 'The lines around this point do not close: there is a gap near here. Close the gap in the drawing, or use Tap corners.' };
+}
+
 // ---------- entry points ----------
 // The face around a sheet point in each view there; the smallest closed one on the sheet wins. Returns the
 // result, a gap result ({ gap:true, noArea:true, note, gaps }) or null (no lines around the point).
@@ -579,7 +1029,7 @@ export function* traceGen(ix, xmm, ymm, opts = {}) {
       const r = resultOf(ix, R, style);
       const rank = r.outerArea * R.v.s * R.v.s;
       if (!best || rank < best.rank) best = { rank, r };
-    } else if (!gap) gap = gapOf(ix, R);
+    } else if (!gap) gap = R.dead ? gapFromDead(ix, R) : gapOf(ix, R);
   }
   if (best) {
     const r = best.r, face = r._face; delete r._face;
@@ -599,3 +1049,31 @@ export async function runSliced(g, sliceMs = 12) {
 // opts: { islands: 'outer'|'normal'|'ignore', capSheet: [x0,y0,x1,y1] sheet mm (search no further), startMM, budgetMs }
 export function boundaryAt(ix, xmm, ymm, opts) { return runSync(traceGen(ix, xmm, ymm, opts)); }
 export function boundaryAtSliced(ix, xmm, ymm, opts) { return runSliced(traceGen(ix, xmm, ymm, opts)); }
+
+// debugging: the walk of one view (test scripts only)
+export function* walkDebug(ix, vi, xmm, ymm, opts = {}) {
+  const v = ix.views[vi], q = sheetToView(v, xmm, ymm);
+  const R0 = v.rect, c0 = sheetToView(v, R0[0], R0[1]), c1 = sheetToView(v, R0[2], R0[3]);
+  const fb = [Math.min(c0[0], c1[0]), Math.min(c0[1], c1[1]), Math.max(c0[0], c1[0]), Math.max(c0[1], c1[1])];
+  const mag = Math.max(Math.abs(q[0]), Math.abs(q[1]), Math.abs(fb[0]), Math.abs(fb[1]), Math.abs(fb[2]), Math.abs(fb[3]));
+  const eps = Math.max(mag, fb[2] - fb[0], fb[3] - fb[1]) * 1e-9;
+  const info = { splines: 0 };
+  const W = new Walk(ix, vi, q, eps, opts, info);
+  const toS = (p) => [(p[0] + q[0]) * v.s + v.t[0], (p[1] + q[1]) * v.s + v.t[1]];
+  const dir = [Math.cos(RAY), Math.sin(RAY)];
+  const tb = [fb[0] - q[0], fb[1] - q[1], fb[2] - q[0], fb[3] - q[1]];
+  let smax = Infinity;
+  for (const [k, lim] of [[0, tb[0]], [0, tb[2]], [1, tb[1]], [1, tb[3]]]) { const s = dir[k] !== 0 ? lim / dir[k] : Infinity; if (s > 0 && s < smax) smax = s; }
+  const walks = [];
+  let s0 = 0, hit;
+  while ((hit = W.ray(s0, smax)) && walks.length < 6) {
+    const w = W.walk(hit.k, hit.u, hit.d, opts.maxSteps || 20000);
+    walks.push({ broken: w.broken, at: w.at, hit: { ...hit, edge: W.edges[hit.k] && { k: W.edges[hit.k].k, id: W.edges[hit.k].id } }, closed: w.closed, area: w.area, steps: w.pieces.length, poly: W.polygon(w.pieces, SPLINE_TOL_MM / v.s).map(toS), dead: w.dead.map(toS),
+      trace: w.pieces.slice(opts.trace < 0 ? opts.trace : 0, opts.trace > 0 ? opts.trace : undefined).map(p => ({ k: p.k, id: W.edges[p.k].id, type: W.edges[p.k].k, u0: p.u0, u1: p.u1, A: toS(p.A), B: toS(p.B) })) });
+    if (!w.closed || w.area > 0) break;
+    s0 = W.rayExit(w.pieces) + 2 * eps;
+  }
+  yield;
+  return { eps, walks };
+}
+export const _internals = { gather, arrange, topology, edgesOfObject, Walk };
