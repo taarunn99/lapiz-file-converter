@@ -34,8 +34,8 @@ function opsFrom3(d, P) {
 // Views of one sheet: { kind, W, H, units, views: [...], paperView|null }. Each view:
 // { id, space:'model'|'paper', vt (render.js view transform), s (mm per unit), t, V, rect [x0,y0,x1,y1] sheet mm,
 //   clip (polygon, sheet mm) | null, frozen (Set) | null, vp (sheets.js viewport) | null, unitsName, unitMM }
-export function sheetViews(doc, idx, g) {
-  const sheet = doc.sheetsRaw[idx];
+export function sheetViews(doc, idx, g, shown = null) {
+  const sheet = shown || doc.sheetsRaw[idx];
   const units = doc.units;
   const out = { kind: sheet.kind, W: g.widthMM, H: g.heightMM, views: [], paperView: null, sheet };
   if (sheet.kind === 'model') {
