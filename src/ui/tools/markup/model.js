@@ -1,8 +1,8 @@
 // Markup editing without the page: creating, finding, moving and resizing markups, undo and redo, and the stored
 // form. Everything is in sheet millimetres (y up), see src/render/markupDraw.js for the markup fields.
-import { buildMarkup, envFor, simplify, segDist, unitOf, stampLayout, noteLayout, STAMPS, KIND_NAMES, commentText, fmtDate } from '../../../render/markupDraw.js';
+import { buildMarkup, envFor, simplify, segDist, unitOf, stampLayout, noteLayout, STAMPS, KIND_NAMES, commentText, fmtDate, stampTitle, COMPANY } from '../../../render/markupDraw.js';
 
-export { STAMPS, KIND_NAMES, commentText, fmtDate, unitOf };
+export { STAMPS, KIND_NAMES, commentText, fmtDate, unitOf, stampTitle, COMPANY };
 
 let seq = 0;
 export function newId() { return 'mk' + Date.now().toString(36) + (++seq).toString(36) + Math.random().toString(36).slice(2, 6); }
@@ -125,7 +125,7 @@ export function handlesOf(item, env) {
   if (k === 'rect' || k === 'ellipse') return [
     { key: 'aa', p: [item.a[0], item.a[1]] }, { key: 'ab', p: [item.a[0], item.b[1]] },
     { key: 'bb', p: [item.b[0], item.b[1]] }, { key: 'ba', p: [item.b[0], item.a[1]] }];
-  if (k === 'cloud') return item.pts.map((p, i) => ({ key: 'p' + i, p }));
+  if (k === 'cloud' || k === 'polyline') return item.pts.map((p, i) => ({ key: 'p' + i, p }));
   if (k === 'line' || k === 'arrow') return [{ key: 'a', p: item.a }, { key: 'b', p: item.b }];
   if (k === 'callout') return [{ key: 'a', p: item.a }, { key: 'size', p: noteCorner(item, env) }];
   if (k === 'text') return [{ key: 'size', p: noteCorner(item, env) }];
@@ -153,7 +153,7 @@ export function dragHandle(start, key, p, env) {
     it[ax] = [p[0], it[ax][1]]; it[ay] = [it[ay][0], p[1]];
     return it;
   }
-  if (k === 'cloud' && key[0] === 'p') { const i = +key.slice(1); if (it.pts[i]) it.pts[i] = [p[0], p[1]]; return it; }
+  if ((k === 'cloud' || k === 'polyline') && key[0] === 'p') { const i = +key.slice(1); if (it.pts[i]) it.pts[i] = [p[0], p[1]]; return it; }
   if ((k === 'line' || k === 'arrow' || k === 'callout') && (key === 'a' || key === 'b')) { it[key] = [p[0], p[1]]; return it; }
   if (key === 'size') {
     if (k === 'text' || k === 'callout') {
@@ -222,7 +222,7 @@ export function validItem(it) {
   if (!it || typeof it !== 'object' || !KIND_NAMES[it.kind]) return false;
   const k = it.kind;
   if (k === 'cloud') return Array.isArray(it.pts) && it.pts.length >= 3 && it.pts.every(isPt);
-  if (k === 'pen' || k === 'highlight') return Array.isArray(it.pts) && it.pts.length >= 2 && it.pts.every(isPt);
+  if (k === 'pen' || k === 'highlight' || k === 'polyline') return Array.isArray(it.pts) && it.pts.length >= 2 && it.pts.every(isPt);
   if (k === 'stamp') return isPt(it.c);
   if (k === 'text') return isPt(it.b);
   return isPt(it.a) && isPt(it.b);
@@ -230,7 +230,14 @@ export function validItem(it) {
 
 // A short line for the markup list: "Cloud", "Note: Check the drain level".
 export function listTitle(it) {
-  if (it.kind === 'stamp') return (STAMPS[it.stamp] || STAMPS.approved).label.toLowerCase().replace(/^./, c => c.toUpperCase()) + ' stamp';
+  if (it.kind === 'stamp') return 'Stamp ' + stampTitle(it);
+  if (it.kind === 'cloud' && it.tag) return 'Cloud ' + it.tag;
   return KIND_NAMES[it.kind] || 'Markup';
+}
+// Next free cloud number on a sheet: 1, 2, 3, ...
+export function nextTag(items) {
+  let n = 0;
+  for (const it of items) if (it.kind === 'cloud' && /^\d+$/.test(String(it.tag || ''))) n = Math.max(n, +it.tag);
+  return String(n + 1);
 }
 export { envFor };

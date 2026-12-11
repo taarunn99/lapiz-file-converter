@@ -9,25 +9,32 @@
 //   sheet is fitted to the chosen paper size, so its marks are moved and scaled with the drawing when the paper
 //   changes (see mapDoc). Layout sheets never change size.
 // A markup: { id, kind, color: [r,g,b], lw (mm), author, date (ISO text), text, ... } with, per kind:
-//   rect, ellipse: a, b (opposite corners)        cloud: pts (closed outline, 3 or more points), arc (mm)
+//   rect, ellipse: a, b (opposite corners)        cloud: pts (closed outline, 3 or more points), arc (mm),
+//                                                        tag (number in a triangle, optional), tagSize (mm)
+//   polyline: pts (2 or more points, open)
 //   arrow, line: a (start), b (end, arrow head)    callout: a (arrow tip), b (top left corner of the note), size
 //   text: b (top left corner), size (letter size)  highlight, pen: pts (the stroke)
-//   stamp: c (centre), stamp (key of STAMPS), size (letter size of the title), rot (degrees)
+//   stamp: c (centre), stamp (key of STAMPS), size (letter size of the title), rot (degrees), code and label (own
+//          wording, optional), company (a line above the title, optional)
 
 export const MM_PT = 72 / 25.4;
 
+// Action codes as on Dubai project submittal forms (A to D), plus For information and Checked. The wording can be
+// changed per stamp (item.code, item.label), and "custom" starts from the reviewer's own wording.
 export const STAMPS = {
-  approved: { label: 'APPROVED', color: [22, 128, 61], pdfName: 'Approved' },
-  asNoted: { label: 'APPROVED AS NOTED', color: [22, 128, 61], pdfName: 'ApprovedAsNoted' },
-  revise: { label: 'REVISE AND RESUBMIT', color: [200, 30, 40], pdfName: 'ReviseAndResubmit' },
-  rejected: { label: 'REJECTED', color: [200, 30, 40], pdfName: 'NotApproved' },
-  info: { label: 'FOR INFORMATION', color: [27, 75, 190], pdfName: 'ForInformation' },
-  checked: { label: 'CHECKED', color: [27, 75, 190], pdfName: 'Checked' },
+  approved: { code: 'A', label: 'APPROVED', color: [22, 128, 61], pdfName: 'Approved' },
+  asNoted: { code: 'B', label: 'APPROVED AS NOTED', color: [22, 128, 61], pdfName: 'ApprovedAsNoted' },
+  revise: { code: 'C', label: 'REVISE AND RESUBMIT', color: [200, 30, 40], pdfName: 'ReviseAndResubmit' },
+  rejected: { code: 'D', label: 'REJECTED', color: [200, 30, 40], pdfName: 'NotApproved' },
+  info: { code: '', label: 'FOR INFORMATION', color: [27, 75, 190], pdfName: 'ForInformation' },
+  checked: { code: '', label: 'CHECKED', color: [27, 75, 190], pdfName: 'Checked' },
+  custom: { code: '', label: 'REVIEWED', color: [27, 75, 190], pdfName: 'Reviewed' },
 };
+export const COMPANY = 'Sixty Newton Technical Services';
 
 export const KIND_NAMES = {
   cloud: 'Cloud', arrow: 'Arrow', callout: 'Callout', text: 'Note', rect: 'Box', ellipse: 'Circle',
-  highlight: 'Highlight', pen: 'Pen', line: 'Line', stamp: 'Stamp',
+  highlight: 'Highlight', pen: 'Pen', line: 'Line', polyline: 'Lines', stamp: 'Stamp',
 };
 
 // Base size of marks on a sheet: one thousandth of the sheet diagonal (A3: 0.51 mm, A1: 1.03 mm). Marks keep the
@@ -244,24 +251,37 @@ export function noteLayout(item, measure) {
   return { box: [bx, by - h, bx + w, by], lines, baselines, H, pad };
 }
 
-// Stamp layout in its own frame (centre at 0,0, not rotated): { w, h, parts } plus the matrix to the sheet.
+// Stamp layout in its own frame (centre at 0,0, not rotated): sizes and positions, plus the matrix to the sheet.
+// [ code | company      ]
+// [  A   | TITLE        ]
+// [      | ------------ ]
+// [      | name   date  ]
 export function stampLayout(item, measure) {
   const st = STAMPS[item.stamp] || STAMPS.approved;
   const H = item.size || 6;
-  const label = item.label || st.label;
+  const label = item.label != null && String(item.label).trim() ? String(item.label) : st.label;
+  const code = String(item.code != null ? item.code : st.code || '').trim();
+  const company = String(item.company || '').trim();
   const info = stampInfo(item);
-  const hi = 0.4 * H;
-  const wl = measure(label, 'sansBold') * H, wi = info ? measure(info, 'sans') * hi : 0;
-  const padX = 0.95 * H, padTop = 0.62 * H, gap1 = 0.42 * H, gap2 = 0.34 * H, padBot = 0.5 * H;
-  const w = Math.max(wl, wi, 3 * H) + 2 * padX;
-  const h = padTop + CAP * H + (info ? gap1 + gap2 + CAP * hi : 0) + (info ? padBot : padTop);
+  const hi = 0.4 * H, hc = 0.36 * H;
+  const wl = measure(label, 'sansBold') * H, wi = info ? measure(info, 'sans') * hi : 0, wc = company ? measure(company, 'sans') * hc : 0;
+  const padX = 0.95 * H, padTop = 0.62 * H, gapC = 0.4 * H, gap1 = 0.42 * H, gap2 = 0.34 * H, padBot = 0.5 * H;
+  const cw = Math.max(wl, wi, wc, 3 * H) + 2 * padX;
+  const h = padTop + (company ? CAP * hc + gapC : 0) + CAP * H + (info ? gap1 + gap2 + CAP * hi + padBot : padTop);
+  // code letter: as tall as about half the stamp, in its own cell on the left
+  const hk = code ? 0.5 * h / CAP : 0, wk = code ? measure(code, 'sansBold') * hk : 0;
+  const cellW = code ? wk + 1.5 * H : 0;
+  const w = cw + cellW;
   const x0 = -w / 2, y1 = h / 2;
-  const yLabel = y1 - padTop - CAP * H;
+  const inset = 0.2 * H;
+  const cx = code ? (x0 + cellW + w / 2 - inset) / 2 : 0; // middle of the text column (between the code rule and the inner border)
+  const yCompany = y1 - padTop - CAP * hc;
+  const yLabel = (company ? yCompany - gapC : y1 - padTop) - CAP * H;
   const yRule = yLabel - gap1;
   const yInfo = yRule - gap2 - CAP * hi;
   const rot = (item.rot || 0) * Math.PI / 180, c = Math.cos(rot), s = Math.sin(rot);
   const M = [c, s, -s, c, item.c[0], item.c[1]];
-  return { w, h, H, hi, label, info, wl, wi, x0, y1, yLabel, yRule, yInfo, M, inset: 0.2 * H };
+  return { w, h, H, hi, hc, hk, label, code, company, info, wl, wi, wc, wk, x0, y1, cx, cellW, yCompany, yLabel, yRule, yInfo, yCode: -CAP * hk / 2, M, inset };
 }
 export function stampInfo(item) {
   const d = fmtDate(item.date);
@@ -290,8 +310,11 @@ export function buildMarkup(item, env) {
   else if (k === 'ellipse') {
     const cx = (item.a[0] + item.b[0]) / 2, cy = (item.a[1] + item.b[1]) / 2;
     stroke(ellipseOps(cx, cy, Math.abs(item.b[0] - item.a[0]) / 2, Math.abs(item.b[1] - item.a[1]) / 2));
-  } else if (k === 'cloud') stroke(cloudOps(item.pts, item.arc || 10 * u));
-  else if (k === 'line') stroke(polyOps([item.a, item.b], false));
+  } else if (k === 'cloud') {
+    stroke(cloudOps(item.pts, item.arc || 10 * u));
+    if (item.tag) cloudTag(parts, env, item, rgb, lw, u);
+  } else if (k === 'line') stroke(polyOps([item.a, item.b], false));
+  else if (k === 'polyline') stroke(polyOps(item.pts, false));
   else if (k === 'arrow') {
     const h = arrowHead(item.a, item.b, lw, u);
     stroke(polyOps([item.a, h ? h.base : item.b], false), { cap: 'butt' });
@@ -315,21 +338,49 @@ export function buildMarkup(item, env) {
   } else if (k === 'stamp') {
     const S = stampLayout(item, measure);
     const col = rgb, a = STAMP_ALPHA;
-    const H = S.H, x0 = S.x0, x1 = -x0, y1 = S.y1, y0 = -y1;
+    const H = S.H, x0 = S.x0, x1 = -x0, y1 = S.y1, y0 = -y1, i = S.inset;
     const outer = roundRectOps(x0, y0, x1, y1, 0.3 * H);
-    const i = S.inset;
     const inner = roundRectOps(x0 + i, y0 + i, x1 - i, y1 - i, 0.18 * H);
+    const thin = { stroke: col, lw: 0.05 * H, cap: 'butt', join: 'round', alpha: a };
     parts.push({ path: mapOps(outer, S.M), style: { fill: [255, 255, 255], stroke: null, alpha: 0.55 } });
     parts.push({ path: mapOps(outer, S.M), style: { stroke: col, lw: 0.13 * H, join: 'round', cap: 'round', alpha: a } });
-    parts.push({ path: mapOps(inner, S.M), style: { stroke: col, lw: 0.05 * H, join: 'round', cap: 'round', alpha: a } });
+    parts.push({ path: mapOps(inner, S.M), style: thin });
     const tm = (sz, x, y) => mul(S.M, [sz, 0, 0, sz, x, y]);
-    textParts(parts, env, S.label, 'sansBold', tm(H, -S.wl / 2, S.yLabel), col, a);
+    if (S.code) {
+      const xr = x0 + S.cellW;
+      parts.push({ path: mapOps([0, xr, y0 + i, 1, xr, y1 - i], S.M), style: thin });
+      textParts(parts, env, S.code, 'sansBold', tm(S.hk, x0 + S.cellW / 2 - S.wk / 2, S.yCode), col, a);
+    }
+    if (S.company) textParts(parts, env, S.company, 'sans', tm(S.hc, S.cx - S.wc / 2, S.yCompany), col, a);
+    textParts(parts, env, S.label, 'sansBold', tm(H, S.cx - S.wl / 2, S.yLabel), col, a);
     if (S.info) {
-      parts.push({ path: mapOps([0, x0 + i + 0.3 * H, S.yRule, 1, x1 - i - 0.3 * H, S.yRule], S.M), style: { stroke: col, lw: 0.05 * H, cap: 'butt', alpha: a } });
-      textParts(parts, env, S.info, 'sans', tm(S.hi, -S.wi / 2, S.yInfo), col, a);
+      const xa = x0 + (S.code ? S.cellW : i) + 0.3 * H, xb = x1 - i - 0.3 * H;
+      parts.push({ path: mapOps([0, xa, S.yRule, 1, xb, S.yRule], S.M), style: thin });
+      textParts(parts, env, S.info, 'sans', tm(S.hi, S.cx - S.wi / 2, S.yInfo), col, a);
     }
   }
   return { parts, box: partsBox(parts, env) };
+}
+// Revision number tag of a cloud: the number in a triangle just outside the cloud's top left corner.
+export function cloudTagLayout(item, env) {
+  const u = env.u || 1;
+  const T = item.tagSize || 6 * u; // letter size of the number
+  const arc = item.arc || 10 * u;
+  let x0 = Infinity, y1 = -Infinity;
+  for (const p of item.pts) { x0 = Math.min(x0, p[0]); y1 = Math.max(y1, p[1]); }
+  const str = String(item.tag);
+  const w = env.measure(str, 'sansBold') * T;
+  // equilateral triangle (corner up) whose inner circle holds the number
+  const R = Math.max(1.6 * T, 2.15 * Math.hypot(w / 2, CAP * T / 2));
+  const sag = arc * 0.36; // the cloud's arcs reach about this far outside the outline
+  const c = [x0 - sag - R * 0.5, y1 + sag + R * 0.45];
+  const tri = [0, c[0], c[1] + R, 1, c[0] - R * 0.866, c[1] - R / 2, 1, c[0] + R * 0.866, c[1] - R / 2, 3];
+  return { c, R, T, str, w, tri };
+}
+function cloudTag(parts, env, item, rgb, lw) {
+  const L = cloudTagLayout(item, env);
+  parts.push({ path: L.tri, style: { fill: [255, 255, 255], stroke: rgb, lw: Math.max(lw, 0.12), join: 'round', cap: 'round', alpha: 1 } });
+  parts.push({ text: L.str, key: 'sansBold', m: [L.T, 0, 0, L.T, L.c[0] - L.w / 2, L.c[1] - CAP * L.T / 2], rgb, alpha: 1 });
 }
 function textParts(parts, env, str, key, m, rgb, alpha) {
   const runs = runsOf(env.fonts, str, key);
@@ -443,6 +494,7 @@ export function addPdfAnnotations(page, mdoc, env, lib) {
     const k = it.kind;
     if (k === 'rect' || k === 'ellipse') { d.Subtype = k === 'rect' ? 'Square' : 'Circle'; d.BS = { W: lw, S: 'S' }; }
     else if (k === 'cloud') { d.Subtype = 'Polygon'; d.Vertices = it.pts.flatMap(pt); d.BS = { W: lw, S: 'S' }; d.BE = { S: 'C', I: 1 }; }
+    else if (k === 'polyline') { d.Subtype = 'PolyLine'; d.Vertices = it.pts.flatMap(pt); d.BS = { W: lw, S: 'S' }; }
     else if (k === 'line' || k === 'arrow') {
       d.Subtype = 'Line'; d.L = [...pt(it.a), ...pt(it.b)]; d.BS = { W: lw, S: 'S' };
       if (k === 'arrow') { d.LE = [PDFName.of('None'), PDFName.of('ClosedArrow')]; d.IC = rgb; }
@@ -470,11 +522,16 @@ export function addPdfAnnotations(page, mdoc, env, lib) {
 const emptyAp = new WeakMap();
 // Text of a markup for lists and PDF comments.
 export function commentText(it) {
-  if (it.kind === 'stamp') {
-    const st = STAMPS[it.stamp] || STAMPS.approved;
-    return (it.label || st.label) + (it.author ? ' by ' + it.author : '') + (it.date ? ' on ' + fmtDate(it.date) : '') + (it.text ? '. ' + it.text : '');
-  }
+  if (it.kind === 'stamp') return stampTitle(it) + (it.author ? ' by ' + it.author : '') + (it.date ? ' on ' + fmtDate(it.date) : '') + (it.text ? '. ' + it.text : '');
+  if (it.kind === 'cloud' && it.tag) return 'Cloud ' + it.tag + (it.text ? ': ' + it.text : '');
   return it.text || KIND_NAMES[it.kind] || 'Markup';
+}
+// "B APPROVED AS NOTED": the stamp's code and title as printed.
+export function stampTitle(it) {
+  const st = STAMPS[it.stamp] || STAMPS.approved;
+  const label = it.label != null && String(it.label).trim() ? String(it.label) : st.label;
+  const code = String(it.code != null ? it.code : st.code || '').trim();
+  return (code ? code + ' ' : '') + label;
 }
 // PDF date (D:YYYYMMDDHHmmSS+HH'mm') of an ISO date, in local time like PDF apps write it.
 export function pdfDate(iso) {
