@@ -113,4 +113,13 @@ export function pickView(S, x, y) {
   for (let i = S.views.length - 1; i >= 0; i--) if (S.kind === 'model' || viewContains(S.views[i], x, y)) return S.views[i];
   return S.paperView;
 }
+// The model views of a layout whose window contains the sheet point (the Model sheet: its one view).
+export function viewsAt(S, x, y) { return S.kind === 'model' ? S.views.slice(0, 1) : S.views.filter(v => viewContains(v, x, y)); }
+// Drawing coordinates of a sheet point seen through view v (or paper space), in the sheetToWorld result shape.
+export function pointThrough(doc, S, v, xmm, ymm) {
+  const q = sheetToView(v, xmm, ymm);
+  const w = viewToWorld(v, q[0], q[1]);
+  return { x: w[0], y: w[1], z: w[2], space: v.space, viewportId: v.id, xmm, ymm, units: v.space === 'paper' ? v.unitsName : doc.units.name, unitsPerMM: 1 / v.s, exact: false,
+    paperUnitMM: S.paperView ? S.paperView.unitMM : 1, paperUnits: S.paperView ? S.paperView.unitsName : 'mm' };
+}
 export { makeView };

@@ -5,7 +5,7 @@
 import { entityGeometry, dimLinearFactor } from './entgeom.js';
 import { mapCurve, curveLength, pointAt, range, startPoint, endPoint, isCircle, principal, paramAtLength, TAU, V, sampleCurve } from './curves.js';
 import { nearest, perpFeet, intersect, pointInPoly, polygonOf, distToPoly } from './ops2d.js';
-import { sheetToView, worldToView, viewContains, isPlan } from './sheetinfo.js';
+import { sheetToView, worldToView, viewContains, isPlan, viewsAt, pointThrough, pickView } from './sheetinfo.js';
 import { apply, mmul, ocsMatrix } from '../math3.js';
 
 const ANNO = new Set(['DIMENSION', 'ACAD_TABLE', 'TABLE', 'MULTILEADER']);
@@ -130,6 +130,8 @@ export class QueryIndex {
       cellsOf(id, (c) => { fill[pos[c]++] = id; });
     }
     this.cellStart = counts; this.cellIds = fill; this.big = Int32Array.from(big);
+    this.perView = new Int32Array(this.views.length);
+    for (let id = 0; id < n; id++) this.perView[this.oView[id]]++;
     this.stamp = new Uint32Array(n); this.stampN = 0;
     return this;
   }
@@ -245,6 +247,34 @@ export class QueryIndex {
   }
 
   // ---------- queries ----------
+  // A free (unsnapped) point: the drawing coordinates under a sheet point. Where two or more views of the model
+  // overlap, the view is the one that shows something there: views showing nothing are skipped, then the view of the
+  // nearest object within reach (up to 40 sheet mm) wins. When that still cannot tell, the point is read on the paper
+  // and marked overlap: true, so a measurement never silently uses the wrong view's scale.
+  freePoint(xmm, ymm) {
+    const S = this.S, doc = this.doc;
+    if (!isFinite(xmm) || !isFinite(ymm)) return null;
+    let vs = viewsAt(S, xmm, ymm);
+    if (vs.length <= 1) { const v = vs[0] || pickView(S, xmm, ymm); return v ? pointThrough(doc, S, v, xmm, ymm) : null; }
+    const vi = (v) => this.views.indexOf(v);
+    const shown = this.perView ? vs.filter(v => this.perView[vi(v)] > 0) : vs;
+    if (shown.length === 1) return pointThrough(doc, S, shown[0], xmm, ymm);
+    if (shown.length === 0) return pointThrough(doc, S, vs[vs.length - 1], xmm, ymm);
+    vs = shown;
+    const ids = new Set(vs.map(vi));
+    for (const tol of [2, 8, 40]) {
+      const hits = this.hitTest(xmm, ymm, tol, { limit: 50 }).filter(h => ids.has(this.oView[h.id]));
+      if (!hits.length) continue;
+      const near = hits[0], others = hits.filter(h => this.oView[h.id] !== this.oView[near.id]);
+      // two views with objects equally close: cannot tell
+      if (others.length && others[0].dist - near.dist < 1e-6) break;
+      return pointThrough(doc, S, this.views[this.oView[near.id]], xmm, ymm);
+    }
+    const p = S.paperView ? pointThrough(doc, S, S.paperView, xmm, ymm) : pointThrough(doc, S, vs[vs.length - 1], xmm, ymm);
+    p.overlap = true;
+    return p;
+  }
+
   hitTest(xmm, ymm, tolMM = 2, opts = {}) {
     const limit = opts.limit || 20;
     const res = [];
@@ -510,6 +540,7 @@ function primBox(p, P, fonts, rect) {
 
 // ---------- distances and polygons (engine.measureDistance / measurePolygon) ----------
 const ptOf = (a) => (a.world ? [a.world.x, a.world.y, a.world.z || 0] : [a.x, a.y, a.z || 0]);
+const OVERLAP_NOTE = 'Two views of the model overlap where you clicked, so the tool cannot tell which one you meant. The distance shown is measured on the paper in mm. Snap to an object to measure the real size.';
 export function measureDistance(a, b) {
   if (!a || !b) return null;
   const sa = a.space || 'model', sb = b.space || 'model';
@@ -519,7 +550,8 @@ export function measureDistance(a, b) {
     // different spaces: only the distance on the sheet means something
     d = [(b.xmm ?? 0) - (a.xmm ?? 0), (b.ymm ?? 0) - (a.ymm ?? 0), 0];
     value = Math.hypot(d[0], d[1]);
-    warning = 'The two points are in different parts of the sheet (one inside a view of the model, one on the sheet itself). The distance shown is measured on the paper in mm.';
+    warning = (a.overlap || b.overlap) ? OVERLAP_NOTE
+      : 'The two points are in different parts of the sheet (one inside a view of the model, one on the sheet itself). The distance shown is measured on the paper in mm.';
     return { value, dx: d[0], dy: d[1], dz: 0, angleDeg: ang(d), units: 'mm', space: 'sheet', exact: false, warning };
   }
   // On a layout, model space is measured (in model units) only between two points snapped to objects in the same
@@ -537,6 +569,7 @@ export function measureDistance(a, b) {
       return { value, dx: d[0], dy: d[1], dz: 0, angleDeg: ang(d), units: a.paperUnits || 'mm', space: 'paper', exact: false, warning };
     }
   }
+  if (a.overlap || b.overlap) warning = OVERLAP_NOTE;
   const p = ptOf(a), q = ptOf(b);
   d = [q[0] - p[0], q[1] - p[1], (q[2] || 0) - (p[2] || 0)];
   value = Math.hypot(d[0], d[1], d[2]);
@@ -549,13 +582,20 @@ export function measurePolygon(points) {
   const pts = (points || []).filter(Boolean);
   if (pts.length < 2) return { area: 0, perimeter: 0, units: null, exact: false };
   const sp = pts[0].space || 'model';
-  if (pts.some(p => (p.space || 'model') !== sp)) {
+  const vid = (p) => (p.viewportId == null ? null : p.viewportId);
+  const twoViews = sp === 'model' && pts.some(p => vid(p) !== vid(pts[0]));
+  if (twoViews || pts.some(p => (p.space || 'model') !== sp)) {
     const P = pts.map(p => [p.xmm, p.ymm]);
-    return { ...polyAP(P.map(p => [p[0], p[1], 0])), units: 'mm', space: 'sheet', exact: false, warning: 'The points are in different parts of the sheet; the area is measured on the paper in mm.' };
+    const r = polyAP(P.map(p => [p[0], p[1], 0])), k = twoViews && pts[0].paperUnitMM ? pts[0].paperUnitMM : 1;
+    return { area: r.area / (k * k), perimeter: r.perimeter / k, units: twoViews ? (pts[0].paperUnits || 'mm') : 'mm', space: twoViews ? 'paper' : 'sheet', exact: false,
+      warning: pts.some(p => p.overlap) ? 'Two views of the model overlap where you clicked, so the area is measured on the paper. Snap to objects to measure the real size.'
+        : twoViews ? 'The points are in two different views of the model, so the area is measured on the paper (as AutoCAD does).'
+        : 'The points are in different parts of the sheet; the area is measured on the paper in mm.' };
   }
   const P = pts.map(ptOf);
   const r = polyAP(P);
-  return { area: r.area, perimeter: r.perimeter, units: pts[0].units || null, space: sp, exact: pts.every(p => p.kind && p.kind !== 'nearest' && p.exact !== false), warning: null };
+  return { area: r.area, perimeter: r.perimeter, units: pts[0].units || null, space: sp, exact: pts.every(p => p.kind && p.kind !== 'nearest' && p.exact !== false),
+    warning: pts.some(p => p.overlap) ? 'Two views of the model overlap where you clicked, so the area is measured on the paper. Snap to objects to measure the real size.' : null };
 }
 function polyAP(P) {
   let a = 0, per = 0;

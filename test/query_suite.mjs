@@ -100,7 +100,8 @@ snap('perpendicular', 3000 + 2, 3, ['perpendicular'], [3000, 0], { world: { x: 3
   const sb = ix2.snap(o.xmm - 0.4, o.ymm + 0.2, 1, { modes: ['endpoint'] });
   const m = E.measureDistance(sa, sb) || {}; check('distance through viewport (model units)', m.value, X.layout.side, 1e-13); out.push(`  space ${m.space} units ${m.units} warning ${m.warning}`);
   const fa = E.sheetToWorld(d2, li, w.xmm, w.ymm), fb = E.sheetToWorld(d2, li, o.xmm, o.ymm);
-  const mf = E.measureDistance(fa, fb); check('free clicks measure on paper (mm)', mf.value, X.layout.paper_side_mm, 1e-12, 1e-9); out.push(`  free: space ${mf.space} units ${mf.units} warning: ${mf.warning}`);
+  const mf = E.measureDistance(fa, fb); check('free clicks in one view measure the model (approximate)', mf.value, X.layout.side, 1e-12, 1e-6); check('free clicks marked approximate', mf.exact === false && /approximate/.test(mf.warning || '') ? 1 : 0, 1, 0);
+  const ff = ix2.freePoint(w.xmm, w.ymm); check('freePoint equals sheetToWorld (one view)', ff.x, fa.x, 0, 1e-12); out.push(`  free: space ${mf.space} units ${mf.units} warning: ${mf.warning}`);
   const ar = ix2.areaAt((w.xmm + o.xmm) / 2 - 3, (w.ymm + o.ymm) / 2 - 3); out.push('  areaAt through viewport: ' + JSON.stringify(ar));
   check('areaAt through viewport', ar && ar.area, 5e7);
 }

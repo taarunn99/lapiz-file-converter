@@ -18,7 +18,7 @@ import { findText as catalogFind } from './core/catalog/findtext.js';
 import { countBlocks as catalogBlocks } from './core/catalog/blocks.js';
 import { printGeometry, hasPrintOptions } from './core/catalog/print.js';
 import { unitsOf } from './core/query/units.js';
-import { sheetViews, sheetInfo, pickView, sheetToView, viewToWorld, worldToSheetV } from './core/query/sheetinfo.js';
+import { sheetViews, sheetInfo, pickView, pointThrough, sheetToView, viewToWorld, worldToSheetV } from './core/query/sheetinfo.js';
 import { QueryIndex, measureDistance as measureDistanceQ, measurePolygon as measurePolygonQ } from './core/query/index.js';
 
 const isNode = typeof window === 'undefined';
@@ -1211,15 +1211,14 @@ function queryViews(doc, idx) {
 // { kind, paper:{ w, h } mm, units, viewports:[{ id, handle, rect, clip, unitsPerMM, scaleText, twistRad, perspective, on }] }
 export function getSheetInfo(doc, idx) { return sheetInfo(doc, queryViews(doc, idx)); }
 // Drawing coordinates under a sheet point: model space through the viewport there, else paper space.
-export function sheetToWorld(doc, idx, xmm, ymm) {
+// viewportId (optional): read the point through that viewport of the sheet (null = paper space).
+export function sheetToWorld(doc, idx, xmm, ymm, viewportId) {
   if (!isFinite(xmm) || !isFinite(ymm)) return null;
   const S = queryViews(doc, idx);
-  const v = pickView(S, xmm, ymm);
+  const v = viewportId === undefined || S.kind === 'model' ? pickView(S, xmm, ymm)
+    : viewportId === null ? S.paperView : S.views.find(w => w.id === viewportId);
   if (!v) return null;
-  const q = sheetToView(v, xmm, ymm);
-  const w = viewToWorld(v, q[0], q[1]);
-  return { x: w[0], y: w[1], z: w[2], space: v.space, viewportId: v.id, xmm, ymm, units: v.space === 'paper' ? v.unitsName : doc.units.name, unitsPerMM: 1 / v.s, exact: false,
-    paperUnitMM: S.paperView ? S.paperView.unitMM : 1, paperUnits: S.paperView ? S.paperView.unitsName : 'mm' };
+  return pointThrough(doc, S, v, xmm, ymm);
 }
 // Sheet position of drawing coordinates: viewportId = a viewport of the sheet (model space), null = paper space on a
 // layout, or the Model sheet itself.

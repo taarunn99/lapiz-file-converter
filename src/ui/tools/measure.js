@@ -115,7 +115,7 @@ async function pointAt(s, xmm, ymm, pointerType, modes = SNAP_ALL) {
       viewportId: sn.viewportId == null ? null : sn.viewportId, raw: sn, exact: !!sn.kind && sn.kind !== 'nearest' };
   }
   let w = null;
-  try { w = ctx.engine.sheetToWorld ? await ctx.engine.sheetToWorld(ctx.doc, ctx.sheetIdx, xmm, ymm) : null; } catch (e) { w = null; }
+  try { w = ix && ix.freePoint ? ix.freePoint(xmm, ymm) : ctx.engine.sheetToWorld ? await ctx.engine.sheetToWorld(ctx.doc, ctx.sheetIdx, xmm, ymm) : null; } catch (e) { w = null; }
   if (!w) return null;
   return { xmm, ymm, kind: null, world: { x: w.x, y: w.y, z: w.z || 0 }, space: w.space || 'model',
     viewportId: w.viewportId == null ? null : w.viewportId, raw: w, exact: false };
@@ -475,7 +475,8 @@ async function tapInside(s, ev) {
   if (r.area == null || r.noArea || !Number.isFinite(r.area)) { ctx.ui.toast(r.note || 'No area: the outline around that point crosses itself.', true); renderActions(s); return; }
   const info = infoOf(s, ix, r.id) || {};
   let w = null;
-  try { w = await ctx.engine.sheetToWorld(ctx.doc, ctx.sheetIdx, ev.xmm, ev.ymm); } catch (e) { w = null; }
+  const ownView = r.viewportId != null ? r.viewportId : info.viewportId != null ? info.viewportId : undefined;
+  try { w = await ctx.engine.sheetToWorld(ctx.doc, ctx.sheetIdx, ev.xmm, ev.ymm, ownView); } catch (e) { w = null; }
   const space = r.space || info.space || (w && w.space) || 'model';
   const viewportId = r.viewportId != null ? r.viewportId : info.viewportId != null ? info.viewportId : (w ? w.viewportId : null);
   let polys = [];
@@ -554,6 +555,10 @@ async function pickLine(s, ev) {
   if (!ix || !w) { ctx.ui.toast(verb() + ' on a line of the drawing.'); return; }
   for (const h of list) {
     const info = infoOf(s, ix, h.id);
+    // the tap read through the line's own view (views of the model can overlap on a layout)
+    if (info && (info.viewportId != null || info.space === 'paper')) {
+      try { w = (await ctx.engine.sheetToWorld(ctx.doc, ctx.sheetIdx, ev.xmm, ev.ymm, info.space === 'paper' ? null : info.viewportId)) || w; } catch (e) { /* keep w */ }
+    }
     let polys = [];
     try { polys = capPolys((await ix.outline(h.id)) || [], 4000); } catch (e) { polys = []; }
     const seg = await straightPiece(s, info, polys, ev);
