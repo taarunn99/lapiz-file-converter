@@ -525,13 +525,15 @@ export function measureDistance(a, b) {
   // On a layout, model space is measured (in model units) only between two points snapped to objects in the same
   // view, as AutoCAD does; two views, or a free click, measure on the paper.
   if (sa === 'model' && a.viewportId != null && b.viewportId != null) {
+    // A free click inside the same view is measured in the model (like measuring inside the viewport in AutoCAD),
+    // marked approximate; only two different views fall back to the paper.
     const twoViews = a.viewportId !== b.viewportId, free = !a.kind || !b.kind;
-    if ((twoViews || free) && a.xmm != null && b.xmm != null) {
+    if (!twoViews && free) warning = 'A point was not snapped to an object, so this distance is approximate. Snap both points to objects for the exact size.';
+    if (twoViews && a.xmm != null && b.xmm != null) {
       const k = a.paperUnitMM || 1;
       d = [(b.xmm - a.xmm) / k, (b.ymm - a.ymm) / k, 0];
       value = Math.hypot(d[0], d[1]);
-      warning = twoViews ? 'The two points are in two different views of the model, so the distance is measured on the paper (as AutoCAD does).'
-        : 'A point was not snapped to an object, so the distance is measured on the paper (as AutoCAD does). Snap both points to objects to measure the real size.';
+      warning = 'The two points are in two different views of the model, so the distance is measured on the paper (as AutoCAD does).';
       return { value, dx: d[0], dy: d[1], dz: 0, angleDeg: ang(d), units: a.paperUnits || 'mm', space: 'paper', exact: false, warning };
     }
   }
