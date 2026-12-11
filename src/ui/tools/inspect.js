@@ -3,7 +3,7 @@
 // Drags still move the sheet. With a mouse, what a click would pick is outlined as the pointer moves.
 import { esc, el, fmtNum, fmtLength, fmtArea, cssColor, strokeOutline, unitsInfo } from './util.js';
 import { iconHTML } from './icons.js';
-import { setLayerVisible, isolateLayer } from './layers.js';
+import { setLayerVisible, isolateLayer, layerShortName } from './layers.js';
 
 const NAMES = {
   LINE: ['Line', 'A straight line'], LWPOLYLINE: ['Polyline', 'Joined lines and arcs drawn as one object'],
@@ -98,7 +98,7 @@ function renderInfo(ctx, box, info) {
   if (info.blockPath && info.blockPath.length > 1) html += `<p class="tp-note">Inside: ${info.blockPath.map(b => esc(b.name)).join(' › ')}</p>`;
   // layer and look
   html += `<dl class="in-rows in-look">
-    <div class="in-row"><dt>Layer</dt><dd class="in-layer"><span class="in-lname">${esc(info.layer || '0')}</span>${info.effectiveLayer && info.effectiveLayer !== info.layer ? `<span class="in-sub">shown with the symbol's layer ${esc(info.effectiveLayer)}</span>` : ''}</dd></div>
+    <div class="in-row"><dt>Layer</dt><dd class="in-layer"><span class="in-lname" title="${esc(info.layer || '0')}">${esc(layerShortName(info.layer || '0'))}</span>${info.effectiveLayer && info.effectiveLayer !== info.layer ? `<span class="in-sub">shown with the symbol's layer ${esc(info.effectiveLayer)}</span>` : ''}</dd></div>
     ${col.text ? `<div class="in-row"><dt>Colour</dt><dd>${col.css ? `<span class="tp-swatch" style="background:${col.css}"></span>` : ''}${esc(col.text)}</dd></div>` : ''}
     ${info.linetype ? `<div class="in-row"><dt>Line style</dt><dd>${esc(/^continuous$/i.test(info.linetype) ? 'Solid' : info.linetype === 'ByLayer' ? 'From its layer' : info.linetype)}</dd></div>` : ''}
     ${info.lineweightMM != null && info.lineweightMM >= 0 ? `<div class="in-row"><dt>Line thickness</dt><dd>${fmtNum(info.lineweightMM, 2)} mm when printed</dd></div>` : ''}
@@ -118,8 +118,8 @@ function renderInfo(ctx, box, info) {
   const canLayers = typeof ctx.engine.setLayerOverrides === 'function';
   const lay = info.effectiveLayer || info.layer;
   box.querySelector('.in-actions').hidden = !canLayers || !lay;
-  box.querySelector('.in-hide').onclick = () => { setLayerVisible(ctx, lay, false); clear(ctx); ctx.ui.toast(`Layer ${lay} is hidden. Show it again in Layers.`); };
-  box.querySelector('.in-only').onclick = () => { isolateLayer(ctx, lay); ctx.ui.toast(`Only layer ${lay} is shown. Tap Show all in Layers to bring the rest back.`); };
+  box.querySelector('.in-hide').onclick = () => { setLayerVisible(ctx, lay, false); clear(ctx); ctx.ui.toast(`Layer ${layerShortName(lay)} is hidden. Show it again in Layers.`); };
+  box.querySelector('.in-only').onclick = () => { isolateLayer(ctx, lay); ctx.ui.toast(`Only layer ${layerShortName(lay)} is shown. Tap Show all in Layers to bring the rest back.`); };
   box.querySelector('.in-copy').onclick = async () => {
     const lines = [title, ...rows.map(r => `${r.label}: ${r.value}${r.sub ? ' (' + r.sub + ')' : ''}`), `Layer: ${info.layer}`, col.text ? 'Colour: ' + col.text : '', ins && ins.attributes && ins.attributes.length ? ins.attributes.map(a => `${a.tag}: ${a.value}`).join('\n') : ''].filter(Boolean);
     try { await navigator.clipboard.writeText(lines.join('\n')); ctx.ui.toast('Details copied.', false, 'ok'); } catch (e) { ctx.ui.toast('Copying is not allowed in this browser.', true); }
