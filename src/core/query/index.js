@@ -500,10 +500,7 @@ export class QueryIndex {
     }
     const rank = best ? best.rank : null;
     if (best) delete best.rank;
-    // Area from the lines around the point is off until it closes the tiny gaps found between line ends in real
-    // plans (a review found rooms merged through gaps of 0.0002 to 0.005 mm). Only an explicit boundary: true
-    // (tests) traces.
-    if (opts.boundary !== true) return best;
+    if (opts.boundary === false) return best;
     const g = withBoundary(this, best, rank, xmm, ymm, opts);
     return opts.sliced ? runSliced(g) : runSync(g);
   }

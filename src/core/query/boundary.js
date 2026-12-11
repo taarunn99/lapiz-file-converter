@@ -80,6 +80,89 @@ function clipCurve(c, polys, keep) {
   return out;
 }
 
+// ---------- tiny gaps between line ends (AutoCAD's gap tolerance, HPGAPTOL) ----------
+// Real plans have line ends that miss the next line by a few thousandths of a mm (drawings attached from other files
+// and turned keep their coordinates only that well). A region must not flow out through such a gap, so an end where
+// no other line continues (a dead end) is joined by a straight bridge to the nearest point of another line no farther
+// than the gap tolerance. The same rule is used by the walk and by the exact arrangement, so both find the same face.
+// Size the bridges of a face are reported (result.gapsClosed, gapMax), and the area they can change: any other way of
+// closing a gap of size g stays within g of it, so the area moves by at most pi g^2 per gap.
+export const GAP_MM = 0.01; // gap tolerance, in mm (drawing units are converted; see gapTolOf)
+export const GAP_REL = 1e-7; // drawings without units: of the distance from the drawing's origin
+const fullCircle = (e) => e.k === 'A' && Math.abs(e.te - e.ts) >= TAU - 1e-9;
+function prepEdge(e) {
+  if (e.len != null) return e;
+  const ts = e.k === 'L' ? 0 : e.t0, te = e.k === 'L' ? 1 : e.t1;
+  e.ts = ts; e.te = te;
+  e.len = e.k === 'L' ? Math.hypot(e.b[0] - e.a[0], e.b[1] - e.a[1]) : Math.max(Math.hypot(e.u[0], e.u[1]), Math.hypot(e.v[0], e.v[1])) * Math.abs(te - ts);
+  e.pa = e.k === 'L' ? e.a : pointAt(e, ts); e.pb = e.k === 'L' ? e.b : pointAt(e, te);
+  return e;
+}
+// direction (angle, signed curvature) of edge f leaving parameter u (0..1) in direction d, and the length left
+function branchOf(f, u, d) {
+  const rem = f.len * (d > 0 ? 1 - u : u);
+  if (f.k === 'L') { const dx = (f.b[0] - f.a[0]) * d, dy = (f.b[1] - f.a[1]) * d; return { k: f.idx, f, u, d, ang: Math.atan2(dy, dx), kap: 0, rem }; }
+  const t = f.ts + (f.te - f.ts) * u, s = (f.te > f.ts ? 1 : -1) * d;
+  const D = derivAt(f, t), T = [D[0] * s, D[1] * s], co = Math.cos(t), si = Math.sin(t);
+  const dd = [-(f.u[0] * co + f.v[0] * si), -(f.u[1] * co + f.v[1] * si)], L = Math.hypot(T[0], T[1]);
+  return { k: f.idx, f, u, d, ang: Math.atan2(T[1], T[0]), kap: cr(T, dd) / (L * L * L), rem };
+}
+// two branches that stay within the tolerance of each other (the same line drawn twice, a hair apart) are one
+function sameBranch(a, b, eps) { const r = Math.max(Math.min(a.rem, b.rem), eps); let da = Math.abs(a.ang - b.ang); if (da > Math.PI) da = 2 * Math.PI - da; return da * r <= 2 * eps && Math.abs(a.kap - b.kap) * r * r <= 4 * eps; }
+// where edge f passes within eps of X: { u (0..1), d } or null
+function footOn(f, X, eps) {
+  let t, dd;
+  if (f.k === 'L') { const rx = f.b[0] - f.a[0], ry = f.b[1] - f.a[1]; t = Math.max(0, Math.min(1, ((X[0] - f.a[0]) * rx + (X[1] - f.a[1]) * ry) / (rx * rx + ry * ry))); dd = Math.hypot(f.a[0] + rx * t - X[0], f.a[1] + ry * t - X[1]); }
+  else { const r = nearest(f, X); if (!r) return null; t = normT(f, r.t); if (t == null) return null; dd = r.d; t = (t - f.ts) / (f.te - f.ts); }
+  return dd <= eps ? { u: t, d: dd } : null;
+}
+// the branches leaving X along edge f, if f passes within eps of X
+function branchesAt(X, f, eps, list) {
+  if (f.len <= 4 * eps) return null; // shorter than the tolerance
+  const ft = footOn(f, X, eps);
+  if (!ft) return null;
+  const uu = ft.u;
+  const atS = uu * f.len <= 2 * eps || Math.hypot(f.pa[0] - X[0], f.pa[1] - X[1]) <= 2 * eps;
+  const atE = (1 - uu) * f.len <= 2 * eps || Math.hypot(f.pb[0] - X[0], f.pb[1] - X[1]) <= 2 * eps;
+  let fw = null, bw = null;
+  if (fullCircle(f) && (atS || atE)) { fw = branchOf(f, 0, 1); bw = branchOf(f, 1, -1); } // a whole circle at its seam
+  else { if (!atE) fw = branchOf(f, atS ? 0 : uu, 1); if (!atS) bw = branchOf(f, atE ? 1 : uu, -1); }
+  if (fw) list.push(fw);
+  if (bw) list.push(bw);
+  return { fw, bw };
+}
+// An end where no other line continues: every line meeting there leaves it the same way (repeats of one line).
+function deadEnd(X, cands, eps) {
+  const list = [];
+  for (const f of cands) if (!f.bridge) branchesAt(X, f, eps, list);
+  return list.length > 0 && list.every(b => sameBranch(list[0], b, eps));
+}
+const nearBox = (b, X, r) => X[0] >= b[0] - r && X[0] <= b[2] + r && X[1] >= b[1] - r && X[1] <= b[3] + r;
+// The bridge closing the gap at end X of edge e (cands: the lines near X), or null.
+function bridgeAt(X, e, cands, eps, tol) {
+  if (!(tol > eps) || !deadEnd(X, cands, eps)) return null;
+  let best = null;
+  for (const f of cands) {
+    if (f === e || f.bridge || !nearBox(f.box, X, tol)) continue;
+    const r = nearest(f, X);
+    if (r && r.d > eps && r.d <= tol && (!best || r.d < best.d)) best = { p: r.p, d: r.d };
+  }
+  // an arc whose two ends nearly meet
+  if (e.k === 'A' && !fullCircle(e)) { const O = Math.hypot(e.pa[0] - X[0], e.pa[1] - X[1]) <= eps ? e.pb : e.pa, d = Math.hypot(O[0] - X[0], O[1] - X[1]); if (d > eps && d <= tol && (!best || d < best.d)) best = { p: O, d }; }
+  if (!best) return null;
+  const b = { k: 'L', a: [X[0], X[1]], b: [best.p[0], best.p[1]], bridge: true, gap: best.d, id: -1 };
+  b.box = ebox(b);
+  return prepEdge(b);
+}
+// gap tolerance in the units of view v (drawing units through a view of the model, paper units on the paper)
+export function gapTolOf(ix, v, q, opts = {}) {
+  if (opts.gapTol != null) return opts.gapTol;
+  const u = ix.doc && ix.doc.units;
+  const mmPerUnit = v.space === 'paper' ? (v.unitMM || 1) : (u && u.toMeters ? u.toMeters * 1000 : null);
+  if (mmPerUnit) return GAP_MM / mmPerUnit;
+  return GAP_REL * Math.max(Math.hypot(q[0], q[1]), 1);
+}
+
 // ---------- the curves near the point ----------
 // Clip polygons (view coordinates) that cut an object: the view's own edge (a viewport on a layout) and block clips.
 function clipPolysOf(ix, G, id) {
@@ -167,24 +250,47 @@ function* gather(ix, vi, box, q, info) {
 // ---------- the planar arrangement ----------
 // Splits every edge where it crosses or touches another (eps: distance under which two points are one), merges
 // end points, drops repeated pieces, and links half-edges into face boundaries (face on the left).
-function* arrange(edges, eps, info) {
-  const n = edges.length;
-  const splits = edges.map(() => []);
+function* arrange(edges, eps, info, gapTol = 0) {
+  edges = edges.filter(e => !e.bridge); // bridges are made here, by the same rule as the walk's
+  let n = edges.length;
   // pairs from a grid over the edges' boxes
-  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-  for (const e of edges) { const b = e.box; if (b[0] < x0) x0 = b[0]; if (b[1] < y0) y0 = b[1]; if (b[2] > x1) x1 = b[2]; if (b[3] > y1) y1 = b[3]; }
-  const side = Math.max(1, Math.min(512, Math.ceil(Math.sqrt(n / 2))));
-  const cw = (x1 - x0) / side || 1, ch = (y1 - y0) / side || 1;
+  let x0, y0, x1, y1, side, cw, ch, cnt, cell;
   const cellsOf = (b, f) => {
     const i0 = Math.max(0, Math.floor((b[0] - eps - x0) / cw)), i1 = Math.min(side - 1, Math.floor((b[2] + eps - x0) / cw));
     const j0 = Math.max(0, Math.floor((b[1] - eps - y0) / ch)), j1 = Math.min(side - 1, Math.floor((b[3] + eps - y0) / ch));
     for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) f(j * side + i);
   };
-  const cnt = new Int32Array(side * side + 1);
-  for (const e of edges) cellsOf(e.box, (c) => { cnt[c + 1]++; });
-  for (let c = 0; c < side * side; c++) cnt[c + 1] += cnt[c];
-  const cell = new Int32Array(cnt[side * side]), pos = cnt.slice(0, side * side);
-  edges.forEach((e, i) => cellsOf(e.box, (c) => { cell[pos[c]++] = i; }));
+  const mkGrid = () => {
+    n = edges.length;
+    x0 = Infinity; y0 = Infinity; x1 = -Infinity; y1 = -Infinity;
+    for (const e of edges) { const b = e.box; if (b[0] < x0) x0 = b[0]; if (b[1] < y0) y0 = b[1]; if (b[2] > x1) x1 = b[2]; if (b[3] > y1) y1 = b[3]; }
+    side = Math.max(1, Math.min(512, Math.ceil(Math.sqrt(n / 2))));
+    cw = (x1 - x0) / side || 1; ch = (y1 - y0) / side || 1;
+    cnt = new Int32Array(side * side + 1);
+    for (const e of edges) cellsOf(e.box, (c) => { cnt[c + 1]++; });
+    for (let c = 0; c < side * side; c++) cnt[c + 1] += cnt[c];
+    cell = new Int32Array(cnt[side * side]); const pos = cnt.slice(0, side * side);
+    edges.forEach((e, i) => cellsOf(e.box, (c) => { cell[pos[c]++] = i; }));
+  };
+  mkGrid();
+  // tiny gaps at dead ends: bridges (see bridgeAt)
+  if (gapTol > eps && n) {
+    const bridges = [], seen = new Int32Array(n).fill(-1), r = gapTol + eps;
+    for (let i = 0; i < n; i++) {
+      const e = prepEdge(edges[i]);
+      if (fullCircle(e)) continue;
+      for (let k = 0; k < 2; k++) {
+        const X = k ? e.pb : e.pa, cands = [], st = 2 * i + k;
+        cellsOf([X[0] - r, X[1] - r, X[0] + r, X[1] + r], (c) => { for (let q = cnt[c]; q < cnt[c + 1]; q++) { const j = cell[q]; if (seen[j] === st) continue; seen[j] = st; if (nearBox(edges[j].box, X, r)) cands.push(prepEdge(edges[j])); } });
+        const br = bridgeAt(X, e, cands, eps, gapTol);
+        if (br) { br.bid = bridges.length; bridges.push(br); }
+      }
+      if ((i & 255) === 255) yield;
+    }
+    if (bridges.length) { edges = edges.concat(bridges); mkGrid(); }
+    info.bridges = bridges.length;
+  }
+  const splits = edges.map(() => []);
   const stamp = new Int32Array(n).fill(-1);
   const addSplit = (i, t) => { const e = edges[i]; if (e.k === 'A') { t = normT(e, t); if (t == null) return; } else if (t < 0 || t > 1) { if (t < -1e-9 || t > 1 + 1e-9) return; t = Math.min(1, Math.max(0, t)); } splits[i].push(t); };
   for (const e of edges) if (e.k === 'A') e.ends = [pointAt(e, e.t0), pointAt(e, e.t1)];
@@ -234,7 +340,7 @@ function* arrange(edges, eps, info) {
     }
     for (let k = 1; k < keep.length; k++) {
       const ta = ts[keep[k - 1]], tb = ts[keep[k]];
-      if (e.k === 'L') pieces.push({ k: 'L', a: P[keep[k - 1]], b: P[keep[k]], id: e.id, approx: e.approx, ...(e.src ? { src: e.src, s0: e.s0 + (e.s1 - e.s0) * ta, s1: e.s0 + (e.s1 - e.s0) * tb } : null) });
+      if (e.k === 'L') pieces.push({ k: 'L', a: P[keep[k - 1]], b: P[keep[k]], id: e.id, approx: e.approx, ...(e.src ? { src: e.src, s0: e.s0 + (e.s1 - e.s0) * ta, s1: e.s0 + (e.s1 - e.s0) * tb } : null), ...(e.bridge ? { bridge: true, gap: e.gap, bid: e.bid } : null) });
       else {
         const pc = { k: 'A', c: e.c, u: e.u, v: e.v, t0: ta, t1: tb, id: e.id, numeric: e.numeric };
         // a piece that comes back to its start: two halves
@@ -293,7 +399,7 @@ function* arrange(edges, eps, info) {
     p.va = u; p.vb = w;
     P.push(p);
   }
-  return { pieces: P, vx, vy };
+  return { pieces: P, vx, vy, eps };
 }
 
 // Where two straight pieces a + r t and b + s u cross: [t, u], or null. Decided by the signed distances of each
@@ -334,6 +440,12 @@ function lineLine(A, B, i, j, eps, splits) {
   }
 }
 
+// Order of lines leaving one point: by their direction a short way along them (4 x the tolerance), not at the point
+// itself. Lines that leave in the same direction (a door leaf's end and its swing, tangent to each other) are then
+// told apart by how they curve, whatever tiny rounding the directions carry in the frame of the view (the Model sheet
+// and a layout view are turned differently). A turn of k (1 / radius, positive to the left) moves the direction at
+// distance r by k r / 2.
+function pang(a, k, eps) { let x = a + k * 2 * eps; if (x > Math.PI) x -= 2 * Math.PI; else if (x <= -Math.PI) x += 2 * Math.PI; return x; }
 // Half-edges, faces and their properties.
 function topology(A) {
   const { pieces, vx, vy } = A, m = pieces.length, H = 2 * m, nv = vx.length;
@@ -373,7 +485,7 @@ function topology(A) {
     const a = deg[v], b = deg[v + 1];
     if (b - a > 1) {
       const L = Array.from(out.subarray(a, b));
-      L.sort((x, y) => (Math.abs(ang[x] - ang[y]) <= 1e-12 ? kap[x] - kap[y] : ang[x] - ang[y]));
+      L.sort((x, y) => (pang(ang[x], kap[x], A.eps) - pang(ang[y], kap[y], A.eps)) || (kap[x] - kap[y]));
       for (let k = 0; k < L.length; k++) out[a + k] = L[k];
     }
     for (let k = a; k < b; k++) posIn[out[k]] = k;
@@ -451,11 +563,14 @@ class Walk {
     const v = ix.views[vi];
     this.ix = ix; this.vi = vi; this.v = v; this.q = q; this.eps = eps; this.info = info;
     this.tol = SPLINE_TOL_MM / v.s;
-    this.cs = (opts.cellMM || 2) / v.s;
+    // cells of 2 mm on the sheet, at most 200 mm in the drawing (the Model sheet shows a whole plan at a small scale)
+    this.cs = Math.min((opts.cellMM || 2) / v.s, opts.cellMax || Infinity);
     this.cells = new Map(); this.objs = new Map(); this.edges = [];
     this.mark = new Int32Array(1024); this.st = 0;
     this.steps = 0;
     this.capT = opts.capT || null;
+    this.gt = opts.gt || 0; // gap tolerance (bridges at dead ends)
+    this.raw = new Map(); this.bfrom = new Map();
   }
   objEdges(id) {
     let L = this.objs.get(id);
@@ -474,9 +589,50 @@ class Walk {
     this.objs.set(id, L);
     return L;
   }
+  // the lines of cell (i, j) and the bridges reaching into it (from dead ends in it or its 8 neighbours)
   cell(i, j) {
     const key = (i + 524288) * 1048576 + (j + 524288);
     let C = this.cells.get(key);
+    if (C) return C;
+    C = this.rawCell(i, j);
+    if (this.gt > this.eps) {
+      C = C.slice();
+      const cs = this.cs, e = this.eps, x0 = i * cs - e, y0 = j * cs - e, x1 = (i + 1) * cs + e, y1 = (j + 1) * cs + e;
+      const nb = Math.ceil((this.gt + e) / cs);
+      for (let a = i - nb; a <= i + nb; a++) for (let b = j - nb; b <= j + nb; b++) for (const k of this.bridgesFrom(a, b)) { const bb = this.edges[k].box; if (bb[2] >= x0 && bb[0] <= x1 && bb[3] >= y0 && bb[1] <= y1) C.push(k); }
+    }
+    this.cells.set(key, C);
+    return C;
+  }
+  // bridges from the dead ends lying in cell (a, b) (each end belongs to the one cell it lies in), made once
+  bridgesFrom(a, b) {
+    const key = (a + 524288) * 1048576 + (b + 524288);
+    let L = this.bfrom.get(key);
+    if (L) return L;
+    L = [];
+    this.bfrom.set(key, L);
+    const cs = this.cs, eps = this.eps, r = this.gt + eps;
+    for (const k of this.rawCell(a, b)) {
+      const e = this.edges[k];
+      if (e.bridge || fullCircle(e)) continue;
+      for (const X of [e.pa, e.pb]) {
+        if (Math.floor(X[0] / cs) !== a || Math.floor(X[1] / cs) !== b) continue;
+        const st = ++this.st, cands = [];
+        for (let jj = Math.floor((X[1] - r) / cs); jj <= Math.floor((X[1] + r) / cs); jj++) for (let ii = Math.floor((X[0] - r) / cs); ii <= Math.floor((X[0] + r) / cs); ii++) {
+          for (const k2 of this.rawCell(ii, jj)) { if (this.mark[k2] === st) continue; this.mark[k2] = st; const f = this.edges[k2]; if (nearBox(f.box, X, r)) cands.push(f); }
+        }
+        const br = bridgeAt(X, e, cands, eps, this.gt);
+        if (br) {
+          br.idx = this.edges.length; br.bid = br.idx; this.edges.push(br); L.push(br.idx);
+          if (this.mark.length < this.edges.length) { const m = new Int32Array(this.edges.length * 2); m.set(this.mark); this.mark = m; }
+        }
+      }
+    }
+    return L;
+  }
+  rawCell(i, j) {
+    const key = (i + 524288) * 1048576 + (j + 524288);
+    let C = this.raw.get(key);
     if (C) return C;
     C = [];
     const cs = this.cs, e = this.eps, v = this.v, q = this.q, ix = this.ix;
@@ -486,7 +642,7 @@ class Walk {
       if (ix.oView[id] !== this.vi) continue;
       for (const k of this.objEdges(id)) { const b = this.edges[k].box; if (b[2] >= x0 && b[0] <= x1 && b[3] >= y0 && b[1] <= y1) C.push(k); }
     }
-    this.cells.set(key, C);
+    this.raw.set(key, C);
     return C;
   }
   // cells crossed by the segment a -> b in order, with the segment parameter where each is left: f(i, j, tExit) -> true to stop
@@ -590,17 +746,24 @@ class Walk {
     });
     if (!back) back = this.branch(ei, u, -d);
     // anticlockwise order; the same direction: the one turning left comes after
-    const cmp = (a, b) => (Math.abs(a.ang - b.ang) <= 1e-12 ? a.kap - b.kap : a.ang - b.ang);
+    const cmp = (a, b) => (pang(a.ang, a.kap, eps) - pang(b.ang, b.kap, eps)) || (a.kap - b.kap);
     // two branches that stay within the tolerance of each other (the same line drawn twice, a hair apart) are one
     const same = (a, b) => { const r = Math.max(Math.min(a.rem, b.rem), eps); let da = Math.abs(a.ang - b.ang); if (da > Math.PI) da = 2 * Math.PI - da; return da * r <= 2 * eps && Math.abs(a.kap - b.kap) * r * r <= 4 * eps; };
+    if (!list.includes(back)) list.push(back);
     list.sort(cmp);
-    const uniq = [];
-    for (const b of list) { const last = uniq[uniq.length - 1]; if (last && same(last, b)) { if (b === back) uniq[uniq.length - 1] = back; continue; } uniq.push(b); }
-    if (uniq.length > 1 && same(uniq[0], uniq[uniq.length - 1])) { const f = uniq.shift(); if (f === back) uniq[uniq.length - 1] = back; } // around the -pi / pi seam
-    let ib = uniq.indexOf(back);
-    if (ib < 0) { uniq.push(back); uniq.sort(cmp); ib = uniq.indexOf(back); }
-    if (uniq.length === 1) return { b: back, dead: true };
-    return { b: uniq[(ib - 1 + uniq.length) % uniq.length], dead: false };
+    // Branches that stay within the tolerance of each other (the same line drawn twice, a hair apart) are one way out.
+    // Groups of them are made from the order alone (never from the way the walk came in), and each group leaves by its
+    // longest member, so every visit of a point turns the same way (the walk is then sure to come back to its start).
+    const n = list.length;
+    let s0 = -1;
+    for (let i = 0; i < n; i++) if (!same(list[(i - 1 + n) % n], list[i])) { s0 = i; break; }
+    if (s0 < 0 || n === 1) return { b: back, dead: true };
+    const groups = [];
+    for (let k = 0; k < n; k++) { const i = (s0 + k) % n; if (k === 0 || !same(list[(i - 1 + n) % n], list[i])) groups.push([]); groups[groups.length - 1].push(list[i]); }
+    if (groups.length === 1) return { b: back, dead: true };
+    const rep = (g) => g.reduce((a, b) => (b.rem > a.rem || (b.rem === a.rem && (b.k < a.k || (b.k === a.k && b.d < a.d))) ? b : a));
+    const ib = groups.findIndex(g => g.includes(back));
+    return { b: rep(groups[(ib - 1 + groups.length) % groups.length]), dead: false };
   }
   // Walk the face on the left of edge ei leaving u in direction d. Returns { pieces, closed, area, edges, dead, box }.
   walk(ei, u, d, maxSteps) {
@@ -729,6 +892,10 @@ function* walkView(ix, vi, q, fb, eps, opts, info) {
   return walks ? { W, open: true, dead: deadAll } : { none: true };
 }
 
+// Points closer than this are one point (rounding of the coordinates): 1e-9 of the distance of the point from the
+// drawing's origin, the same on the Model sheet and through any view of a layout (they are only turned and moved).
+const jointTol = (q) => Math.max(Math.hypot(q[0], q[1]), 1) * 1e-9;
+
 // ---------- one view ----------
 function* traceViewBox(ix, vi, xmm, ymm, opts) {
   const v = ix.views[vi], S = ix.S;
@@ -746,8 +913,7 @@ function* traceViewBox(ix, vi, xmm, ymm, opts) {
     if (!(cap[2] > cap[0] && cap[3] > cap[1])) return { v, vi, q, none: true };
   }
   let h = (opts.startMM || Math.max(6, Math.min(S.W, S.H) / 40)) / v.s;
-  const mag = Math.max(Math.abs(q[0]), Math.abs(q[1]), Math.abs(fb[0]), Math.abs(fb[1]), Math.abs(fb[2]), Math.abs(fb[3]));
-  const eps = Math.max(mag, fb[2] - fb[0], fb[3] - fb[1]) * 1e-9;
+  const eps = jointTol(q), gt = gapTolOf(ix, v, q, opts);
   const t0 = now(), budget = opts.budgetMs || 4000;
   for (let round = 0; ; round++) {
     const box = [Math.max(cap[0], q[0] - h), Math.max(cap[1], q[1] - h), Math.min(cap[2], q[0] + h), Math.min(cap[3], q[1] + h)];
@@ -759,7 +925,7 @@ function* traceViewBox(ix, vi, xmm, ymm, opts) {
     const tb = [box[0] - q[0], box[1] - q[1], box[2] - q[0], box[3] - q[1]];
     if (edges.length > LIMIT_PIECES) return { v, vi, q, gap: true, tooBig: true };
     const ta = prof ? now() : 0;
-    const A = yield* arrange(edges, eps, info);
+    const A = yield* arrange(edges, eps, info, gt);
     if (prof) prof.push(['arrange', now() - ta, A.pieces.length, info.tests]);
     yield;
     const tt = prof ? now() : 0;
@@ -773,14 +939,14 @@ function* traceViewBox(ix, vi, xmm, ymm, opts) {
     for (const c of cand) if (pointInPoly(polyOf(T, c, ptol), 0, 0)) { Fo = c; break; }
     // inside the search box with room to spare: nothing outside it can change this face (the view's own edge is a
     // hard limit: nothing is seen beyond it)
-    const m8 = eps * 8;
+    const m8 = eps * 8 + gt; // a gap bridged to a line outside the box could change the face
     const hardAt = [box[0] <= fb[0], box[1] <= fb[1], box[2] >= fb[2], box[3] >= fb[3]];
     const fits = (b) => (b[0] > tb[0] + m8 || hardAt[0]) && (b[1] > tb[1] + m8 || hardAt[1]) && (b[2] < tb[2] - m8 || hardAt[2]) && (b[3] < tb[3] - m8 || hardAt[3]);
-    if (Fo && fits(Fo.box)) return { v, vi, q, T, Fo, info, eps, ptol, rounds: round + 1, pieces: T.pieces.length };
+    if (Fo && fits(Fo.box)) return { v, vi, q, T, Fo, info, eps, gt, ptol, rounds: round + 1, pieces: T.pieces.length };
     if (whole || now() - t0 > budget) {
       if (opts.capSheet) return { v, vi, q, none: true };
       if (Fo) return { v, vi, q, gap: true, tooBig: true };
-      return { v, vi, q, T, Fo: null, info, eps, ptol, gap: true, rounds: round + 1, outOfTime: !whole };
+      return { v, vi, q, T, Fo: null, info, eps, gt, ptol, gap: true, rounds: round + 1, outOfTime: !whole };
     }
     h = Fo ? Math.max(h * 2, 1.3 * Math.max(-Fo.box[0], -Fo.box[1], Fo.box[2], Fo.box[3])) : h * 2;
   }
@@ -794,8 +960,7 @@ function* traceView(ix, vi, xmm, ymm, opts) {
   const q = sheetToView(v, xmm, ymm);
   const R0 = v.rect, c0 = sheetToView(v, R0[0], R0[1]), c1 = sheetToView(v, R0[2], R0[3]);
   let fb = [Math.min(c0[0], c1[0]), Math.min(c0[1], c1[1]), Math.max(c0[0], c1[0]), Math.max(c0[1], c1[1])];
-  const mag = Math.max(Math.abs(q[0]), Math.abs(q[1]), Math.abs(fb[0]), Math.abs(fb[1]), Math.abs(fb[2]), Math.abs(fb[3]));
-  const eps = Math.max(mag, fb[2] - fb[0], fb[3] - fb[1]) * 1e-9;
+  const eps = jointTol(q), gt = gapTolOf(ix, v, q, opts);
   let cap = null;
   if (opts.capSheet) {
     const c = opts.capSheet, a = sheetToView(v, c[0], c[1]), b = sheetToView(v, c[2], c[3]);
@@ -804,7 +969,8 @@ function* traceView(ix, vi, xmm, ymm, opts) {
   }
   const info = { splines: 0, clipped: false, numeric: false };
   const prof = opts.profile, tp = prof ? now() : 0;
-  const R = yield* walkView(ix, vi, q, fb, eps, { ...opts, capT: cap }, info);
+  const u = ix.doc && ix.doc.units, cellMax = v.space === 'model' && u && u.toMeters ? 0.2 / u.toMeters : Infinity;
+  const R = yield* walkView(ix, vi, q, fb, eps, { ...opts, capT: cap, gt, cellMax }, info);
   if (prof) prof.push(['walk', now() - tp, R.W ? R.W.steps : 0, R.W ? R.W.edges.length : 0]);
   if (R.broken) { if (prof) prof.push(['walk lost its way: search box used']); return yield* traceViewBox(ix, vi, xmm, ymm, opts); }
   if (R.none || (cap && R.open)) return { v, vi, q, none: true };
@@ -823,23 +989,27 @@ function* traceView(ix, vi, xmm, ymm, opts) {
     for (let i = Math.floor(gb[0] / cs); i <= Math.floor(gb[2] / cs); i++) for (const k of W.cell(i, j)) set.add(k);
     if ((j & 7) === 0) yield;
   }
-  const edges = [...set].map(k => ({ ...W.edges[k] }));
+  const edges = [...set].filter(k => !W.edges[k].bridge).map(k => ({ ...W.edges[k] }));
   if (prof) prof.push(['box of the outline', now() - ti, edges.length]);
   const ta = prof ? now() : 0;
-  const A = yield* arrange(edges, eps, info);
+  const A = yield* arrange(edges, eps, info, gt);
   const T = topology(A);
-  if (prof) prof.push(['arrange', now() - ta, A.pieces.length, info.tests]);
+  if (prof) prof.push(['arrange', now() - ta, A.pieces.length, info.tests, info.bridges]);
   const cand = T.cycles.filter(c => c.area > eps * c.perimeter * 4 && boxHas(c.box, 0, 0)).sort((a, b) => a.area - b.area);
   let Fo = null;
   for (const c of cand) if (pointInPoly(polyOf(T, c, ptol), 0, 0)) { Fo = c; break; }
-  const m8 = eps * 8;
-  // the cells cover gb completely, so lines outside them lie wholly outside gb
+  const m8 = eps * 8 + gt;
+  // the cells cover gb completely, so lines outside them lie wholly outside gb (and a bridge to them could reach
+  // no further than the gap tolerance into it)
   const inside = Fo && Fo.box[0] > gb[0] + m8 && Fo.box[1] > gb[1] + m8 && Fo.box[2] < gb[2] - m8 && Fo.box[3] < gb[3] - m8;
-  if (!inside || Math.abs(Fo.area - w.area) > 1e-6 * Math.abs(w.area)) {
-    if (prof) prof.push(['walk and exact face differ: search box used', Fo ? Fo.area : null, w.area]);
+  // A face lying clearly inside the box of every line reaching into it is final: no line outside can split or change
+  // it (the walk only told where to look; if it went round a larger region, the box was just larger).
+  if (!inside) {
+    if (prof) prof.push(['exact face not inside the box of the walk: search box used', Fo ? Fo.area : null, w.area]);
     return yield* traceViewBox(ix, vi, xmm, ymm, opts);
   }
-  return { v, vi, q, T, Fo, info, eps, ptol, rounds: 1, pieces: T.pieces.length, steps: W.steps };
+  if (prof && Math.abs(Fo.area - w.area) > 1e-6 * Math.abs(w.area)) prof.push(['walk went round a different region', Fo.area, w.area]);
+  return { v, vi, q, T, Fo, info, eps, gt, ptol, rounds: 1, pieces: T.pieces.length, steps: W.steps };
 }
 
 // Signed area and outline length of a cycle with spline sides taken along the spline itself (between the points where
@@ -911,6 +1081,13 @@ function islandsOf(T, Fo, ptol, style, eps) {
   return out;
 }
 
+// Plain words for closed gaps: how many, the largest, the tolerance, and the most the area can move because of them.
+const fmtLen = (x) => { if (!(x > 0)) return '0'; const d = Math.max(0, Math.min(8, 1 - Math.floor(Math.log10(x)))); return x.toFixed(d).replace(/0+$/, '').replace(/\.$/, ''); };
+function gapNote(n, gmax, garea, tol, units) {
+  const u = units || 'drawing units';
+  return (n === 1 ? '1 tiny gap between line ends was' : n + ' tiny gaps between line ends were') + ' closed' + (n > 1 ? ' (the largest ' : ' (') + fmtLen(gmax) + ' ' + u
+    + '): gaps up to ' + fmtLen(tol) + ' ' + u + ' are treated as closed, like the gap tolerance in AutoCAD. This changes the area by at most ' + fmtLen(garea) + ' square ' + u + '.';
+}
 // Result in the shape of QueryIndex.areaAt, plus method:'boundary', loops (sheet mm), islands, what bounded it.
 function resultOf(ix, R, style) {
   const { v, q, T, Fo, info } = R;
@@ -922,10 +1099,11 @@ function resultOf(ix, R, style) {
   for (const I of isl) { const F = splineFix(T, I.c), a = -F.area; area += (I.depth % 2 ? 1 : -1) * a; islandArea += I.depth % 2 ? -a : a; per += F.perimeter; }
   const used = [Fo, ...isl.map(I => I.c)];
   let approx = false, numeric = false, arcs = 0;
-  const objs = new Set();
+  const objs = new Set(), gaps = new Map();
   for (const c of used) for (const e of c.list) {
     if (T.cyc[e ^ 1] === c.id) continue; // a line hanging into the face: not part of its outline
     const p = T.pieces[e >> 1];
+    if (p.bridge) { gaps.set(p.bid, p.gap); continue; } // a tiny gap closed (not an object)
     if (p.approx) approx = true;
     if (p.numeric) numeric = true;
     if (p.k === 'A') arcs++;
@@ -953,12 +1131,16 @@ function resultOf(ix, R, style) {
   const short = (n) => String(n).split('$0$').pop();
   const ln = [...layers.keys()].sort((a, b) => layers.get(b) - layers.get(a)).map(short).filter((x, i, A) => A.indexOf(x) === i);
   if (ln.length) notes.push('The outline follows lines on the layer' + (ln.length > 1 ? 's ' : ' ') + (ln.length > 4 ? ln.slice(0, 4).join(', ') + ' and ' + (ln.length - 4) + ' more' : ln.length > 1 ? ln.slice(0, -1).join(', ') + ' and ' + ln[ln.length - 1] : ln[0]) + '.');
+  let gapMax = 0, gapArea = 0;
+  for (const g of gaps.values()) { gapMax = Math.max(gapMax, g); gapArea += Math.PI * g * g; }
+  if (gaps.size) notes.push(gapNote(gaps.size, gapMax, gapArea, R.gt, units));
   if (approx) notes.push('Some sides are curves stored as splines: their area is added along the curve, and where they meet other lines is found within ' + SPLINE_TOL_MM + ' mm on the sheet, so the value is very close but not exact.');
   if (!plan) notes.push('Measured as seen in this view, which does not look straight down on the drawing.');
   return {
     id: null, method: 'boundary', area: Math.abs(area), perimeter: per, units, exact, err: 0,
     note: notes.join(' ') || null, type: 'BOUNDARY', space: v.space, viewportId: v.id,
     loops, outerArea: FoA.area, outerPerimeter: FoA.perimeter, islands: isl.length, islandArea, islandStyle: style,
+    gapsClosed: gaps.size, gapMax, gapTol: R.gt || 0, gapAreaMax: gapArea,
     bounding: { objects: objs.size, layers: [...layers].sort((a, b) => b[1] - a[1]).map(([name, n]) => ({ name, n })), types, blocks: [...blocks].map(([name, n]) => ({ name, n })), arcs, doorArcs },
     key: 'b' + v.id + ':' + Fo.area.toPrecision(15) + ':' + Fo.box.map(x => (x + 0).toPrecision(10)).join(','),
     stats: { pieces: R.pieces, rounds: R.rounds, splines: info.splines, walkSteps: R.steps != null ? R.steps : null },
