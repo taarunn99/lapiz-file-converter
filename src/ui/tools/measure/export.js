@@ -3,11 +3,21 @@
 import { zipSync, strToU8 } from 'fflate';
 import { totals, withWaste } from './calc.js';
 
-export const COLUMNS = ['No.', 'Name', 'Category', 'Quantity', 'Unit', 'Waste %', 'Quantity with waste',
+export const COLUMNS = ['No.', 'Name', 'Category', 'Quantity', 'Unit', 'Height, m', 'Waste %', 'Quantity with waste',
   'Sheet', 'Viewport scale', 'Accuracy', 'Measured in drawing units', 'Drawing units', 'Notes'];
 
+// Height of an upstand, skirting or wall row in metres ('' for other rows). Rows saved before the Height column
+// carry it only in their note ("height 150 mm").
+export function heightOf(r) {
+  if (Number.isFinite(r.heightM) && r.heightM > 0) return r.heightM;
+  if (r.kind === 'upstand' || r.kind === 'upstand-area' || r.kind === 'wall') {
+    const m = /height ([\d,]*\.?\d+) mm/i.exec(r.note || '');
+    if (m) { const v = parseFloat(m[1].replace(/,/g, '')); if (v > 0) return v / 1000; }
+  }
+  return '';
+}
 function rowValues(r, i) {
-  return [i + 1, r.name || '', r.category || '', r.qty, r.unit, Number(r.wastePct) || 0, withWaste(r.qty, r.wastePct),
+  return [i + 1, r.name || '', r.category || '', r.qty, r.unit, heightOf(r), Number(r.wastePct) || 0, withWaste(r.qty, r.wastePct),
     r.sheetName || '', r.scaleText || '', r.exact ? 'Exact' : 'Approximate',
     Number.isFinite(r.value) ? r.value : '', r.valueUnits || '', r.note || ''];
 }
@@ -45,6 +55,9 @@ const ref = (c, r) => colName(c) + r;
 
 // style ids (cellXfs order below)
 const S = { text: 0, head: 1, q2: 2, q0: 3, pct: 4, gen: 5, q2b: 6, textb: 7, title: 8, date: 9, q3: 10 };
+// Takeoff sheet columns used by formulas (0 based): quantity, unit, waste %, with waste, accuracy
+const COL = { qty: 3, unit: 4, height: 5, waste: 6, ww: 7, acc: 10, last: COLUMNS.length - 1 };
+const L = (c) => colName(c);
 const FMT = { q2: 164, q0: 165, pct: 166, q3: 167 };
 
 function stylesXml(catColors) {
@@ -124,14 +137,14 @@ export function toXLSX(rows, categories, meta = {}) {
     const n = i + 2, v = rowValues(r, i), qs = qStyle(r.unit);
     const cs = [
       cell(0, n, v[0], S.q0), cell(1, n, v[1]), cell(2, n, v[2], catStyle(r.category)), cell(3, n, v[3], qs), cell(4, n, v[4]),
-      cell(5, n, v[5], S.pct), cell(6, n, v[6], qs, `D${n}*(1+F${n}/100)`),
-      cell(7, n, v[7]), cell(8, n, v[8]), cell(9, n, v[9]), cell(10, n, v[10], S.gen), cell(11, n, v[11]), cell(12, n, v[12]),
+      cell(5, n, v[5], S.q3), cell(6, n, v[6], S.pct), cell(7, n, v[7], qs, `${L(COL.qty)}${n}*(1+${L(COL.waste)}${n}/100)`),
+      cell(8, n, v[8]), cell(9, n, v[9]), cell(10, n, v[10]), cell(11, n, v[11], S.gen), cell(12, n, v[12]), cell(13, n, v[13]),
     ];
     T.push(`<row r="${n}">${cs.join('')}</row>`);
   });
   const lastT = rows.length + 1;
-  const takeoff = sheetXml(T, { cols: [6, 30, 18, 13, 7, 9, 14, 22, 12, 13, 16, 12, 40], freeze: 2,
-    filter: `A1:M${lastT}`, lastRow: lastT, lastCol: 12 });
+  const takeoff = sheetXml(T, { cols: [6, 30, 18, 13, 7, 10, 9, 14, 22, 12, 13, 16, 12, 40], freeze: 2,
+    filter: `A1:${L(COL.last)}${lastT}`, lastRow: lastT, lastCol: COL.last });
 
   // Summary sheet: totals per category and unit, as formulas over the Takeoff sheet (values cached)
   const t = totals(rows, cats);
@@ -147,13 +160,14 @@ export function toXLSX(rows, categories, meta = {}) {
   const head = n;
   U.push(`<row r="${n}" ht="30" customHeight="1">${['Category', 'Unit', 'Total', 'Total with waste', 'Items', 'Approximate items'].map((h, c) => cell(c, n, h, S.head)).join('')}</row>`); n++;
   for (const x of t) {
-    const crit = `Takeoff!$C$2:$C$${Math.max(2, lastT)},A${n},Takeoff!$E$2:$E$${Math.max(2, lastT)},B${n}`;
+    const R = (c) => `Takeoff!$${L(c)}$2:$${L(c)}$${Math.max(2, lastT)}`;
+    const crit = `${R(2)},A${n},${R(COL.unit)},B${n}`;
     const qs = qStyle(x.unit);
     U.push(`<row r="${n}">${cell(0, n, x.category, catStyle(x.category))}${cell(1, n, x.unit)}` +
-      cell(2, n, x.qty, qs, `SUMIFS(Takeoff!$D$2:$D$${Math.max(2, lastT)},${crit})`) +
-      cell(3, n, x.withWaste, qs, `SUMIFS(Takeoff!$G$2:$G$${Math.max(2, lastT)},${crit})`) +
+      cell(2, n, x.qty, qs, `SUMIFS(${R(COL.qty)},${crit})`) +
+      cell(3, n, x.withWaste, qs, `SUMIFS(${R(COL.ww)},${crit})`) +
       cell(4, n, x.rows, S.q0, `COUNTIFS(${crit})`) +
-      cell(5, n, x.approx, S.q0, `COUNTIFS(${crit},Takeoff!$J$2:$J$${Math.max(2, lastT)},"Approximate")`) + '</row>');
+      cell(5, n, x.approx, S.q0, `COUNTIFS(${crit},${R(COL.acc)},"Approximate")`) + '</row>');
     n++;
   }
   const summary = sheetXml(U, { cols: [22, 34, 14, 17, 8, 12], freeze: 0, filter: null, lastRow: n - 1, lastCol: 5 });
@@ -177,7 +191,7 @@ export function toXLSX(rows, categories, meta = {}) {
     'docProps/app.xml': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Properties xmlns="http://schemas.openxmlformats.org/officeDocument/2006/extended-properties"><Application>Lapiz File Converter</Application></Properties>',
     'xl/workbook.xml': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">' +
       '<bookViews><workbookView activeTab="0"/></bookViews><sheets><sheet name="Summary" sheetId="1" r:id="rId1"/><sheet name="Takeoff" sheetId="2" r:id="rId2"/></sheets>' +
-      `<definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="1" hidden="1">Takeoff!$A$1:$M$${lastT}</definedName></definedNames>` +
+      `<definedNames><definedName name="_xlnm._FilterDatabase" localSheetId="1" hidden="1">Takeoff!$A$1:$${L(COL.last)}$${lastT}</definedName></definedNames>` +
       '<calcPr calcId="191029" fullCalcOnLoad="1"/></workbook>',
     'xl/_rels/workbook.xml.rels': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' +
       '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>' +

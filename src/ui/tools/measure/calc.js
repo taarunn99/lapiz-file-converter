@@ -289,3 +289,51 @@ export function chainPolys(polys) {
   }
   return out;
 }
+
+// ---------- closed rings (sheet mm) ----------
+// True when a polyline ends where it starts.
+export function isRing(pl) {
+  if (!pl || pl.length < 3) return false;
+  const a = pl[0], b = pl[pl.length - 1];
+  let size = 0;
+  for (const q of pl) size = Math.max(size, Math.abs(q[0]), Math.abs(q[1]));
+  const tol = Math.max(1e-9, size * 1e-7);
+  return Math.abs(a[0] - b[0]) <= tol && Math.abs(a[1] - b[1]) <= tol;
+}
+function inRing(R, x, y) {
+  let ins = false;
+  for (let i = 0, j = R.length - 1; i < R.length; j = i++) {
+    const a = R[i], b = R[j];
+    if ((a[1] > y) !== (b[1] > y) && x < (b[0] - a[0]) * (y - a[1]) / (b[1] - a[1]) + a[0]) ins = !ins;
+  }
+  return ins;
+}
+function distToRing(R, x, y) {
+  let d = Infinity;
+  for (let i = 0, j = R.length - 1; i < R.length; j = i++) {
+    const a = R[j], b = R[i], dx = b[0] - a[0], dy = b[1] - a[1], l2 = dx * dx + dy * dy;
+    const t = l2 ? Math.max(0, Math.min(1, ((x - a[0]) * dx + (y - a[1]) * dy) / l2)) : 0;
+    d = Math.min(d, Math.hypot(a[0] + dx * t - x, a[1] + dy * t - y));
+  }
+  return d;
+}
+// Where an outline lies against an area made of closed rings (even-odd: a hole counts as outside), tested at its
+// corners and the middles of its sides. 'inside': every tested point inside or within tol of an edge; 'outside': no
+// tested point inside; 'partly': some in, some out.
+export function ringsContain(rings, outline, tol = 0) {
+  const pts = [];
+  const n = outline.length;
+  for (let i = 0; i < n; i++) {
+    const a = outline[i], b = outline[(i + 1) % n];
+    pts.push(a);
+    if (n > 1) pts.push([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]);
+  }
+  let inn = 0, out = 0, edge = 0;
+  for (const p of pts) {
+    let ins = false, d = Infinity;
+    for (const R of rings) { if (inRing(R, p[0], p[1])) ins = !ins; d = Math.min(d, distToRing(R, p[0], p[1])); }
+    if (d <= tol) edge++; else if (ins) inn++; else out++;
+  }
+  if (!out) return 'inside';
+  return inn ? 'partly' : 'outside';
+}

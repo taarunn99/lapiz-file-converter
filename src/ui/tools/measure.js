@@ -7,6 +7,7 @@ import * as C from './measure/calc.js';
 import { Takeoff } from './measure/takeoff.js';
 import { toXLSX, toCSV, toTSV } from './measure/export.js';
 import * as O from './measure/overlay.js';
+import * as SN from './measure/snap.js';
 
 const MODES = [
   { id: 'length', label: 'Length', icon: '<path d="M4.5 19.5 19.5 4.5"/><path d="m2.75 16.75 4.5 4.5M16.75 2.75l4.5 4.5"/><path d="m9 12 2.2 2.2M12 9l2.2 2.2"/>' },
@@ -36,6 +37,10 @@ const SNAP_COUNT = ['insertion', 'center', 'node', 'endpoint'];
 const DOUBLE_MS = 330, DOUBLE_PX = 26;
 // Phones: a finger that moves before it has held still this long moves the drawing; held still, it shows the magnifier.
 const HOLD_MS = 250, DRAG_PX = 10;
+// A snap is sure when every other snap point is at least this much farther from the tap (screen px): a finger is
+// about this unsure; a mouse, or a finger that held the magnifier and saw the point, much less.
+const MARGIN_TOUCH = 12, MARGIN_MOUSE = 2, MARGIN_HELD = 4;
+const TAUGHT_KEY = 'lapiz.measure.magnifier.v1', TEACH_MS = 3200;
 
 // ---------- per drawing state ----------
 const states = new WeakMap();
@@ -104,17 +109,28 @@ function unitsOf(s, space) { return C.unitsFor(space, s.ctx.doc && s.ctx.doc.uni
 const luprec = (s) => C.luprecOf(s.ctx.doc);
 
 // A point under the finger or mouse: snapped to the drawing when something is close, otherwise free.
-async function pointAt(s, xmm, ymm, pointerType, modes = SNAP_ALL) {
+// The snap point nearest the finger is taken (as AutoCAD's aperture does: never a farther one when a nearer snap
+// point is there). When another snap point is about as near (a finger cannot tell them apart), the point keeps
+// them as choices and is marked unsure until the user picks one.
+// opts: { margin (screen px, see MARGIN_*), choices: false (counting: no choices) }
+async function pointAt(s, xmm, ymm, pointerType, modes = SNAP_ALL, opts = {}) {
   const ctx = s.ctx;
   const ix = await getIx(s);
+  const pxmm = Math.max(1e-9, ctx.viewer.pxPerMM());
   const tolPx = pointerType === 'mouse' ? 12 : 26;
-  const tol = tolPx / Math.max(1e-9, ctx.viewer.pxPerMM());
+  const tol = tolPx / pxmm;
   const last = s.pts.length ? s.pts[s.pts.length - 1] : null;
-  let sn = null;
-  if (ix && ix.snap) { try { sn = await ix.snap(xmm, ymm, tol, { modes, from: last ? last.raw : null }); } catch (e) { console.warn(e); sn = null; } }
+  let res = null;
+  if (ix && ix.snap) { try { res = await SN.snapAround(ix, xmm, ymm, tol, { modes, from: last ? last.raw : null, unitM: unitM(s) }); } catch (e) { console.warn(e); res = null; } }
+  const sn = res && res.pick;
   if (sn && sn.world) {
-    return { xmm: sn.xmm, ymm: sn.ymm, kind: sn.kind || 'nearest', world: sn.world, space: sn.space || 'model',
-      viewportId: sn.viewportId == null ? null : sn.viewportId, raw: sn, exact: !!sn.kind && sn.kind !== 'nearest' };
+    const p = snapPoint(sn);
+    if (opts.choices !== false) {
+      const margin = (opts.margin != null ? opts.margin : pointerType === 'mouse' ? MARGIN_MOUSE : MARGIN_TOUCH) / pxmm;
+      const { choices, more } = SN.choicesOf(res, margin);
+      if (choices) { p.choices = choices.map(snapPoint); p.unsure = true; p.more = more; }
+    }
+    return p;
   }
   let w = null;
   try { w = ix && ix.freePoint ? ix.freePoint(xmm, ymm) : ctx.engine.sheetToWorld ? await ctx.engine.sheetToWorld(ctx.doc, ctx.sheetIdx, xmm, ymm) : null; } catch (e) { w = null; }
@@ -122,8 +138,36 @@ async function pointAt(s, xmm, ymm, pointerType, modes = SNAP_ALL) {
   return { xmm, ymm, kind: null, world: { x: w.x, y: w.y, z: w.z || 0 }, space: w.space || 'model',
     viewportId: w.viewportId == null ? null : w.viewportId, raw: w, exact: false };
 }
+function snapPoint(sn) {
+  return { xmm: sn.xmm, ymm: sn.ymm, kind: sn.kind || 'nearest', world: sn.world, space: sn.space || 'model',
+    viewportId: sn.viewportId == null ? null : sn.viewportId, raw: sn, exact: !!sn.kind && sn.kind !== 'nearest', id: sn.id, d: sn.d };
+}
+// metres per drawing unit (model space), for telling two snap points apart
+function unitM(s) { const u = unitsOf(s, 'model'); return u && u.toMeters ? u.toMeters : null; }
+// What a point snapped to, in plain words: { short, name, layer } (cached per object).
+function snapWords(s, p) {
+  if (!p) return null;
+  if (!p.kind) return { short: 'Free point', name: 'Free point, not snapped', layer: '' };
+  const ix = s.ixReady.get(s.ctx.sheetIdx);
+  const info = ix && p.id != null ? infoOf(s, ix, p.id) : null;
+  return SN.describe(p, info);
+}
+// Outline of a snapped object in sheet mm (cached), for showing which object a point is on.
+function objOutline(s, id) {
+  if (id == null) return null;
+  const k = s.ctx.sheetIdx + ':' + id;
+  if (!s.outlines) s.outlines = new Map();
+  if (!s.outlines.has(k)) {
+    const ix = s.ixReady.get(s.ctx.sheetIdx);
+    let polys = null;
+    try { polys = ix && ix.outline ? capPolys(ix.outline(id) || [], 3000) : null; } catch (e) { polys = null; }
+    if (s.outlines.size > 200) s.outlines.clear();
+    s.outlines.set(k, polys);
+  }
+  return s.outlines.get(k);
+}
 const withMids = (pts) => pts.flatMap(p => (p.midP ? [p, p.midP] : [p]));
-const allExact = (pts) => withMids(pts).every(p => p.exact);
+const allExact = (pts) => withMids(pts).every(p => p.exact && !p.unsure);
 const sameView = (a, b) => a.space === b.space && (a.viewportId == null ? null : a.viewportId) === (b.viewportId == null ? null : b.viewportId);
 
 async function distance(s, a, b) {
@@ -174,7 +218,7 @@ function hint(s) {
     if (s.areaMethod === 'inside') h = cut ? v + ' inside the opening to take it away' : v + ' inside a closed outline or hatch';
     else if (s.arcMid) h = 'Now ' + v.toLowerCase() + ' where the curve ends';
     else if (s.curveNext && n) h = v + ' any point on the curve';
-    else h = n === 0 ? v + (cut ? ' the first corner of the opening' : ' the first corner') : n < 3 ? v + ' the next corner' : v + ' the next corner, or Done to close the shape';
+    else h = n === 0 ? v + (cut ? ' the first corner of the opening' : ' the first corner') : n < 3 ? v + ' the next corner' : v + ' the next corner, or press Close shape to finish';
   } else if (s.mode === 'angle') h = s.picks.length === 1 ? v + ' the second line' : v + ' the first line';
   else if (s.mode === 'radius') h = v + ' an arc or a circle';
   else if (s.mode === 'count') h = s.countKind === 'like' ? v + ' one symbol, for example a drain, to count all the same ones' : v + ' each item to count it';
@@ -192,6 +236,7 @@ function needsUnits(s) {
 function resetCurrent(s, keepParts = false) {
   s.pts = []; s.arcMid = null; s.hover = null; s.hoverArea = null; s.picks = []; s.pick = null;
   s.markers = []; s.like = null; s.saving = null; s.finished = false; s.kept = false;
+  s.choice = null; s.cutWarning = null;
   if (!keepParts) s.parts = [];
   s.seq++;
   s.result = null;
@@ -227,6 +272,8 @@ async function recompute(s, live = false) {
 }
 
 function accuracyText(pts, engineExact, what) {
+  const unsure = pts.filter(p => p.unsure);
+  if (unsure.length) return { exact: false, check: true, text: 'Check ' + (unsure.length === 1 ? (pts.length === 2 ? (unsure[0] === pts[0] ? 'the start' : 'the end') : 'one point') : unsure.length + ' points') + ': another snap point is about as close to where you ' + (coarse() ? 'tapped' : 'clicked') + '. Pick the right one below, or zoom in and ' + verb().toLowerCase() + ' again.' };
   const free = pts.filter(p => !p.exact);
   if (engineExact && !free.length) return { exact: true, text: (what || 'Every point') + ' snapped to the drawing.' };
   if (!engineExact && !free.length) return { exact: false, text: 'The engine could only work this out approximately.' };
@@ -259,6 +306,55 @@ function paperWhy(pts) {
     : 'Not a real size: this was measured on the sheet of paper, outside the views of the drawing.';
 }
 
+// How a line between two points runs, as seen on the sheet: across, up or down, and its slope from flat.
+// A view of the drawing can be turned on the sheet; AutoCAD's own values (DIST: delta X, delta Y, angle in the XY
+// plane) follow the drawing's axes, so they are listed too, labelled as AutoCAD's.
+// g: engine.measureDistance result. Returns { lines, note }.
+function seenOnSheet(s, a, b, g) {
+  const dsx = b.xmm - a.xmm, dsy = b.ymm - a.ymm, L = Math.hypot(dsx, dsy);
+  if (!Number.isFinite(L)) return null;
+  // drawing units per sheet mm in this view (paper: 1 mm per mm)
+  let upm = onPaper(g.space) ? (g.space === 'paper' && a.raw && a.raw.paperUnitMM ? 1 / a.raw.paperUnitMM : 1) : a.raw && Number.isFinite(a.raw.unitsPerMM) ? a.raw.unitsPerMM : NaN;
+  if (!Number.isFinite(upm) && !onPaper(g.space)) { const vp = viewportOf(s, a.viewportId); if (vp && Number.isFinite(vp.unitsPerMM)) upm = vp.unitsPerMM; }
+  if (!Number.isFinite(upm)) upm = L > 0 ? Math.hypot(g.dx || 0, g.dy || 0) / L : 1;
+  // does sheet y go up on the screen?
+  const V = s.ctx.viewer;
+  let up = 1;
+  try { const p0 = V.sheetToScreen(0, 0), p1 = V.sheetToScreen(0, 1); up = p1.y < p0.y ? 1 : -1; } catch (e) { up = 1; }
+  let ang = Math.atan2(dsy * up, dsx) * 180 / Math.PI;
+  ang = Math.abs(ang); if (ang > 90) ang = 180 - ang; // slope from flat, 0 to 90 degrees, whichever way it was measured
+  return { across: Math.abs(dsx) * upm, up: Math.abs(dsy) * upm, slope: L > 0 ? ang : 0 };
+}
+function directionLines(s, a, b, g, inM) {
+  const lines = [];
+  const dec = Math.max(1, C.auprecOf(s.ctx.doc));
+  const seen = seenOnSheet(s, a, b, g);
+  const hasXY = Number.isFinite(g.dx) && Number.isFinite(g.dy);
+  const dirDeg = Number.isFinite(g.angleDeg) ? g.angleDeg : null;
+  const z = g.dz && Math.abs(g.dz) > 1e-9 ? Math.abs(g.dz) : 0;
+  if (!seen) {
+    if (hasXY) lines.push(['Across (AutoCAD X)', inM(Math.abs(g.dx))], ['Up or down (AutoCAD Y)', inM(Math.abs(g.dy))]);
+    if (z) lines.push(['Height (AutoCAD Z)', inM(z)]);
+    if (dirDeg != null) lines.push(['AutoCAD angle', C.fmtAngle(dirDeg, dec)]);
+    return { lines, note: null };
+  }
+  const tol = 1e-9 * Math.max(1, Math.abs(g.value || 0));
+  const turned = hasXY && (Math.abs(seen.across - Math.abs(g.dx)) > tol || Math.abs(seen.up - Math.abs(g.dy)) > tol);
+  const slope = C.fmt(seen.slope, dec) + '°';
+  if (!turned) {
+    lines.push(['Across (AutoCAD X)', inM(seen.across)], ['Up or down (AutoCAD Y)', inM(seen.up)]);
+    if (z) lines.push(['Height (AutoCAD Z)', inM(z)]);
+    lines.push(['Angle from flat', slope]);
+    if (dirDeg != null && Math.abs(dirDeg - seen.slope) > 1e-6) lines.push(['AutoCAD angle (direction)', C.fmtAngle(dirDeg, dec)]);
+    return { lines, note: null };
+  }
+  lines.push(['Across, as you see it', inM(seen.across)], ['Up or down, as you see it', inM(seen.up)], ['Angle from flat, as you see it', slope]);
+  lines.push(['AutoCAD X (drawing\'s own across)', inM(Math.abs(g.dx))], ['AutoCAD Y (drawing\'s own up)', inM(Math.abs(g.dy))]);
+  if (z) lines.push(['AutoCAD Z (height)', inM(z)]);
+  if (dirDeg != null) lines.push(['AutoCAD angle (direction)', C.fmtAngle(dirDeg, dec)]);
+  return { lines, note: 'This view of the drawing is turned on the sheet, so AutoCAD\'s X, Y and angle (the drawing\'s own directions) differ from what you see.' };
+}
+
 async function readLength(s, live) {
   let pts = s.pts.slice();
   if (live && s.hover && !s.finished && (s.lengthKind === 'chain' || pts.length === 1)) pts.push(s.hover);
@@ -276,21 +372,22 @@ async function readLength(s, live) {
   const paper = onPaper(space);
   if (lp.mm && u.name !== 'mm') lines.push(['Millimetres', lp.mm]);
   const inM = (v) => (paper ? C.fmt(v, luprec(s)) + ' mm' : u.toMeters ? C.fmt(v * u.toMeters, 2) + ' m' : C.fmt(v, luprec(s)));
+  let turnNote = null;
   if (pts.length === 2) {
-    const g = segs[0];
-    if (Number.isFinite(g.dx)) lines.push(['Across (X)', inM(Math.abs(g.dx))]);
-    if (Number.isFinite(g.dy)) lines.push(['Up or down (Y)', inM(Math.abs(g.dy))]);
-    if (g.dz && Math.abs(g.dz) > 1e-9) lines.push(['Height (Z)', inM(Math.abs(g.dz))]);
-    if (Number.isFinite(g.angleDeg)) lines.push(['Angle from flat', C.fmtAngle(g.angleDeg, Math.max(1, C.auprecOf(s.ctx.doc)))]);
+    const d = directionLines(s, pts[0], pts[1], segs[0], inM);
+    lines.push(...d.lines);
+    turnNote = d.note;
   } else {
     lines.push(['Parts', String(segs.length)]);
     const last = C.lengthParts(segs[segs.length - 1].value, u, luprec(s));
     lines.push(['Last part', paper ? last.drawing : last.m || last.drawing]);
   }
   const acc = warning ? { exact: false, text: 'See the warning below.' } : accuracyText(pts, engineExact, pts.length === 2 ? 'Both ends' : 'Every point');
+  const note = [paper ? paperWhy(pts) : viewNote(s, { ...pts[0], space }) || unitsLine(u), turnNote].filter(Boolean).join(' ') || null;
   return {
     kind: (s.lengthKind === 'chain' ? 'Running total length' : 'Length') + (paper ? ' on the paper' : ''),
-    big: paper ? lp.drawing : lp.m || lp.drawing, sub: paper ? PAPER_SUB : lp.m ? lp.drawing + ' in the drawing' : null, lines, acc, warning, note: paper ? paperWhy(pts) : viewNote(s, { ...pts[0], space }) || unitsLine(u),
+    big: paper ? lp.drawing : lp.m || lp.drawing, sub: paper ? PAPER_SUB : lp.m ? lp.drawing + ' in the drawing' : null, lines, acc, warning, note,
+    ends: pts.length === 2 ? [['Start', pts[0]], ['End', pts[1]]] : [['Last point', pts[pts.length - 1]]],
     qty: paper ? NaN : lp.valueM, unit: 'm', value: total, valueUnits: u.name, exact: acc.exact && !warning,
     baseM: paper ? NaN : lp.valueM, baseWord: 'length', pts, segValues: segs.map(g => g.value), units: u, paper,
     complete: !live && (s.lengthKind === 'one' ? s.pts.length === 2 : !!s.finished),
@@ -315,6 +412,7 @@ async function readArea(s, live) {
   const all = cur ? [...parts, cur] : parts;
   if (!all.length) {
     if (live && s.hoverArea && s.hoverArea.res) return hoverAreaReading(s);
+    if (s.cutWarning) return { kind: 'Area', big: 'Nothing taken away', lines: [], acc: null, notice: s.cutWarning, qty: NaN, unit: 'm2' };
     return null;
   }
   let netM2 = 0, addPerM = 0, known = true, netDraw = 0, sameU = true;
@@ -345,14 +443,15 @@ async function readArea(s, live) {
   if (warning) acc = { exact: false, text: 'See the warning below.' };
   else if (exact && traced.length && all.every(p => p.method === 'inside')) acc = { exact: true, text: 'Area from the lines around the point.' };
   else if (exact) acc = { exact: true, text: all.every(p => p.method === 'inside') ? 'Taken from the outline of the object in the drawing.' : all.some(p => p.method === 'inside') ? 'Taken from outlines in the drawing and snapped corners.' : 'Every corner snapped to the drawing.' };
-  else if (cornerPts.some(p => !p.exact)) acc = accuracyText(cornerPts, true, 'Every corner');
+  else if (cornerPts.some(p => !p.exact || p.unsure)) acc = accuracyText(cornerPts, true, 'Every corner');
   else acc = { exact: false, text: 'The drawing only gives this approximately (for example a curve stored as an approximation).' };
   const curveNote = all.some(p => p.curvesByTool) ? 'Curved sides are added with exact arc formulas.' : null;
   return {
     kind: (all.length > 1 ? 'Area, total' : s.areaSign < 0 && cur ? 'Area to take away' : 'Area') + (paper ? ' on the paper' : ''),
     big, sub, lines, acc, warning, note: paper ? paperWhy(all.flatMap(p => p.pts || [p.ref])) : [viewNote(s, all[0].pts ? all[0].pts[0] : all[0].ref), curveNote, traced.length ? [acc.text === 'Area from the lines around the point.' ? null : 'Area from the lines around the point.', traced[0].note].filter(Boolean).join(' ') : null, known || mixedPaper ? null : unitsLine(u0)].filter(Boolean).join(' ') || null,
     qty: known ? netM2 : NaN, unit: 'm2', value: sameU && !mixedPaper ? netDraw : NaN, valueUnits: u0.name + '2', exact: exact && !warning,
-    baseM: known ? addPerM : NaN, baseWord: 'perimeter', parts: all, paper,
+    baseM: known ? addPerM : NaN, baseWord: 'perimeter', baseValue: sameU && !mixedPaper ? perimDraw : NaN, baseUnits: u0.name, parts: all, paper,
+    ends: s.areaMethod === 'corners' && pts.length ? [['Last corner', pts[pts.length - 1]]] : null, notice: s.cutWarning || null,
     complete: !live && parts.length > 0 && !cur,
   };
 }
@@ -373,8 +472,9 @@ function hoverAreaReading(s) {
 function readAngle(s) {
   if (s.picks.length < 2) {
     if (s.picks.length === 1) {
-      const a = s.picks[0];
-      return { kind: 'First line', big: C.fmtAngle(a.dirDeg, 2), lines: [['Direction from flat', C.fmtAngle(a.dirDeg, 2)]], acc: { exact: a.exact, text: 'Now ' + verb().toLowerCase() + ' the second line.' }, qty: NaN };
+      const a = s.picks[0], seen = lineSlopeSeen(s, a);
+      const lines = seen != null ? [['Slope from flat, as you see it', C.fmt(seen, 2) + '°'], ['AutoCAD angle (direction)', C.fmtAngle(a.dirDeg, 2)]] : [['AutoCAD angle (direction)', C.fmtAngle(a.dirDeg, 2)]];
+      return { kind: 'First line', big: seen != null ? C.fmt(seen, 2) + '° from flat' : C.fmtAngle(a.dirDeg, 2), lines, acc: { exact: a.exact, text: 'Now ' + verb().toLowerCase() + ' the second line.' }, qty: NaN };
     }
     return null;
   }
@@ -395,9 +495,30 @@ function readAngle(s) {
   }
   const dec = Math.max(2, C.auprecOf(s.ctx.doc));
   const warning = !sameView(a, b) ? 'The two lines are in different viewports or spaces.' : null;
-  return { kind: 'Angle between the lines', big: C.fmt(ang, dec) + '°', lines: [['Other side', C.fmt(180 - ang, dec) + '°'], ['First line runs at', C.fmtAngle(a.dirDeg, dec)], ['Second line runs at', C.fmtAngle(b.dirDeg, dec)]],
+  const sa = lineSlopeSeen(s, a), sb = lineSlopeSeen(s, b);
+  const turned = sa != null && sb != null && (Math.abs(sa - slopeOf(a.dirDeg)) > 1e-6 || Math.abs(sb - slopeOf(b.dirDeg)) > 1e-6);
+  const lines = [['Other side', C.fmt(180 - ang, dec) + '°']];
+  if (turned) lines.push(['First line, slope as you see it', C.fmt(sa, dec) + '°'], ['Second line, slope as you see it', C.fmt(sb, dec) + '°']);
+  lines.push(['First line, AutoCAD angle', C.fmtAngle(a.dirDeg, dec)], ['Second line, AutoCAD angle', C.fmtAngle(b.dirDeg, dec)]);
+  if (turned) note = [note, 'This view of the drawing is turned on the sheet, so AutoCAD\'s angles (the drawing\'s own directions) differ from what you see. The angle between the lines is the same either way.'].filter(Boolean).join(' ');
+  return { kind: 'Angle between the lines', big: C.fmt(ang, dec) + '°', lines,
     acc: a.exact && b.exact ? { exact: true, text: 'Taken from the two lines in the drawing.' } : { exact: false, text: 'One of the lines is only known approximately.' },
     warning, note, qty: NaN, complete: true };
+}
+// slope from flat (0 to 90 degrees) of a direction in degrees
+function slopeOf(deg) { let a = Math.abs(((deg % 180) + 180) % 180); if (a > 90) a = 180 - a; return a; }
+// Slope from flat of a picked straight line as it is seen on the sheet (its view may be turned), or null.
+function lineSlopeSeen(s, pick) {
+  const E = s.ctx.engine;
+  if (!E.worldToSheet) return null;
+  const vp = pick.space === 'paper' ? null : pick.viewportId;
+  let p = null, q = null;
+  try { p = E.worldToSheet(s.ctx.doc, s.ctx.sheetIdx, pick.a.x, pick.a.y, pick.a.z || 0, vp); q = E.worldToSheet(s.ctx.doc, s.ctx.sheetIdx, pick.b.x, pick.b.y, pick.b.z || 0, vp); } catch (e) { return null; }
+  if (!p || !q) return null;
+  const V = s.ctx.viewer;
+  let up = 1;
+  try { const p0 = V.sheetToScreen(0, 0), p1 = V.sheetToScreen(0, 1); up = p1.y < p0.y ? 1 : -1; } catch (e) { up = 1; }
+  return slopeOf(Math.atan2((q.ymm - p.ymm) * up, q.xmm - p.xmm) * 180 / Math.PI);
 }
 function readRadius(s) {
   const p = s.pick;
@@ -444,18 +565,23 @@ async function onTap(s, ev) {
   if (s.saving && !s.editing) { s.saving = null; renderSave(s); }
   // the saved measurement stays on screen (to save it again, e.g. a room's m2 and then its edge as an upstand); a new tap starts a new one
   if (s.kept) resetCurrent(s);
+  s.cutWarning = null;
   const ctx = s.ctx;
   if (!ctx.engine.measureDistance && s.mode !== 'count') { ctx.ui.toast('Measuring is not available in this version of the page. Reload it and try again.', true); return; }
   if (s.mode === 'length' || (s.mode === 'area' && s.areaMethod === 'corners')) {
-    const p = await pointAt(s, ev.xmm, ev.ymm, ev.pointerType);
+    const arcPoint = s.mode === 'area' && s.curveNext && s.pts.length && !s.arcMid;
+    // any point on a curve fixes it, so the point on a curved side needs no choosing
+    const p = await pointAt(s, ev.xmm, ev.ymm, ev.pointerType, SNAP_ALL, { margin: ev.held ? MARGIN_HELD : undefined, choices: !arcPoint });
     if (!p) { ctx.ui.toast(verb() + ' on the drawing itself.'); return; }
+    s.choice = null;
+    if (!arcPoint) offerChoice(s, p, ev);
     if (s.mode === 'length') {
       if ((s.lengthKind === 'one' && s.pts.length >= 2) || s.finished) { s.pts = []; s.finished = false; }
       s.pts.push(p);
       s.hover = null;
       await recompute(s, false);
     } else {
-      if (s.curveNext && s.pts.length && !s.arcMid) { s.arcMid = p; hint(s); ctx.viewer.requestOverlay(); return; }
+      if (arcPoint) { s.arcMid = p; hint(s); ctx.viewer.requestOverlay(); return; }
       if (s.arcMid) {
         const prev = s.pts[s.pts.length - 1];
         prev.bulge = C.bulgeFrom3(prev.world, s.arcMid.world, p.world);
@@ -478,7 +604,7 @@ async function onTap(s, ev) {
   } else if (s.mode === 'count') {
     if (s.countKind === 'like') await countLike(s, ev);
     else {
-      const p = await pointAt(s, ev.xmm, ev.ymm, ev.pointerType, SNAP_COUNT);
+      const p = await pointAt(s, ev.xmm, ev.ymm, ev.pointerType, SNAP_COUNT, { choices: false });
       const q = p || { xmm: ev.xmm, ymm: ev.ymm, kind: null };
       s.markers.push({ xmm: q.xmm, ymm: q.ymm, n: s.markers.length + 1, space: p && p.space, viewportId: p && p.viewportId });
       await recompute(s, false);
@@ -487,40 +613,193 @@ async function onTap(s, ev) {
   hint(s);
 }
 
+// ---------- which point did you mean ----------
+// A tap that snapped where other snap points are about as close keeps them as choices: the panel shows them in a
+// magnifier, numbered, and lists them in words; the drawing marks them with small rings (nothing covers the drawing,
+// so the next tap always lands where the finger is); the point is marked to check until one is picked. On phones a
+// magnifier also shows on the drawing for a moment on first use, to show what a tap snapped to.
+function offerChoice(s, p, ev) {
+  if (p.unsure && p.choices && p.choices.length > 1) { s.choice = { p }; return; }
+  if (ev.pointerType && ev.pointerType !== 'mouse' && !ev.held && p.kind && !taught()) { taught(true); s.choice = { p, teach: true, t0: performance.now() }; }
+}
+let taughtMem = false;
+function taught(set) {
+  if (set) { taughtMem = true; try { localStorage.setItem(TAUGHT_KEY, '1'); } catch (e) { /* private browsing */ } return true; }
+  if (taughtMem) return true;
+  try { taughtMem = localStorage.getItem(TAUGHT_KEY) === '1'; } catch (e) { /* private browsing */ }
+  return taughtMem;
+}
+// where a placed point is: the line or outline being drawn, or an area closed already
+function findPoint(s, p) {
+  let k = s.pts.indexOf(p);
+  if (k >= 0) return { list: s.pts, k, part: null };
+  for (const part of s.parts) { if (part.pts && (k = part.pts.indexOf(p)) >= 0) return { list: part.pts, k, part }; }
+  return null;
+}
+// The choice shown in the panel: the one just offered, else the first point still marked to check.
+function choiceFor(s) {
+  const cur = s.choice && s.choice.p && findPoint(s, s.choice.p) ? s.choice : null;
+  if (cur && !cur.done) return cur;
+  for (const p of [...s.pts, ...s.parts.flatMap(x => x.pts || [])]) if (p.unsure && p.choices) return { p, quiet: true };
+  return cur;
+}
+async function choose(s, i) {
+  const ch = choiceFor(s);
+  if (!ch || !ch.p.choices || !ch.p.choices[i]) return;
+  const at = findPoint(s, ch.p);
+  if (!at) return;
+  const { list, k, part } = at, n = list.length, old = ch.p;
+  const np = { ...ch.p.choices[i], choices: ch.p.choices, unsure: false, picked: i };
+  // curved sides that start or end here go through the same middle point, to the new point
+  const nx = k + 1 < n ? list[k + 1] : part ? list[0] : null;
+  if (old.midP && nx) { np.midP = old.midP; np.midSheet = old.midSheet; np.bulge = C.bulgeFrom3(np.world, old.midP.world, nx.world); }
+  const pv = k > 0 ? list[k - 1] : part ? list[n - 1] : null;
+  if (pv && pv.midP) pv.bulge = C.bulgeFrom3(pv.world, pv.midP.world, np.world);
+  list[k] = np;
+  if (part) {
+    const r = await polygon(s, list);
+    if (Number.isFinite(r.area)) {
+      const mixed = list.some(q => !sameView(q, list[0]));
+      Object.assign(part, { area: r.area, perimeter: r.perimeter, exact: r.exact && allExact(list) && !mixed, curvesByTool: r.curvesByTool, warning: r.warning || (mixed ? plainViewWarning(r.space || list[0].space) : null) });
+    }
+  }
+  s.choice = { p: np, done: true };
+  await recompute(s, false);
+  renderAll(s);
+  s.ctx.viewer.requestOverlay();
+}
+// A click or tap on the panel magnifier: the number nearest it picks that point.
+function pickInLoupe(s, x, y) {
+  const B = s.panelBox;
+  if (!B) return;
+  let best = -1, bd = Infinity;
+  for (const m of B.marks) { const e = Math.hypot(x - m.x, y - m.y); if (e < bd) { bd = e; best = m.i; } }
+  if (best >= 0 && bd <= 34) queue(s, () => choose(s, best));
+}
+
 async function tapInside(s, ev) {
   const ctx = s.ctx;
   const ix = await getIx(s);
   if (!ix || !ix.areaAt) { ctx.ui.toast('Tap inside is not available here. Use Tap corners instead.'); return; }
+  if (s.areaSign < 0 && !s.parts.some(p => p.sign > 0)) { s.cutWarning = openingProblem(s, { sign: -1 }); ctx.ui.toast(s.cutWarning, true); await recompute(s, false); return; }
   s.busy = 'Finding the area'; renderActions(s);
   let r = null;
   try { r = await ix.areaAt(ev.xmm, ev.ymm, { sliced: true }); } catch (e) { console.error(e); r = null; }
   s.busy = '';
   if (!r) { ctx.ui.toast('No closed outline or hatch around that point. ' + verb() + ' inside a closed shape, or use Tap corners.'); renderActions(s); return; }
   if (r.area == null || r.noArea || !Number.isFinite(r.area)) { ctx.ui.toast(r.note || 'No area: the outline around that point crosses itself.', true); renderActions(s); return; }
-  const info = infoOf(s, ix, r.id) || {};
+  const choices = areaChoices(r, (c) => areaLabel(c, c.id != null ? infoOf(s, ix, c.id) : null));
+  const part = await insidePart(s, ix, r, ev, s.areaSign);
+  if (choices) { part.choices = choices; part.choice = choiceIndex(choices, r); }
+  if (part.sign < 0) {
+    const why = openingProblem(s, part);
+    if (why) { s.cutWarning = why; ctx.ui.toast(why, true); await recompute(s, false); return; }
+  }
+  s.parts.push(part);
+  s.hoverArea = null;
+  await recompute(s, false);
+}
+// One area found by Tap inside (the engine's result, or one of its choices) as a part of the measurement.
+async function insidePart(s, ix, r, ev, sign) {
+  const ctx = s.ctx;
+  const info = (r.id != null ? infoOf(s, ix, r.id) : null) || {};
   let w = null;
   const ownView = r.viewportId != null ? r.viewportId : info.viewportId != null ? info.viewportId : undefined;
   try { w = await ctx.engine.sheetToWorld(ctx.doc, ctx.sheetIdx, ev.xmm, ev.ymm, ownView); } catch (e) { w = null; }
   const space = r.space || info.space || (w && w.space) || 'model';
   const viewportId = r.viewportId != null ? r.viewportId : info.viewportId != null ? info.viewportId : (w ? w.viewportId : null);
-  let polys = [];
-  if (r.id == null && r.loops) polys = capPolys(r.loops); // traced from the lines around the point: its own outline
-  else { try { polys = (await ix.outline(r.id)) || []; } catch (e) { polys = []; } polys = capPolys(C.chainPolys(polys)); }
-  const units = unitsOf(s, space);
-  s.parts.push({ sign: s.areaSign, area: r.area, perimeter: r.perimeter, units, exact: r.exact !== false, method: 'inside', traced: r.method === 'boundary',
-    polys, ref: { space, viewportId, xmm: ev.xmm, ymm: ev.ymm }, type: info.type || r.type || '', id: r.id, note: r.note || info.note || null });
-  s.hoverArea = null;
+  return { sign, area: r.area, perimeter: Number.isFinite(r.perimeter) ? r.perimeter : NaN, units: unitsOf(s, space), exact: r.exact !== false, method: 'inside', traced: r.method === 'boundary',
+    polys: await areaRings(ix, r), ref: { space, viewportId, xmm: ev.xmm, ymm: ev.ymm }, type: info.type || r.type || '', id: r.id, note: r.note || info.note || null };
+}
+// The outline of an area as closed rings in sheet mm: the pieces the engine gives (one per line or arc, or runs of
+// a traced outline) joined end to end, so the outer ring and its holes fill as one shape (even-odd).
+async function areaRings(ix, r, max = 20000) {
+  let pieces = [];
+  if (r.id == null && r.loops) pieces = r.loops; // traced from the lines around the point: its own outline
+  else if (r.id != null) { try { pieces = (await ix.outline(r.id)) || []; } catch (e) { pieces = []; } }
+  return capPolys(C.chainPolys(pieces), max);
+}
+// Other ways to read the area at a tap, when the engine gives them: r.choices [{ label, area, perimeter, id | loops,
+// exact, method, note }], or else the result and its .alternative (the room from the lines, or the closed object
+// around it). null when there is only one.
+function areaChoices(r, label = areaLabel) {
+  let list = Array.isArray(r.choices) ? r.choices.filter(c => c && Number.isFinite(c.area) && c.area > 0) : [];
+  if (!list.length && r.alternative && Number.isFinite(r.alternative.area) && r.alternative.area > 0 && !r.alternative.noArea) list = [r, r.alternative];
+  if (list.length < 2) return null;
+  return list.map(c => ({ ...c, label: c.label || label(c) }));
+}
+// "Room from the lines", "Hatch, layer A-FLOOR", "Closed outline, layer Furniture"
+function areaLabel(c, info) {
+  if (c.method === 'boundary' || c.type === 'BOUNDARY') return 'Room from the lines';
+  const ly = info && info.layer ? ', layer ' + SN.shortLayer(info.layer) : '';
+  if ((info && info.type || c.type) === 'HATCH') return 'Hatch' + ly;
+  return 'Closed outline' + ly;
+}
+function choiceIndex(list, r) {
+  let best = 0, bd = Infinity;
+  list.forEach((c, i) => {
+    if (c === r) { bd = -1; best = i; return; }
+    const d = Math.abs(c.area - r.area) + ((c.method === 'boundary') !== (r.method === 'boundary') ? 1e300 : 0) + (c.id !== r.id ? 1e-12 : 0);
+    if (bd >= 0 && d < bd) { bd = d; best = i; }
+  });
+  return best;
+}
+async function pickAreaChoice(s, partIdx, i) {
+  const part = s.parts[partIdx];
+  if (!part || !part.choices || !part.choices[i]) return;
+  const ix = await getIx(s);
+  if (!ix) return;
+  const c = part.choices[i];
+  const np = await insidePart(s, ix, c, { xmm: part.ref.xmm, ymm: part.ref.ymm }, part.sign);
+  np.choices = part.choices; np.choice = i;
+  if (np.sign < 0) {
+    const others = s.parts.filter((_, k) => k !== partIdx);
+    const why = openingProblem({ ...s, parts: others }, np);
+    if (why) { s.cutWarning = why; s.ctx.ui.toast(why, true); await recompute(s, false); return; }
+  }
+  s.parts[partIdx] = np;
+  s.cutWarning = null;
   await recompute(s, false);
+  renderAll(s);
 }
 function capPolys(polys, max = 20000) {
   let n = 0;
   const out = [];
   for (const pl of polys) {
     if (!pl || pl.length < 2) continue;
-    if (n + pl.length > max) { const step = Math.ceil(pl.length / Math.max(8, max - n)); out.push(pl.filter((_, i) => i % step === 0)); break; }
+    // thinned to fit: the last point stays, so a closed ring stays closed
+    if (n + pl.length > max) { const step = Math.ceil(pl.length / Math.max(8, max - n)); out.push(pl.filter((_, i) => i % step === 0 || i === pl.length - 1).map(p => [p[0], p[1]])); break; }
     out.push(pl.map(p => [p[0], p[1]])); n += pl.length;
   }
   return out;
+}
+
+// ---------- openings ----------
+// The closed rings of a part in sheet mm (corners: its outline with curved sides; inside: its joined outline).
+function partRings(p) {
+  if (p.polys) return p.polys.filter(pl => pl.length > 2 && C.isRing(pl));
+  if (p.pts && p.pts.length > 2) return [sheetOutline(p.pts).map(q => [q[0], q[1]])];
+  return [];
+}
+// An opening is taken away only from an area it lies in: every point of its outline inside or on the edge of one
+// added area, and not all of them on the edge. Returns why not, in plain words, or null.
+function openingProblem(s, cut) {
+  const adds = s.parts.filter(p => p.sign > 0);
+  if (!adds.length) return 'Add the area first, then take away the openings inside it. Nothing was taken away.';
+  const ring = partRings(cut)[0] || (cut.ref ? [[cut.ref.xmm, cut.ref.ymm]] : []);
+  if (!ring.length) return null;
+  const pxmm = Math.max(1e-9, s.ctx.viewer.pxPerMM());
+  let partly = false;
+  for (const a of adds) {
+    const rings = partRings(a);
+    if (!rings.length) continue;
+    const st = C.ringsContain(rings, ring, 0.5 / pxmm);
+    if (st === 'inside') return null;
+    if (st === 'partly') partly = true;
+  }
+  return partly
+    ? 'Part of this opening is outside the area you added, so it was not taken away. Take away only openings that lie inside the added area.'
+    : 'This opening is not inside the area you added, so it was not taken away. Take away only openings that lie inside the added area.';
 }
 
 async function hits(s, ev, tolPx) {
@@ -671,8 +950,13 @@ async function finish(s) {
     if (!Number.isFinite(r.area)) { s.ctx.ui.toast(CROSSING.warning, true); return false; }
     const u = unitsOf(s, r.space || pts[0].space);
     const mixed = pts.some(p => !sameView(p, pts[0]));
-    s.parts.push({ sign: s.areaSign, area: r.area, perimeter: r.perimeter, units: u, exact: r.exact && allExact(pts) && !mixed,
-      pts, method: 'corners', curvesByTool: r.curvesByTool, warning: r.warning || (mixed ? plainViewWarning(r.space || pts[0].space) : null) });
+    const part = { sign: s.areaSign, area: r.area, perimeter: r.perimeter, units: u, exact: r.exact && allExact(pts) && !mixed,
+      pts, method: 'corners', curvesByTool: r.curvesByTool, warning: r.warning || (mixed ? plainViewWarning(r.space || pts[0].space) : null) };
+    if (part.sign < 0) {
+      const why = openingProblem(s, part);
+      if (why) { s.cutWarning = why; s.ctx.ui.toast(why, true); s.pts = []; s.hover = null; s.choice = null; renderOptions(s); await recompute(s, false); hint(s); return true; }
+    }
+    s.parts.push(part);
     s.pts = []; s.hover = null;
     renderOptions(s);
     await recompute(s, false);
@@ -682,6 +966,7 @@ async function finish(s) {
   return false;
 }
 function undo(s) {
+  s.cutWarning = null;
   if (s.mode === 'area' && s.arcMid) s.arcMid = null;
   else if (s.mode === 'length' || s.mode === 'area') {
     if (s.pts.length) { s.pts.pop(); if (s.pts.length) { const l = s.pts[s.pts.length - 1]; delete l.bulge; delete l.midSheet; } }
@@ -744,24 +1029,25 @@ function openSave(s, kind) {
   const r = s.result;
   if (!r) return;
   const tk = s.takeoff;
-  let qty = r.qty, unit = r.unit, word, cat = tk.lastCategory, note = '', value = r.value, valueUnits = r.valueUnits;
+  let qty = r.qty, unit = r.unit, word, cat = tk.lastCategory, note = '', value = r.value, valueUnits = r.valueUnits, heightM = null;
   if (kind === 'wall' || kind === 'height') {
     const h = C.parseHeightM(s.height, s.heightUnit);
     if (!h || !Number.isFinite(r.baseM)) { s.ctx.ui.toast('Pick or type the height first.'); return; }
     s.takeoff.addHeightPreset(h * 1000);
+    heightM = h;
     const hmm = C.fmt(h * 1000, h * 1000 % 1 ? 1 : 0) + ' mm';
     word = s.mode === 'length' || kind === 'height' ? 'Upstand ' + hmm : 'Wall ' + hmm;
     cat = s.mode === 'length' || kind === 'height' ? 'Upstands' : 'Basement walls';
+    // what was measured in the drawing: the length, or the edge of the area (its perimeter), in drawing units
+    if (s.mode === 'length') { value = r.value; valueUnits = r.valueUnits; } else { value = r.baseValue; valueUnits = Number.isFinite(r.baseValue) ? r.baseUnits : ''; }
     if (kind === 'height') { // upstands and skirtings are billed in linear metres with the height stated
       qty = r.baseM; unit = 'm';
-      if (s.mode !== 'length') { value = NaN; valueUnits = ''; }
       note = (s.mode === 'length' ? '' : 'Edge of the area outline, ') + 'height ' + hmm + ', upstand area ' + C.fmt(r.baseM, 2) + ' m x ' + C.fmt(h, 3) + ' m = ' + C.fmt(r.baseM * h, 2) + ' m²';
       note = note.charAt(0).toUpperCase() + note.slice(1);
     } else {
       qty = r.baseM * h; unit = 'm2';
       if (s.mode === 'length') word += ' area';
       note = (s.mode === 'length' ? 'Length ' : 'Perimeter ') + C.fmt(r.baseM, 2) + ' m x height ' + hmm;
-      value = NaN; valueUnits = '';
     }
   } else {
     word = { length: s.lengthKind === 'chain' ? 'Run' : 'Length', area: 'Area', radius: r.saveLabel === 'arc length' ? 'Arc' : 'Circle edge', count: 'Count' }[s.mode] || 'Item';
@@ -775,7 +1061,7 @@ function openSave(s, kind) {
   if (!Number.isFinite(qty)) { s.ctx.ui.toast('This drawing does not say its units, so it cannot go in the list in metres. Choose the units below the list.'); return; }
   if (!tk.category(cat)) cat = tk.categories[0] ? tk.categories[0].name : 'Other';
   s.saving = { kind, qty, unit, word, name: s.mode === 'count' && s.like ? s.like.name : tk.nextName(word), category: cat, wastePct: tk.lastWaste[cat] != null ? tk.lastWaste[cat] : 0,
-    note, value, valueUnits, exact: kind === 'wall' ? r.exact : r.exact, shape: shapeOfResult(s), firstPoint: (r.pts && r.pts[0]) || (r.parts && r.parts[0] && (r.parts[0].pts ? r.parts[0].pts[0] : r.parts[0].ref)) || s.pick || null };
+    note, value, valueUnits, heightM, exact: kind === 'wall' ? r.exact : r.exact, shape: shapeOfResult(s), firstPoint: (r.pts && r.pts[0]) || (r.parts && r.parts[0] && (r.parts[0].pts ? r.parts[0].pts[0] : r.parts[0].ref)) || s.pick || null };
   s.editing = null;
   renderSave(s);
 }
@@ -797,6 +1083,7 @@ function commitSave(s) {
     qty: f.qty, unit: f.unit, wastePct: Number.isFinite(waste) ? waste : 0,
     sheetIdx: ctx.sheetIdx, sheetName: sheetName(ctx, ctx.sheetIdx), scaleText: scaleTextFor(s, fp), space: fp ? fp.space || null : null,
     exact: !!f.exact, value: Number.isFinite(f.value) ? f.value : null, valueUnits: f.valueUnits || '', note: f.note || '', shape: f.shape,
+    ...(f.heightM ? { heightM: f.heightM } : {}),
   });
   ctx.ui.toast('Saved to the takeoff list: ' + name + '.' + (s.mode === 'area' && f.kind !== 'height' ? ' The outline stays, so you can also save its edge as an upstand.' : ''));
   s.saving = null;
@@ -885,15 +1172,15 @@ function panel(box, ctx) {
     <div class="ms-modes" role="group" aria-label="What to measure">${MODES.map(m => `<button type="button" class="ms-mode" data-mode="${m.id}" aria-pressed="false">${SVG(m.icon)}<span>${m.label}</span></button>`).join('')}</div>
     <div class="ms-opts"></div>
     <div class="ms-read is-empty" aria-live="polite"></div>
-    <div class="ms-acts">
-      <button type="button" class="btn ms-undo">${SVG(ICON.undo)}<span>Undo</span></button>
-      <button type="button" class="btn ms-done">${SVG(ICON.done)}<span>Done</span></button>
-      <button type="button" class="btn primary ms-save-btn">${SVG(ICON.save)}<span>Save</span></button>
-    </div>
     <div class="ms-wall" hidden></div>
     <div class="ms-save" hidden></div>
     <section class="ms-list" aria-label="Takeoff list"></section>
-    <div class="ms-foot"></div>`;
+    <div class="ms-foot"></div>
+    <div class="ms-acts ms-main-acts">
+      <button type="button" class="btn ms-undo">${SVG(ICON.undo)}<span>Undo</span></button>
+      <button type="button" class="btn ms-done">${SVG(ICON.done)}<span>Done</span></button>
+      <button type="button" class="btn primary ms-save-btn">${SVG(ICON.save)}<span>Save</span></button>
+    </div>`;
   box.appendChild(root);
   s.panel = root;
   root.querySelector('.ms-modes').addEventListener('click', (e) => { const b = e.target.closest('.ms-mode'); if (b) setMode(s, b.dataset.mode); });
@@ -904,6 +1191,12 @@ function panel(box, ctx) {
   }));
   root.querySelector('.ms-save-btn').addEventListener('click', () => openSave(s, 'main'));
   root.querySelector('.ms-read').addEventListener('click', (e) => {
+    const lc = e.target.closest('.ms-loupe');
+    if (lc) { const r = lc.getBoundingClientRect(); pickInLoupe(s, e.clientX - r.left, e.clientY - r.top); return; }
+    const pc = e.target.closest('[data-choice]');
+    if (pc) { const i = +pc.dataset.choice; queue(s, () => choose(s, i)); return; }
+    const ac = e.target.closest('[data-area-choice]');
+    if (ac) { const [k, i] = ac.dataset.areaChoice.split(':').map(Number); queue(s, async () => { s.busy = 'Finding the area'; renderActions(s); try { await pickAreaChoice(s, k, i); } finally { s.busy = ''; renderActions(s); } }); return; }
     const b = e.target.closest('[data-like]');
     if (!b || !s.like || !s.like.chain) return;
     const l = s.like;
@@ -912,9 +1205,41 @@ function panel(box, ctx) {
   const list = root.querySelector('.ms-list');
   list.addEventListener('click', (e) => onListClick(s, e));
   list.addEventListener('change', (e) => { if (e.target.classList.contains('ms-show')) { s.takeoff.showOnDrawing = e.target.checked; s.takeoff.save(); } });
+  const unstick = stickyActions(root);
   renderAll(s);
   hint(s);
-  return () => { if (s.panel === root) s.panel = null; };
+  return () => { unstick(); if (s.panel === root) s.panel = null; };
+}
+// Undo, Close shape or Clear, and Save stay in view: the row sticks to the bottom of the panel, and when the panel
+// runs past the bottom of the window (a computer, not in full screen) it sticks to the bottom of the window.
+function stickyActions(root) {
+  const row = root.querySelector('.ms-main-acts');
+  let raf = 0;
+  const update = () => {
+    raf = 0;
+    const sc = root.closest('.tpanel-body') || root.parentElement;
+    if (!sc || !row.isConnected) return;
+    const r = sc.getBoundingClientRect();
+    const vv = typeof window !== 'undefined' && window.visualViewport;
+    const bottom = vv ? vv.offsetTop + vv.height : window.innerHeight;
+    const over = Math.max(0, Math.min(r.bottom - bottom, r.height - row.offsetHeight - 8));
+    root.style.setProperty('--ms-foot', Math.round(over) + 'px');
+  };
+  const later = () => { if (!raf) raf = requestAnimationFrame(update); };
+  const opts = { passive: true, capture: true };
+  window.addEventListener('scroll', later, opts);
+  window.addEventListener('resize', later, { passive: true });
+  if (window.visualViewport) { window.visualViewport.addEventListener('resize', later, { passive: true }); window.visualViewport.addEventListener('scroll', later, { passive: true }); }
+  const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(later) : null;
+  if (ro) { ro.observe(root); requestAnimationFrame(() => { const sc = root.closest('.tpanel-body'); if (sc) ro.observe(sc); }); }
+  later();
+  return () => {
+    window.removeEventListener('scroll', later, opts);
+    window.removeEventListener('resize', later);
+    if (window.visualViewport) { window.visualViewport.removeEventListener('resize', later); window.visualViewport.removeEventListener('scroll', later); }
+    if (ro) ro.disconnect();
+    if (raf) cancelAnimationFrame(raf);
+  };
 }
 
 function renderAll(s) {
@@ -957,23 +1282,79 @@ function renderReadout(s) {
   if (!r || r.error) {
     box.classList.add('is-empty');
     const what = { length: 'A length shows here, in metres and in the drawing\'s own units.', area: 'The area shows here in m², with its perimeter. Take away openings to get the net area.', angle: 'The angle between two lines shows here.', radius: 'The radius, diameter and length of an arc or circle show here.', count: 'The number of items shows here.' }[s.mode];
-    box.innerHTML = `<p class="ms-empty-msg">${esc(r && r.error ? r.error : what)}</p>`;
+    // the first point placed: what it snapped to, and its choices, show before there is a reading
+    const first = (s.mode === 'length' || s.mode === 'area') && s.pts.length === 1 ? s.pts[0] : null;
+    box.innerHTML = `<p class="ms-empty-msg">${esc(r && r.error ? r.error : what)}</p>` + (first ? endsHTML(s, [[s.mode === 'area' ? 'First corner' : 'Start', first]]) + pointChoiceHTML(s) : '');
+    if (first) afterReadout(s, box, null);
     return;
   }
   box.classList.remove('is-empty');
-  const chip = r.acc && !r.preview ? `<span class="ms-chip ${r.acc.exact ? 'exact' : 'approx'}">${r.acc.exact ? 'Exact' : 'Approximate'}</span>` : '';
+  const chip = r.acc && !r.preview ? `<span class="ms-chip ${r.acc.exact ? 'exact' : 'approx'}">${r.acc.exact ? 'Exact' : r.acc.check ? 'Check' : 'Approximate'}</span>` : '';
   let h = `<div class="ms-top"><span class="ms-kind">${esc(r.kind)}</span>${chip}</div><div class="ms-big${r.live ? ' live' : ''}">${esc(r.big)}</div>`;
   if (r.sub) h += `<div class="ms-sub">${esc(r.sub)}</div>`;
+  if (!r.preview) h += pointChoiceHTML(s);
+  if (r.parts && !r.preview) h += areaChoicesHTML(s, r.parts);
   if (r.lines && r.lines.length) h += `<dl class="ms-lines">${r.lines.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl>`;
+  if (r.ends && r.ends.length) h += endsHTML(s, r.ends);
   if (r.parts && r.parts.length > 1) {
     h += `<ul class="ms-parts">${r.parts.map((p, i) => { const k = p.units.toMeters || 0; const v = p.units.source === 'paper' ? C.fmt(p.area, luprec(s)) + ' mm²' : p.units.known ? C.fmt(p.area * k * k, 2) + ' m²' : C.fmt(p.area, luprec(s)); return `<li class="${p.sign < 0 ? 'cut' : ''}"><span>${p.sign < 0 ? 'Taken away' : 'Added'}${p.current ? ' (being drawn)' : ''}</span><span>${p.sign < 0 ? '-' : '+'}${esc(v)}</span></li>`; }).join('')}</ul>`;
   }
   if (r.acc && r.acc.text && (!r.acc.exact || r.preview)) h += `<div class="ms-acc ${r.acc.exact ? 'exact' : 'approx'}"><span class="dot"></span><span>${esc(r.acc.text)}</span></div>`;
   else if (r.acc && r.acc.exact && r.acc.text) h += `<p class="ms-why">${esc(r.acc.text)}</p>`;
+  if (r.notice) h += `<div class="ms-warn" role="alert">${esc(r.notice)}</div>`;
   if (r.warning) h += `<div class="ms-warn" role="alert">${esc(r.warning)}</div>`;
   if (r.note) h += `<p class="tp-note" data-css="margin-top:8px">${esc(r.note)}</p>`;
   if (r.alts && r.alts.length) h += `<p class="tp-note" data-css="margin-top:8px">This symbol is part of a bigger block. To count the bigger one instead, tap its name:</p><div class="ms-cats">${r.alts.map(a => `<button type="button" class="ms-cat" data-like="${esc(a.name)}">${esc(a.label)}</button>`).join('')}</div>`;
   box.innerHTML = h;
+  afterReadout(s, box, r);
+}
+// A new point to check, or an area that can be read in more ways: bring the choice into view in the panel.
+function afterReadout(s, box, r) {
+  const ch = choiceFor(s), last = r && r.parts && r.parts.length ? r.parts[r.parts.length - 1] : null;
+  const fresh = ch && ch.p.unsure ? ch.p : last && last.choices ? last : null;
+  if (fresh && s.revealed !== fresh) { s.revealed = fresh; requestAnimationFrame(() => { const el = s.panel && s.panel.querySelector('.ms-choose, .ms-tip'); if (el) revealInPanel(el); }); }
+  if (box.querySelector('.ms-loupe')) s.ctx.viewer.requestOverlay(); // draws its magnifier
+}
+// What each end snapped to: "Start: End of a line, layer A-WALL".
+function endsHTML(s, ends) {
+  return `<ul class="ms-ends">${ends.map(([k, p]) => {
+    const w = snapWords(s, p);
+    return `<li${p.unsure ? ' class="check"' : ''}><span class="ms-end-k">${esc(k)}</span><span class="ms-end-v">${esc(w.name)}${w.layer ? `<small title="${esc(w.layerFull)}">Layer ${esc(w.layer)}</small>` : ''}</span></li>`;
+  }).join('')}</ul>`;
+}
+// Which point did you mean: the snap points about as close as the one taken, in words, with how far each is from it.
+function pointChoiceHTML(s) {
+  const ch = choiceFor(s);
+  if (!ch) return '';
+  const p = ch.p;
+  if (ch.teach && !ch.done) return `<p class="ms-tip">The round magnifier shows the point your tap took: ${esc(snapWords(s, p).name.toLowerCase())}. Hold your finger on the drawing to see the magnifier while you slide to another point; lift to place it.</p>`;
+  if (!p.choices || p.choices.length < 2) return '';
+  const on = p.picked != null ? p.picked : 0;
+  const u = unitsOf(s, p.space), c0 = p.choices[0];
+  const away = (c) => {
+    const d = Math.hypot(c.world.x - c0.world.x, c.world.y - c0.world.y, (c.world.z || 0) - (c0.world.z || 0));
+    const lp = C.lengthParts(d, u, luprec(s));
+    return onPaper(c.space) ? lp.drawing : lp.mm || lp.drawing;
+  };
+  const head = p.unsure
+    ? (p.choices.length === 2 ? 'Two' : p.choices.length) + ' snap points are this close to where you ' + (coarse() ? 'tapped' : 'clicked') + '. Which one did you mean?'
+    : 'You picked ' + (on + 1) + '. Pick another if that is not the point you meant.';
+  return `<div class="ms-choose" role="group" aria-label="Which point did you mean"><p>${esc(head)}</p><canvas class="ms-loupe" role="img" aria-label="The points close together, enlarged and numbered. ${esc(verb())} a number to pick it."></canvas>${p.choices.map((c, i) => {
+    const w = snapWords(s, c);
+    return `<button type="button" class="ms-choice" data-choice="${i}" data-xmm="${c.xmm.toFixed(5)}" data-ymm="${c.ymm.toFixed(5)}" aria-pressed="${!p.unsure && i === on}"><b>${i + 1}</b><span>${esc(w.name)}<small>${w.layer ? 'Layer ' + esc(w.layer) : ''}${i ? (w.layer ? ', ' : '') + esc(away(c)) + ' from 1' : ''}</small></span></button>`;
+  }).join('')}${p.more ? `<p>${p.more === 1 ? 'One more point is' : p.more + ' more points are'} close by. If none of these is the right one, zoom in and ${esc(verb().toLowerCase())} again.</p>` : ''}</div>`;
+}
+// Tap inside found more than one way to read the area (the room from its lines, a hatch, a closed outline): buttons.
+function areaChoicesHTML(s, parts) {
+  let h = '';
+  parts.forEach((p, k) => {
+    if (!p.choices || p.choices.length < 2) return;
+    const u = p.units, m = u.toMeters || 0;
+    const val = (c) => (u.source === 'paper' ? C.fmt(c.area, luprec(s)) + ' mm²' : u.known ? C.fmt(c.area * m * m, 2) + ' m²' : C.fmt(c.area, luprec(s)) + ' sq units');
+    h += `<div class="ms-choose" role="group" aria-label="Which area"><p>${parts.length > 1 ? (p.sign < 0 ? 'Opening ' : 'Area ') + (k + 1) + ': this' : 'This'} place can be read in ${p.choices.length} ways. Pick the one you mean:</p>${p.choices.map((c, i) =>
+      `<button type="button" class="ms-choice" data-area-choice="${k}:${i}" aria-pressed="${i === p.choice}"><b>${i + 1}</b><span>${esc(c.label)}<small>${esc(val(c))}</small></span></button>`).join('')}</div>`;
+  });
+  return h;
 }
 function renderActions(s) {
   if (!s.panel) return;
@@ -981,7 +1362,7 @@ function renderActions(s) {
   const undoB = s.panel.querySelector('.ms-undo'), doneB = s.panel.querySelector('.ms-done'), saveB = s.panel.querySelector('.ms-save-btn');
   undoB.disabled = !canUndo(s);
   const drawing = (s.mode === 'length' && s.lengthKind === 'chain' && s.pts.length >= 2) || (s.mode === 'area' && s.areaMethod === 'corners' && s.pts.length >= 3);
-  doneB.disabled = !drawing && !r;
+  doneB.disabled = !drawing && !r && !canUndo(s); // Clear also clears a single point
   doneB.querySelector('span').textContent = drawing ? (s.mode === 'area' ? 'Close shape' : 'Done') : 'Clear';
   doneB.querySelector('svg').innerHTML = drawing ? ICON.done : ICON.clear;
   const canSave = !!r && !r.preview && Number.isFinite(r.qty) && r.qty !== 0 && !(s.mode === 'area' && s.pts.length > 0);
@@ -1077,8 +1458,10 @@ function revealInPanel(el) {
   while (sc && !(sc.scrollHeight > sc.clientHeight + 1 && /auto|scroll/.test(getComputedStyle(sc).overflowY))) sc = sc.parentElement;
   if (!sc || sc === document.body || sc === document.documentElement) return;
   const r = el.getBoundingClientRect(), b = sc.getBoundingClientRect();
+  // the action row sticks to the bottom of the panel: what is under it is not in view
+  const foot = sc.querySelector('.ms-main-acts'), fh = foot && foot !== el && !foot.contains(el) ? foot.offsetHeight : 0;
   if (r.top < b.top) sc.scrollTop -= b.top - r.top + 8;
-  else if (r.bottom > b.bottom) sc.scrollTop += Math.min(r.bottom - b.bottom + 8, r.top - b.top - 8);
+  else if (r.bottom > b.bottom - fh) sc.scrollTop += Math.min(r.bottom - b.bottom + fh + 8, r.top - b.top - 8);
 }
 function refreshUnits(s) {
   const box = s.panel && s.panel.querySelector('.ms-units');
@@ -1197,6 +1580,10 @@ function drawOverlay(g, ctx) {
     }
   }
   if (!active) return;
+  // the objects the points snapped to, under everything else: which line each end is on
+  const pointsMode = s.mode === 'length' || (s.mode === 'area' && s.areaMethod === 'corners');
+  if (pointsMode && s.pts.length && s.pts.length <= 40) for (const p of s.pts) if (p.kind && p.id != null) O.drawObject(g, V, objOutline(s, p.id));
+  if (pointsMode && s.hover && s.hover.kind && s.hover.id != null) O.drawObject(g, V, objOutline(s, s.hover.id));
   // the measurement being made
   const col = O.LIVE;
   if (s.mode === 'length' && s.pts.length) {
@@ -1224,6 +1611,15 @@ function drawOverlay(g, ctx) {
       if (l) { const sc = V.sheetToScreen(l[0], l[1]); O.pill(g, sc.x, sc.y, s.result.big, { bg: col }); }
     }
   }
+  // what each end snapped to, in words (a length's two ends; the last point of a run or an outline)
+  if (pointsMode && s.pts.length) {
+    const named = s.mode === 'length' && s.lengthKind === 'one' ? s.pts : [s.pts[s.pts.length - 1]];
+    for (const p of s.pts.filter(q => q.unsure && !named.includes(q)).concat(named)) {
+      const sc = V.sheetToScreen(p.xmm, p.ymm), w = snapWords(s, p);
+      O.snapGlyph(g, sc.x, sc.y, p.kind, false);
+      O.pill(g, sc.x, sc.y, p.unsure ? w.short + ', check' : w.short, { anchor: 'ne', bg: p.unsure ? O.CUT : p.kind && p.kind !== 'nearest' ? O.SNAP : '#6b7489', small: true });
+    }
+  }
   if (s.mode === 'angle') for (const p of s.picks) O.drawOutline(g, V, p.polys, col);
   if (s.mode === 'radius' && s.pick) O.drawOutline(g, V, s.pick.polys, col);
   if (s.mode === 'count') {
@@ -1248,19 +1644,48 @@ function drawOverlay(g, ctx) {
     }
     if (!s.loupe) {
       O.snapGlyph(g, hs.x, hs.y, h.kind, false);
-      O.pill(g, hs.x, hs.y, O.snapLabel(h.kind), { anchor: 'ne', bg: h.kind && h.kind !== 'nearest' ? O.SNAP : '#6b7489', small: true });
+      // other snap points about as close: small grey rings, and the label says so
+      for (const c of (h.choices || []).slice(1)) { const q = V.sheetToScreen(c.xmm, c.ymm); g.save(); g.beginPath(); g.arc(q.x, q.y, 4, 0, Math.PI * 2); g.lineWidth = 2; g.strokeStyle = '#6b7489'; g.stroke(); g.restore(); }
+      const w = snapWords(s, h);
+      O.pill(g, hs.x, hs.y, w.name + (h.unsure ? ', another point is very close' : ''), { anchor: 'ne', bg: h.kind && h.kind !== 'nearest' ? O.SNAP : '#6b7489', small: true });
     }
   }
+  const ch = choiceFor(s);
   if (s.loupe) {
     const L = s.loupe, pm = pointMode(s);
-    O.drawLoupe(g, V, L, pm ? (L.p ? L.p.kind : null) : 'pick', pm ? (L.p ? O.snapLabel(L.p.kind) + ', lift to place' : 'Lift to place') : 'Lift to pick what is here');
-  } else if (!h && s.lastPlaced && performance.now() - s.lastPlaced.t < 1600 && (s.mode === 'length' || s.mode === 'area')) {
-    // phones have no hover: show what the last tap snapped to for a moment
-    const p = s.lastPlaced.p, sc = V.sheetToScreen(p.xmm, p.ymm);
-    O.snapGlyph(g, sc.x, sc.y, p.kind, true);
-    O.pill(g, sc.x, sc.y, O.snapLabel(p.kind), { anchor: 'ne', bg: p.kind && p.kind !== 'nearest' ? O.SNAP : '#6b7489', small: true });
-    clearTimeout(s.fadeT); s.fadeT = setTimeout(() => ctx.viewer.requestOverlay(), 1650);
+    const others = L.p && L.p.choices ? L.p.choices.slice(1) : null;
+    O.drawLoupe(g, V, L, pm ? (L.p ? L.p.kind : null) : 'pick', pm ? (L.p ? snapWords(s, L.p).name + (others ? ', others close' : '') + ', lift to place' : 'Lift to place') : 'Lift to pick what is here', others);
+  } else if (ch && ch.teach && !ch.done && performance.now() - ch.t0 < TEACH_MS) {
+    // first time on a phone: what the tap snapped to, in the magnifier a finger held still shows (taps go through it)
+    const sc = V.sheetToScreen(ch.p.xmm, ch.p.ymm);
+    O.drawLoupe(g, V, { sx: sc.x, sy: sc.y, p: ch.p }, ch.p.kind, 'You tapped: ' + snapWords(s, ch.p).name);
+    clearTimeout(s.teachT); s.teachT = setTimeout(() => ctx.viewer.requestOverlay(), TEACH_MS + 50);
   }
+  // a point to check: the other snap points close to it, as small grey rings (the panel enlarges and numbers them)
+  if (ch && ch.p.choices && ch.p.unsure) {
+    for (const c of ch.p.choices) {
+      if (c.xmm === ch.p.xmm && c.ymm === ch.p.ymm) continue;
+      const q = V.sheetToScreen(c.xmm, c.ymm);
+      g.save(); g.beginPath(); g.arc(q.x, q.y, 4.5, 0, Math.PI * 2); g.fillStyle = 'rgba(255,255,255,.85)'; g.fill(); g.lineWidth = 2; g.strokeStyle = '#6b7489'; g.stroke(); g.restore();
+    }
+  }
+  drawPanelLoupe(s, g);
+}
+// The magnifier in the panel for choosing between close snap points: the drawing enlarged, the points numbered.
+function drawPanelLoupe(s, g) {
+  const cv = s.panel && s.panel.querySelector('.ms-loupe');
+  s.panelBox = null;
+  if (!cv) return;
+  const ch = choiceFor(s);
+  if (!ch || !ch.p.choices) return;
+  const w = cv.clientWidth, h = cv.clientHeight, dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+  if (!w || !h) return;
+  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
+  const c2 = cv.getContext('2d');
+  c2.setTransform(1, 0, 0, 1, 0, 0); c2.clearRect(0, 0, cv.width, cv.height); c2.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const on = ch.p.unsure ? 0 : ch.p.picked != null ? ch.p.picked : 0;
+  s.panelBox = O.drawChoiceLoupe(c2, s.ctx.viewer, { pts: ch.p.choices.map((c, i) => ({ xmm: c.xmm, ymm: c.ymm, kind: c.kind, on: i === on })) },
+    { cx: w / 2, cy: h / 2, R: Math.min(w, h) / 2 - 3 }, O.drawingCanvas(g));
 }
 
 // ---------- pointer ----------
@@ -1283,9 +1708,7 @@ async function onHover(s, ev) {
         if (r && r.gap) r = null;
         if (!r) { if (s.hoverArea) { s.hoverArea = null; if (!s.parts.length) { s.result = null; renderReadout(s); renderActions(s); } s.ctx.viewer.requestOverlay(); } }
         else if (!s.hoverArea || s.hoverArea.id !== (r.id != null ? r.id : r.key)) {
-          let polys = [];
-          if (r.id == null && r.loops) polys = capPolys(r.loops, 6000);
-          else try { polys = capPolys(C.chainPolys((await ix.outline(r.id)) || []), 6000); } catch (e) { polys = []; }
+          const polys = await areaRings(ix, r, 6000);
           const info = infoOf(s, ix, r.id) || {};
           s.hoverArea = { id: r.id != null ? r.id : r.key, res: r, polys, units: unitsOf(s, info.space || r.space || 'model') };
           if (!s.parts.length) await recompute(s, true); else s.ctx.viewer.requestOverlay();
@@ -1321,7 +1744,7 @@ async function loupeAt(s, ev) {
   if (s.loupeBusy) { s.loupeNext = ev; return; }
   s.loupeBusy = true;
   try {
-    const p = await pointAt(s, ev.xmm, ev.ymm, ev.pointerType, s.mode === 'count' ? SNAP_COUNT : SNAP_ALL);
+    const p = await pointAt(s, ev.xmm, ev.ymm, ev.pointerType, s.mode === 'count' ? SNAP_COUNT : SNAP_ALL, { margin: MARGIN_HELD, choices: s.mode !== 'count' });
     if (!s.loupe) return;
     s.loupe.p = p;
     if (s.mode !== 'count') {
@@ -1376,16 +1799,15 @@ function onPointer(ev, ctx) {
     case 'up': {
       if (s.press && ev.id === s.press.id) {
         clearTimeout(s.holdT);
+        const held = s.press.held;
         s.press = null;
         endLoupe(s);
         const now = performance.now(), l = s.lastTap;
         s.lastTapAt = now;
         if (finishesOnDouble(s) && l && now - l.t < DOUBLE_MS + 90 && Math.hypot(ev.sx - l.sx, ev.sy - l.sy) < DOUBLE_PX + 14) { s.lastTap = null; finishQueued(s); return true; }
         s.lastTap = { t: now, sx: ev.sx, sy: ev.sy };
-        place(s, ev).then(() => {
-          const p = (s.mode === 'length' || s.mode === 'area') && s.pts.length ? s.pts[s.pts.length - 1] : null;
-          if (p) { s.lastPlaced = { p, t: performance.now() }; ctx.viewer.requestOverlay(); }
-        });
+        // phones have no hover: what each tap snapped to stays named on the drawing (and in the panel)
+        place(s, held ? { ...ev, held: true } : ev);
         return true;
       }
       if (s.ownDbl) { s.ownDbl = false; s.lastTap = null; finishQueued(s); return true; }
@@ -1405,6 +1827,7 @@ function onKey(e, ctx) {
   const s = S(ctx);
   if (e.key === 'Escape') {
     if (s.saving) { s.saving = null; s.editing = null; renderSave(s); return true; }
+    if (s.choice && !s.choice.done) { s.choice.done = true; renderReadout(s); ctx.viewer.requestOverlay(); return true; }
     if (canUndo(s)) { resetCurrent(s); renderAll(s); hint(s); ctx.viewer.requestOverlay(); return true; }
     return false;
   }
