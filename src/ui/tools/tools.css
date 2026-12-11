@@ -2,7 +2,7 @@
    full screen too). Computers: a rail of tools down the left side and a panel on the right. Phones (a stage
    narrower than 700 px): a tool bar along the bottom, within thumb reach, and the panel as a bottom sheet. */
 
-.stage.has-tools { --tb-btn: 54px; --tb-rail: 72px; --tb-bottom: 60px; --tp-w: 344px; }
+.stage.has-tools { --tb-btn: 54px; --tb-rail: 72px; --tb-bottom: 60px; --tp-w: clamp(316px, 36%, 344px); }
 .tool-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 1; }
 .view2d.hidden ~ .tool-overlay, .view2d.hidden ~ .sheet-error { display: none; }
 .stage.has-tools.tools-off .tbar, .stage.has-tools.tools-off .tbar-hint, .stage.has-tools.tools-off .tpanel,
@@ -29,9 +29,11 @@
 }
 .tbar-btn .ico { width: 22px; height: 22px; stroke-width: 1.7; }
 .tbar-btn span { white-space: nowrap; }
-.tbar-btn:hover { background: var(--blue-50); color: var(--ink); }
+@media (hover: hover) {
+  .tbar-btn:hover { background: var(--blue-50); color: var(--ink); }
+  .tbar-btn[aria-pressed="true"]:hover { background: var(--blue-hover); }
+}
 .tbar-btn[aria-pressed="true"] { background: var(--blue); color: #fff; }
-.tbar-btn[aria-pressed="true"]:hover { background: var(--blue-hover); }
 .tbar-btn:focus-visible { outline-offset: -2px; outline-color: var(--gold); }
 /* a short sheet (phone held sideways): smaller buttons, labels kept */
 .stage.has-tools.tools-short { --tb-btn: 44px; }
@@ -58,6 +60,10 @@
 
 /* buttons on the sheet (Fit, full screen) stay clear of the panel */
 .stage.has-tools.panel-open:not(.tools-compact) .stage-ctl { right: calc(var(--tp-w) + 24px); }
+/* computers: an open panel sits beside the drawing, never over it. The drawing (and its overlay) is made narrower,
+   so every point of the drawing that can be seen can be clicked. */
+.stage.has-tools.panel-open:not(.tools-compact):not(.tools-off) > .view2d,
+.stage.has-tools.panel-open:not(.tools-compact):not(.tools-off) > .tool-overlay { width: calc(100% - var(--tp-w) - 24px); }
 
 /* ---------- tool panel ---------- */
 .tpanel {
@@ -85,7 +91,7 @@
   left: 0; right: 0; top: auto; bottom: 0; width: auto; flex-direction: row; gap: 0;
   padding: 4px 4px calc(4px + var(--safe-b, 0px)); border-radius: 0; border-width: 1px 0 0; box-shadow: 0 -6px 18px -14px rgba(23, 32, 54, .5);
 }
-.stage.has-tools.tools-compact .tbar-btn { flex: 1 1 auto; width: auto; min-width: 0; height: 52px; font-size: 11px; letter-spacing: -.01em; padding: 4px 1px; }
+.stage.has-tools.tools-compact .tbar-btn { flex: 1 1 auto; width: auto; min-width: 44px; height: 52px; font-size: 11px; letter-spacing: -.01em; padding: 4px 1px; }
 .stage.has-tools.tools-compact .tbar-btn .ico { width: 22px; height: 22px; }
 .stage.has-tools.tools-compact .tbar-btn span { overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
 .stage.has-tools.tools-compact .tbar-hint { left: 12px; right: 12px; top: 10px; max-width: calc(100% - 24px); }
@@ -93,17 +99,24 @@
 .stage.has-tools.tools-compact .stage-ctl { bottom: calc(var(--tb-bottom) + var(--safe-b, 0px) + 10px); right: 10px; }
 .stage.has-tools.tools-compact .tpanel {
   left: 0; right: 0; top: auto; bottom: calc(var(--tb-bottom) + var(--safe-b, 0px)); width: auto; max-width: none;
-  height: min(52%, 460px); border-radius: 18px 18px 0 0; border-width: 1px 0 0;
+  /* the height is set by host.js: small (peek), half or tall (full); these are fallbacks */
+  height: min(48%, 440px); border-radius: 18px 18px 0 0; border-width: 1px 0 0;
   box-shadow: 0 -12px 30px -18px rgba(23, 32, 54, .55); animation: tp-up .2s ease-out;
   transition: height .2s ease;
 }
-.stage.has-tools.tools-compact .tpanel[data-size="full"] { height: calc(100% - var(--tb-bottom) - var(--safe-b, 0px) - 8px); }
+.stage.has-tools.tools-compact .tpanel[data-size="peek"] { height: max(150px, 25%); }
+.stage.has-tools.tools-compact .tpanel[data-size="full"] { height: calc(88% - var(--tb-bottom) - var(--safe-b, 0px)); }
+.stage.has-tools.tools-compact .tpanel.dragging { transition: none; }
 @keyframes tp-up { from { transform: translateY(24px); opacity: 0; } }
+/* the grab bar: a 44 px tall tap target over the middle of the title row (drag it, or tap it for the next height) */
 .stage.has-tools.tools-compact .tpanel-grab {
-  display: grid; place-items: center; width: 100%; height: 22px; margin: 0; padding: 0; border: 0; background: transparent; cursor: grab; touch-action: none; flex: none;
+  display: grid; place-items: start center; position: absolute; z-index: 1; top: 0; left: 50%; transform: translateX(-50%);
+  width: 132px; height: 44px; margin: 0; padding: 8px 0 0; border: 0; border-radius: 0 0 14px 14px; background: transparent;
+  cursor: grab; touch-action: none;
 }
 .stage.has-tools.tools-compact .tpanel-grab span { width: 44px; height: 5px; border-radius: 3px; background: var(--line-2); }
-.stage.has-tools.tools-compact .tpanel-head { padding-top: 0; }
+.stage.has-tools.tools-compact .tpanel-grab:focus-visible { outline: 2px solid var(--blue); outline-offset: -4px; }
+.stage.has-tools.tools-compact .tpanel-head { padding: 18px 6px 2px 14px; touch-action: none; }
 .stage.has-tools.tools-compact .tpanel-x { width: 44px; height: 44px; }
 .stage.has-tools.tools-compact.panel-open .tbar-widgets, .stage.has-tools.tools-compact.panel-open .stage-ctl { visibility: hidden; }
 .stage.is-full.has-tools { --safe-b: env(safe-area-inset-bottom); }
@@ -278,3 +291,62 @@
 .stage.has-tools.panel-open .tbar-hint { opacity: 0; }
 .stage.has-tools.tools-compact .tbar-widgets { max-width: calc(100% - 160px); }
 .stage.has-tools.tools-compact .sr-xy { white-space: normal; font-size: 11px; }
+
+/* ---------- opening a panel: a small "Preparing" line while the tool builds its content ---------- */
+/* it fades in only when building takes a moment, so quick panels never flash it */
+.tpanel-wait { display: flex; align-items: center; gap: 10px; padding: 10px 2px; font-size: 14px; color: var(--ink-2); opacity: 0; animation: tp-wait-in .2s ease .15s forwards; }
+@keyframes tp-wait-in { to { opacity: 1; } }
+.tp-spin { width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--blue-100); border-top-color: var(--blue); animation: tp-spin .8s linear infinite; flex: none; }
+@keyframes tp-spin { to { transform: rotate(360deg); } }
+
+/* long lists: rows off screen are not laid out or painted until they are scrolled to (opens faster on phones) */
+.ly-list > .ly-row, .bk-list > .bk-row:not(.open), .fd-group .tp-list > li { content-visibility: auto; contain-intrinsic-size: auto 48px; }
+
+/* ---------- phones: the small (peek) panel shows its title and the main result only ---------- */
+/* the panel's one line description shows only in the tall panel; the result keeps that room */
+.stage.has-tools.tools-compact .tpanel:not([data-size="full"]) .tpanel-hint { display: none; }
+.stage.has-tools.tools-compact .tpanel[data-size="peek"] .tpanel-body { padding-top: 0; }
+/* tools used on the drawing: their instruction ("Tap where the length starts") shows above the drawing instead */
+.stage.has-tools.tools-compact.tool-pointer.panel-open:not([data-panel-size="full"]) .tbar-hint.on { opacity: 1; }
+/* Measure: the result and its buttons (Undo, Done, Save) */
+.stage[data-panel-size="peek"] .tpanel .ms > :not(.ms-read):not(.ms-acts):not(.ms-sr):not(.ms-save):not(.ms-wall) { display: none; }
+/* Inspect: what the object is and its main sizes */
+.stage[data-panel-size="peek"] .tpanel .in-look, .stage[data-panel-size="peek"] .tpanel .in-sec,
+.stage[data-panel-size="peek"] .tpanel .tpanel-content > .tp-row-actions, .stage[data-panel-size="peek"] .tpanel .in-handle,
+.stage[data-panel-size="peek"] .tpanel .in-row.small { display: none; }
+/* Markup: the drawing tools in one row that scrolls sideways, with Undo and Redo */
+.stage[data-panel-size="peek"] .tpanel .mk-panel > :not(.mk-tools):not(.mk-hist):not(.mk-live) { display: none; }
+.stage[data-panel-size="peek"] .tpanel .mk-tools { display: flex; overflow-x: auto; scrollbar-width: none; gap: 6px; }
+.stage[data-panel-size="peek"] .tpanel .mk-tools::-webkit-scrollbar { display: none; }
+.stage[data-panel-size="peek"] .tpanel .mk-tool { flex: 0 0 64px; }
+/* Layers, Find, Symbols: the search and the list (options and notes are in the bigger panel) */
+.stage[data-panel-size="peek"] .tpanel .ly-summary, .stage[data-panel-size="peek"] .tpanel .fd-opts,
+.stage[data-panel-size="peek"] .tpanel .bk-note, .stage[data-panel-size="peek"] .tpanel .bk-exp { display: none; }
+/* Scale: the units and the views */
+.stage[data-panel-size="peek"] .tpanel .scale-details > .tp-note { display: none; }
+
+/* ---------- one-time tip on touch screens: one finger places, two fingers move ---------- */
+.tbar-tip {
+  position: absolute; z-index: 5; top: 10px; left: 50%; transform: translateX(-50%); width: max-content; max-width: calc(100% - 24px);
+  display: flex; align-items: center; gap: 4px; padding: 0 0 0 14px; border-radius: 14px;
+  font-size: 13.5px; line-height: 1.35; color: #fff; background: rgba(23, 32, 54, .9); box-shadow: 0 8px 22px -12px rgba(23, 32, 54, .6);
+  animation: tp-wait-in .25s ease forwards; opacity: 0;
+}
+.tbar-tip[hidden] { display: none; }
+.tbar-tip p { margin: 0; padding: 8px 0; }
+.tbar-tip-x { width: 44px; height: 44px; flex: none; display: grid; place-items: center; border: 0; background: transparent; color: #fff; cursor: pointer; border-radius: 12px; }
+.tbar-tip-x .ico { width: 18px; height: 18px; }
+.stage.is-full.has-tools .tbar-tip { top: calc(54px + env(safe-area-inset-top)); }
+/* the tool's one line instruction goes below the tip while the tip shows */
+.stage.has-tools.tip-on .tbar-hint { top: 62px; }
+.stage.is-full.has-tools.tip-on .tbar-hint { top: calc(106px + env(safe-area-inset-top)); }
+
+/* ---------- phones: every control in the panels at least 44 px ---------- */
+.stage.has-tools.tools-compact .tp-seg button { min-height: 44px; }
+.stage.has-tools.tools-compact .tp-row-actions .btn { min-height: 44px; }
+.stage.has-tools.tools-compact .fd-opt, .stage.has-tools.tools-compact .ly-dl { min-height: 44px; }
+.stage.has-tools.tools-compact .mk-link { min-height: 44px; }
+@media (prefers-reduced-motion: reduce) {
+  .tpanel-wait, .tbar-tip { animation: none; opacity: 1; }
+  .tp-spin { animation-duration: 2s; }
+}

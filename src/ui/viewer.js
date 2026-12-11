@@ -72,9 +72,12 @@ export class SheetViewer {
     const first = !this.state;
     const oldW = this.canvas.width, oldH = this.canvas.height;
     this.canvas.width = W; this.canvas.height = H;
-    // a new size (full screen, turning the phone): a fitted sheet fits again, otherwise the middle stays put
-    if (first || this.atFit) { this.fit(); return; }
+    // a new size (full screen, turning the phone, a tool panel docked beside the drawing): a fitted sheet fits
+    // again, otherwise the middle stays put. The last picture is shown at once, so the drawing never blinks out.
+    const sn = this.snap;
+    if (first || this.atFit) { this.fit(); if (sn && this.state) { this.snap = sn; this.preview(); } return; }
     if (oldW && oldH) this.state = { ...this.state, x: this.state.x + (W - oldW) / 2, y: this.state.y + (H - oldH) / 2 };
+    if (sn) this.preview();
     this.schedule(true);
   }
   fitState() {

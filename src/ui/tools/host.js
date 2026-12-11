@@ -41,12 +41,54 @@ const coarse = () => typeof matchMedia === 'function' && matchMedia('(pointer: c
 const isTyping = (t) => !!t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
 const TAP_MS = 600;
 
+// Phones: the panel is a bottom sheet with three heights. peek: the title and the main result only (about a quarter
+// of the sheet area, the drawing stays visible above it); half; full (a strip of the drawing stays visible). The last
+// height is remembered per tool in this browser.
+const SIZES = ['peek', 'half', 'full'];
+const SIZE_WORDS = { peek: 'small', half: 'half height', full: 'tall' };
+const DEFAULT_SIZE = { inspect: 'peek' };
+const SIZE_STORE = 'lfc-panel-size';
+const TIP_STORE = 'lfc-tip-two-fingers';
+// tools where one finger places points (two fingers move the sheet)
+const ONE_FINGER = new Set(['measure', 'markup']);
+const lsGet = (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* private window: this visit only */ } };
+function rememberedSize(key) {
+  try { const m = JSON.parse(lsGet(SIZE_STORE) || '{}'); if (SIZES.includes(m[key])) return m[key]; } catch (e) { /* ignore */ }
+  return DEFAULT_SIZE[key] || 'half';
+}
+function rememberSize(key, size) {
+  let m = {};
+  try { m = JSON.parse(lsGet(SIZE_STORE) || '{}') || {}; } catch (e) { m = {}; }
+  m[key] = size;
+  lsSet(SIZE_STORE, JSON.stringify(m));
+}
+// fn runs after the browser has painted the current frame (the panel shows before its content is built)
+function afterPaint(fn) {
+  let done = false;
+  const go = () => { if (!done) { done = true; fn(); } };
+  requestAnimationFrame(() => setTimeout(go, 0));
+  setTimeout(go, 250); // background tab: no frames
+}
+
 // Engine functions from the phase 2 contract. When the page was opened by a test with a mock engine
 // (window.__lapizToolMock), the mock fills in what the real engine does not have yet.
-function engineFor(engine) {
+// gate(): a promise while a tool panel is being built; the query index (a long job) starts after it, so opening a
+// panel never waits for it.
+function engineFor(engine, gate) {
   const mock = typeof window !== 'undefined' && typeof window.__lapizToolMock === 'function' ? window.__lapizToolMock(engine) : null;
-  if (!mock) return engine;
-  return new Proxy(engine, { get(t, k) { return k in t ? t[k] : mock[k]; }, has(t, k) { return k in t || k in mock; } });
+  const ixOf = (t) => {
+    const f = t.getQueryIndex || (mock && mock.getQueryIndex);
+    return typeof f !== 'function' ? f : (...a) => { const g = gate(); return g ? g.then(() => f.apply(t, a)) : f.apply(t, a); };
+  };
+  let ix = null;
+  return new Proxy(engine, {
+    get(t, k) {
+      if (k === 'getQueryIndex') return ix || (ix = ixOf(t));
+      return k in t ? t[k] : (mock ? mock[k] : undefined);
+    },
+    has(t, k) { return k in t || (!!mock && k in mock); },
+  });
 }
 
 /**
@@ -61,7 +103,8 @@ export function createToolHost(opts) {
   const { rec, stage, canvas, viewer } = opts;
   const tools = opts.tools || DEFAULT_TOOLS;
   const widgets = opts.widgets || DEFAULT_WIDGETS;
-  const engine = engineFor(opts.engine);
+  let buildGate = null; // a promise while a tool panel is being built (see openToolPanel)
+  const engine = engineFor(opts.engine, () => buildGate);
   // host state, declared first: the viewer may call back (onView, fitInsets) at any time once they are set
   let hidden = false, destroyed = false;
   let active = VIEW;
@@ -98,11 +141,15 @@ export function createToolHost(opts) {
   widgetBox.className = 'tbar-widgets';
   const panel = document.createElement('aside');
   panel.className = 'tpanel'; panel.setAttribute('aria-labelledby', rec.id + '-tp-title'); panel.hidden = true;
-  panel.innerHTML = `<button class="tpanel-grab" type="button" aria-label="Make the panel bigger or smaller"><span></span></button>
+  panel.innerHTML = `<button class="tpanel-grab" type="button" aria-label="Panel size. Tap to change it"><span></span></button>
     <div class="tpanel-head"><span class="tpanel-ico"></span><h3 class="tpanel-title" id="${esc(rec.id)}-tp-title"></h3>
     <button class="tpanel-x" type="button" aria-label="Close panel" title="Close (Esc)">${iconHTML('x')}</button></div>
     <p class="tpanel-hint"></p><div class="tpanel-body"></div>`;
-  stage.append(widgetBox, hintEl, panel, bar);
+  // one-time tip on touch screens for the tools where one finger places points
+  const tipEl = document.createElement('div');
+  tipEl.className = 'tbar-tip'; tipEl.setAttribute('role', 'note'); tipEl.hidden = true;
+  tipEl.innerHTML = `<p>One finger: place. Two fingers: move and zoom.</p><button class="tbar-tip-x" type="button" aria-label="Close this tip" title="Close">${iconHTML('x')}</button>`;
+  stage.append(widgetBox, hintEl, tipEl, panel, bar);
   // the original move and zoom hint is replaced by the tool hint
   const oldHint = stage.querySelector('.stage-hint');
 
@@ -237,24 +284,72 @@ export function createToolHost(opts) {
     started.add(t);
     for (const b of bar.querySelectorAll('.tbar-btn')) b.setAttribute('aria-pressed', String(b.dataset.tool === t.id));
     stage.dataset.tool = t.id;
+    stage.classList.toggle('tool-pointer', t !== VIEW && t.kind === 'pointer');
+    // a tool that starts the query index when it is chosen (Measure) starts it after its panel is on screen
+    if (t.panel) openGate();
     if (t !== VIEW) { try { t.activate && t.activate(ctx); } catch (e) { console.error(e); } }
     if (t.panel) openToolPanel(t);
     setHint(hintOf(t), t !== VIEW);
+    showTip(ONE_FINGER.has(t.id) || !!t.oneFinger);
     requestOverlay();
   }
 
+  // ---------- one-time tip: one finger places, two fingers move ----------
+  let tipTimer = 0;
+  function showTip(on) {
+    clearTimeout(tipTimer);
+    const want = on && !hidden && coarse() && !lsGet(TIP_STORE);
+    tipEl.hidden = !want;
+    stage.classList.toggle('tip-on', want);
+    // seen long enough: remembered, it is not shown again
+    if (want) tipTimer = setTimeout(() => { lsSet(TIP_STORE, '1'); showTip(false); }, 12000);
+  }
+  function tipSeen() { if (!tipEl.hidden) { lsSet(TIP_STORE, '1'); showTip(false); } }
+  tipEl.querySelector('.tbar-tip-x').addEventListener('click', tipSeen);
+
   // ---------- panel ----------
-  let panelCleanup = null, panelOwner = null, panelSize = 'half';
+  // Opening is quick: the panel (title, hint, a small "Preparing" line) is shown first; the tool builds its content
+  // after that frame is on screen, and the query index starts only after the content is on screen too.
+  let panelCleanup = null, panelOwner = null, panelSize = 'half', panelKey = '', panelToken = 0;
+  let builtWaiters = [];
   const pTitle = panel.querySelector('.tpanel-title'), pBody = panel.querySelector('.tpanel-body'),
     pHint = panel.querySelector('.tpanel-hint'), pIco = panel.querySelector('.tpanel-ico');
+  const grab = panel.querySelector('.tpanel-grab'), head = panel.querySelector('.tpanel-head');
+  function whenBuilt(fn) { if (buildGate) builtWaiters.push(fn); else fn(); }
+  function openGate() {
+    if (buildGate) return;
+    let done;
+    buildGate = new Promise((res) => { done = res; });
+    buildGate.done = done;
+    buildGate.timer = setTimeout(closeGate, 3000); // never hold the index back for long
+  }
+  function closeGate() {
+    const g = buildGate;
+    if (!g) return;
+    buildGate = null;
+    clearTimeout(g.timer);
+    g.done();
+    const w = builtWaiters; builtWaiters = [];
+    for (const f of w) { try { f(); } catch (e) { console.error(e); } }
+  }
   function openToolPanel(t) {
     const box = document.createElement('div');
     box.className = 'tpanel-content';
+    box.innerHTML = '<p class="tpanel-wait" role="status"><span class="tp-spin" aria-hidden="true"></span><span>Preparing</span></p>';
     showPanel(t.label, box, { owner: t, icon: t.icon, hint: t.panelHint || hintOf(t) });
-    try { const c = t.panel(box, ctx); panelCleanup = typeof c === 'function' ? c : null; } catch (e) { console.error(e); box.textContent = 'This tool could not start. Reload the page and try again.'; }
+    const tok = panelToken;
+    openGate();
+    afterPaint(() => {
+      if (tok !== panelToken || destroyed || panel.hidden) { closeGate(); return; }
+      box.innerHTML = '';
+      try { const c = t.panel(box, ctx); panelCleanup = typeof c === 'function' ? c : null; } catch (e) { console.error(e); box.textContent = 'This tool could not start. Reload the page and try again.'; }
+      afterPaint(closeGate);
+    });
   }
   function showPanel(title, elm, o = {}) {
+    panelToken++;
     if (panelCleanup && o.owner !== panelOwner) { const c = panelCleanup; panelCleanup = null; try { c(); } catch (e) { console.error(e); } }
+    const wasHidden = panel.hidden;
     panelOwner = o.owner || active;
     pTitle.textContent = title || '';
     pIco.innerHTML = iconHTML(o.icon || (panelOwner && panelOwner.icon) || 'info');
@@ -262,68 +357,135 @@ export function createToolHost(opts) {
     pHint.hidden = !o.hint;
     pBody.innerHTML = '';
     if (elm) pBody.appendChild(elm);
-    const wasHidden = panel.hidden;
     panel.hidden = false;
     stage.classList.add('panel-open');
-    dropCover();
-    if (wasHidden) { panelSize = o.size || 'half'; panel.dataset.size = panelSize; }
+    // the height this panel had last time (per tool), when it opens or shows another tool's content
+    const key = o.owner ? o.owner.id : (active !== VIEW && title === active.label ? active.id : 'panel:' + (title || ''));
+    if (wasHidden || key !== panelKey) { panelKey = key; setSize(o.size || rememberedSize(key), { remember: false }); }
+    else dropCover();
     requestOverlay();
   }
   // byHost: the host switches tools (keep the tool); otherwise the person closed it
   function closePanel(byHost) {
     if (panel.hidden) return;
+    panelToken++;
+    closeGate();
     const c = panelCleanup; panelCleanup = null;
     if (c) { try { c(); } catch (e) { console.error(e); } }
-    panel.hidden = true; panelOwner = null; dropCover();
+    panel.hidden = true; panelOwner = null; panelKey = ''; dropCover();
+    panel.style.height = '';
     pBody.innerHTML = '';
     stage.classList.remove('panel-open');
+    delete stage.dataset.panelSize;
     if (!byHost && active !== VIEW && active.kind === 'panel') activate('view');
     if (!byHost) { const b = bar.querySelector(`[data-tool="${active.id}"]`); if (b) b.focus({ preventScroll: true }); }
     requestOverlay();
   }
   panel.querySelector('.tpanel-x').addEventListener('click', () => closePanel(false));
-  // phones: the grab bar switches between half and full height; dragging it down closes the panel
-  const grab = panel.querySelector('.tpanel-grab');
-  let drag = null;
-  grab.addEventListener('pointerdown', (e) => { drag = { y: e.clientY, t: performance.now(), id: e.pointerId }; grab.setPointerCapture(e.pointerId); });
-  grab.addEventListener('pointermove', (e) => {
-    if (!drag) return;
-    const dy = e.clientY - drag.y;
-    panel.style.transform = dy > 0 ? `translateY(${dy}px)` : '';
-  });
-  const endDrag = (e) => {
-    if (!drag) return;
-    const dy = e.clientY - drag.y, quick = performance.now() - drag.t < 300;
-    drag = null; panel.style.transform = '';
-    if (Math.abs(dy) < 8) { panelSize = panelSize === 'full' ? 'half' : 'full'; }
-    else if (dy > 60) { if (panelSize === 'full' && !(quick && dy > 140)) panelSize = 'half'; else { closePanel(false); return; } }
-    else if (dy < -40) panelSize = 'full';
-    panel.dataset.size = panelSize;
+
+  // heights of the bottom sheet (CSS px) for the stage as it is now
+  let heights = null;
+  function sheetHeights() {
+    if (heights) return heights;
+    const H = stage.clientHeight, bh = bar.offsetHeight || 60;
+    const avail = Math.max(120, H - bh);
+    const peek = Math.round(Math.min(avail * 0.5, Math.max(150, H * 0.25)));
+    const half = Math.round(Math.min(avail, Math.max(peek + 48, Math.min(avail * 0.5, 440))));
+    const full = Math.round(Math.min(avail, Math.max(half + 48, avail - Math.max(64, H * 0.12))));
+    heights = { peek, half, full };
+    return heights;
+  }
+  function applyHeight() {
+    if (panel.hidden || !ctx.isPhone) { panel.style.height = ''; return; }
+    panel.style.height = sheetHeights()[panelSize] + 'px';
+  }
+  // size: 'peek' | 'half' | 'full'. The drawing does not move (moving it would mean drawing it again, slow on
+  // phones); Fit and the tools' "show it" (zoomTo) use the part of the drawing above the panel.
+  function setSize(size, o = {}) {
+    if (!SIZES.includes(size)) size = 'half';
+    panelSize = size;
+    panel.dataset.size = size;
+    if (!panel.hidden) stage.dataset.panelSize = size;
+    applyHeight();
     dropCover();
+    grab.setAttribute('aria-label', `Panel size: ${SIZE_WORDS[size]}. Tap to change it`);
+    if (o.remember !== false && panelKey) rememberSize(panelKey, size);
+  }
+  // the grab bar and the title row: drag to any height, or tap the grab bar for the next height
+  // (small, half, tall); dragging a small panel down closes it
+  let drag = null;
+  const startDrag = (e, el) => {
+    if (!ctx.isPhone || (e.button && e.button !== 0) || e.target.closest('.tpanel-x')) return;
+    const h0 = panel.getBoundingClientRect().height;
+    drag = { el, y0: e.clientY, h0, t0: performance.now(), id: e.pointerId, moved: false, v: 0, ly: e.clientY, lt: performance.now(), size: panelSize };
+    try { el.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
   };
-  grab.addEventListener('pointerup', endDrag);
+  const moveDrag = (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const dy = e.clientY - drag.y0;
+    if (!drag.moved && Math.abs(dy) < 6) return;
+    if (!drag.moved) { drag.moved = true; panel.classList.add('dragging'); }
+    const now = performance.now(), dt = Math.max(1, now - drag.lt);
+    drag.v = drag.v * 0.5 + ((e.clientY - drag.ly) / dt) * 0.5; // px per ms, down is positive
+    drag.ly = e.clientY; drag.lt = now;
+    const H = sheetHeights();
+    panel.style.height = Math.round(Math.max(56, Math.min(H.full, drag.h0 - dy))) + 'px';
+  };
+  const endDrag = (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const d = drag; drag = null;
+    panel.classList.remove('dragging');
+    if (!d.moved) {
+      if (d.el === grab && e.type === 'pointerup') setSize(SIZES[(SIZES.indexOf(panelSize) + 1) % SIZES.length]);
+      return;
+    }
+    if (e.type === 'pointercancel') { setSize(d.size, { remember: false }); return; }
+    const H = sheetHeights();
+    const h = panel.getBoundingClientRect().height;
+    const i0 = SIZES.indexOf(d.size);
+    let to;
+    if (d.v > 0.5) to = i0 - 1;                  // flicked down
+    else if (d.v < -0.5) to = i0 + 1;            // flicked up
+    else to = SIZES.reduce((b, s, i) => (Math.abs(H[s] - h) < Math.abs(H[SIZES[b]] - h) ? i : b), 0);
+    if (to < 0 || h < H.peek * 0.6) { closePanel(false); return; }
+    setSize(SIZES[Math.min(to, SIZES.length - 1)]);
+  };
+  for (const el of [grab, head]) {
+    el.addEventListener('pointerdown', (e) => startDrag(e, el));
+    el.addEventListener('pointermove', moveDrag);
+    el.addEventListener('pointerup', endDrag);
+    el.addEventListener('pointercancel', endDrag);
+  }
+  // keyboard: Enter or Space on the grab bar goes to the next height, arrows make it bigger or smaller
+  grab.addEventListener('click', (e) => { if (e.detail === 0) setSize(SIZES[(SIZES.indexOf(panelSize) + 1) % SIZES.length]); });
+  grab.addEventListener('keydown', (e) => {
+    const i = SIZES.indexOf(panelSize);
+    if (e.key === 'ArrowUp' && i < SIZES.length - 1) { e.preventDefault(); setSize(SIZES[i + 1]); }
+    else if (e.key === 'ArrowDown' && i > 0) { e.preventDefault(); setSize(SIZES[i - 1]); }
+  });
   panel.addEventListener('transitionend', dropCover);
   panel.addEventListener('animationend', dropCover);
-  grab.addEventListener('pointercancel', () => { drag = null; panel.style.transform = ''; });
 
-  // what the panel and bars cover on the drawing, CSS px (for zoomTo and Fit). Kept until the layout changes, so
-  // readouts that ask on every frame of a gesture never make the browser lay the page out again.
+  // What the panel and bars cover on the drawing canvas, CSS px (for zoomTo and Fit). Kept until the layout changes,
+  // so readouts that ask on every frame of a gesture never make the browser lay the page out again.
+  // Computers: the panel sits beside the drawing (the drawing is made narrower), so it covers nothing.
+  // Phones: the bottom sheet covers the bottom of the drawing; its resting height is used (not a height in between).
   function panelCover() {
     if (coverCache) return coverCache;
     coverCache = measureCover();
     return coverCache;
   }
   function measureCover() {
-    const sr = stage.getBoundingClientRect();
     const out = { top: 0, right: 0, bottom: 0, left: 0 };
     if (hidden || destroyed) return out;
+    const cr = canvas.getBoundingClientRect();
+    if (!cr.width || !cr.height) return out;
     const bb = bar.getBoundingClientRect();
-    if (ctx.isPhone) out.bottom = Math.max(0, sr.bottom - bb.top);
-    else out.left = Math.max(0, bb.right - sr.left);
+    if (ctx.isPhone) out.bottom = Math.max(0, Math.min(cr.height, cr.bottom - bb.top));
+    else out.left = Math.max(0, Math.min(cr.width, bb.right - cr.left));
     if (!panel.hidden) {
-      const pr = panel.getBoundingClientRect();
-      if (ctx.isPhone) out.bottom = Math.max(out.bottom, sr.bottom - pr.top);
-      else out.right = Math.max(0, sr.right - pr.left);
+      if (ctx.isPhone) out.bottom = Math.max(out.bottom, Math.min(cr.height, cr.bottom - (bb.top - sheetHeights()[panelSize])));
+      else { const pr = panel.getBoundingClientRect(); out.right = Math.max(0, Math.min(cr.width, cr.right - pr.left)); }
     }
     return out;
   }
@@ -336,6 +498,9 @@ export function createToolHost(opts) {
     if (phone !== ctx.isPhone) { ctx.isPhone = phone; stage.classList.toggle('tools-compact', phone); }
     // a short sheet on a computer or a phone held sideways: a smaller rail that still fits every tool
     stage.classList.toggle('tools-short', !phone && h < tools.length * 54 + 40);
+    // the bottom sheet's heights follow the stage (full screen, turning the phone)
+    heights = null;
+    applyHeight();
   }
   const ro = new ResizeObserver(layout);
   ro.observe(stage);
@@ -389,6 +554,7 @@ export function createToolHost(opts) {
     if (presses.size >= 2) {
       // two fingers: the sheet pinches and moves; a press a tool owned is handed to the sheet
       multi = true;
+      tipSeen();
       for (const [id, q] of presses) {
         if (!q.owned) continue;
         send(active, { ...evOf(e, 'cancel'), id });
@@ -469,7 +635,7 @@ export function createToolHost(opts) {
     if (t) { e.preventDefault(); activate(t.id); }
   };
   document.addEventListener('keydown', onKey);
-  function focusPanelInput() { requestAnimationFrame(() => { const i = panel.querySelector('input[type="search"], input[type="text"]'); if (i) i.focus(); }); }
+  function focusPanelInput() { requestAnimationFrame(() => whenBuilt(() => { const i = panel.querySelector('input[type="search"], input[type="text"]'); if (i) i.focus(); })); }
 
   // ---------- sheets ----------
   let sheetWait = null;
@@ -493,11 +659,12 @@ export function createToolHost(opts) {
     hidden = !on;
     dropCover();
     stage.classList.toggle('tools-off', hidden);
-    if (hidden) { cancelPresses(); presses.clear(); const g = overlay.getContext('2d'); g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, overlay.width, overlay.height); }
+    if (hidden) { cancelPresses(); presses.clear(); showTip(false); const g = overlay.getContext('2d'); g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, overlay.width, overlay.height); }
     else requestOverlay();
   }
   function destroy() {
     destroyed = true;
+    clearTimeout(tipTimer);
     if (active !== VIEW) { try { active.deactivate && active.deactivate(ctx); } catch (e) { /* ignore */ } }
     closePanel(true);
     for (const c of widgetCleanups) { try { c(); } catch (e) { /* ignore */ } }
@@ -514,9 +681,9 @@ export function createToolHost(opts) {
     if (overlayRaf) cancelAnimationFrame(overlayRaf);
     viewer.onView = null; viewer.fitInsets = null;
     overlay.width = 0; overlay.height = 0;
-    overlay.remove(); bar.remove(); hintEl.remove(); panel.remove(); widgetBox.remove();
-    stage.classList.remove('has-tools', 'panel-open', 'tools-compact', 'tools-off');
-    delete stage.dataset.tool;
+    overlay.remove(); bar.remove(); hintEl.remove(); tipEl.remove(); panel.remove(); widgetBox.remove();
+    stage.classList.remove('has-tools', 'panel-open', 'tools-compact', 'tools-off', 'tip-on', 'tool-pointer');
+    delete stage.dataset.tool; delete stage.dataset.panelSize;
   }
 
   if (oldHint) oldHint.setAttribute('hidden', '');
@@ -533,7 +700,10 @@ export function createToolHost(opts) {
     }
     return out;
   }
-  const host = { ctx, ready, activate, exportOptions, setSheet, show, destroy, requestOverlay, get active() { return active.id; }, closePanel: () => closePanel(false) };
+  const host = { ctx, ready, activate, exportOptions, setSheet, show, destroy, requestOverlay, get active() { return active.id; }, closePanel: () => closePanel(false),
+    // phones: the bottom sheet's height ('peek' | 'half' | 'full'); panelReady: resolves when the open panel's content is built
+    get panelSize() { return panel.hidden ? null : panelSize; }, setPanelSize: (s) => { if (!panel.hidden) setSize(s); },
+    get panelReady() { return new Promise((res) => whenBuilt(res)); } };
   ctx.host = host;
   return host;
 }
