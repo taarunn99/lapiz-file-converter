@@ -9,6 +9,7 @@
 // - paper: 'A4' .. 'A0' (or another name of sheets.js PAPERS) or { w, h } in mm, turned to the area's orientation.
 //   None: a layout keeps its own paper; otherwise the smallest of A4 to A0 that holds the scaled area with an 8 mm
 //   margin (else the area plus the margin), or A3 for fit.
+// - orientation: 'landscape' or 'portrait' turns the paper that way; none: landscape for a wide area.
 // - center (default true): the area is centred on the paper. Not for the 'layout' area (AutoCAD offers no centring
 //   there): a layout prints from the paper's lower left corner. center false: the area's lower left corner goes to
 //   o.offset { x, y } mm from the paper's lower left corner (default 8 mm, 0 for a layout).
@@ -27,7 +28,7 @@ function unitMMOf(g, sheet) {
 }
 
 // Paper of the print: [w, h] in mm.
-function paperOf(paper, ww, wh, needW, needH) {
+function paperOf(paper, ww, wh, needW, needH, orient) {
   let pw, ph;
   if (paper && typeof paper === 'object' && paper.w > 0 && paper.h > 0) { pw = paper.w; ph = paper.h; }
   else if (typeof paper === 'string' && PAPERS[paper]) [pw, ph] = PAPERS[paper];
@@ -39,8 +40,9 @@ function paperOf(paper, ww, wh, needW, needH) {
     }
     if (pw == null) { pw = needW + m; ph = needH + m; }
   } else [pw, ph] = PAPERS.A3;
-  // orientation: landscape for a wide area
-  if ((ww > wh) !== (pw > ph) && Math.abs(ww - wh) > 1e-9) { const t = pw; pw = ph; ph = t; }
+  // orientation: as asked (orient 'landscape' or 'portrait'), else landscape for a wide area
+  if (orient === 'landscape' || orient === 'portrait') { if ((orient === 'landscape') !== (pw > ph) && pw !== ph) { const t = pw; pw = ph; ph = t; } }
+  else if ((ww > wh) !== (pw > ph) && Math.abs(ww - wh) > 1e-9) { const t = pw; pw = ph; ph = t; }
   return [pw, ph];
 }
 
@@ -89,9 +91,9 @@ export function printGeometry(g, sheet, o, paperPrims) {
   let pw, ph;
   if (k) {
     if (!o.paper && isLayoutArea && k === 1) [pw, ph] = [W, H];
-    else [pw, ph] = paperOf(o.paper, ww, wh, ww * k, wh * k);
+    else [pw, ph] = paperOf(o.paper, ww, wh, ww * k, wh * k, o.orientation);
   } else {
-    [pw, ph] = paperOf(o.paper || 'A3', ww, wh);
+    [pw, ph] = paperOf(o.paper || 'A3', ww, wh, null, null, o.orientation);
     k = Math.min((pw - 2 * PRINT_MARGIN_MM) / ww, (ph - 2 * PRINT_MARGIN_MM) / wh);
   }
   const center = o.center !== false && area !== 'layout' && !(isLayoutArea && !o.paper && k === 1);

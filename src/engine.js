@@ -908,6 +908,8 @@ export async function exportPDF(doc, o = {}) {
 // ---------- markups over exported sheets ----------
 // o.overlays = { [sheetIdx]: markupDoc } (src/render/markupDraw.js). A sheet without markups is drawn exactly as
 // before. o.markupComments: also write the markups as PDF comments (annotations).
+// With print options (o.scale, o.paper, o.window ...) the markups are printed where their part of the sheet is
+// printed, at the same size relative to the drawing (ov.print: printInfo of the page).
 const OVERLAY_FONTS = ['sans', 'sansBold'];
 async function overlayFor(doc, idx, o) {
   const mk = o.overlays && o.overlays[idx];
@@ -915,7 +917,35 @@ async function overlayFor(doc, idx, o) {
   const md = await import('./render/markupDraw.js');
   if (!md.hasMarkups(mk)) return null;
   await prepareMarkupFonts(mk.items.map(it => [it.text, it.author, it.label]).flat().filter(Boolean));
-  return { md, mk, frame: markupFrame(doc, idx, o.modelPaper || doc.modelPaper || 'auto') };
+  return { md, mk, frame: markupFrame(doc, idx, o.modelPaper || doc.modelPaper || 'auto'), print: hasPrintOptions(o) ? printInfo(doc, idx, o) : null };
+}
+// A device for drawing sheet mm content on a printed page (page mm = k * sheet mm + offset): paths, line widths and
+// text are moved and scaled before they reach the real device (so its clipping and culling stay right).
+function printedDevice(dev, pr) {
+  if (!pr) return dev;
+  const k = pr.k, ox = pr.offset[0], oy = pr.offset[1];
+  const map = (ops) => {
+    const o = ops.slice();
+    for (let i = 0; i < o.length;) {
+      const n = o[i] === 0 || o[i] === 1 ? 1 : o[i] === 2 ? 3 : 0;
+      for (let j = 0; j < n; j++) { o[i + 1 + 2 * j] = k * o[i + 1 + 2 * j] + ox; o[i + 2 + 2 * j] = k * o[i + 2 + 2 * j] + oy; }
+      i += 1 + 2 * n;
+    }
+    return o;
+  };
+  return {
+    save: () => dev.save && dev.save(),
+    restore: () => dev.restore && dev.restore(),
+    path: (ops, st) => dev.path(map(ops), st && st.lw != null ? { ...st, lw: st.lw * k } : st),
+    text: (str, key, m, rgb, alpha) => dev.text(str, key, [k * m[0], k * m[1], k * m[2], k * m[3], k * m[4] + ox, k * m[5] + oy], rgb, alpha),
+  };
+}
+// The markup document placed on the printed page (for PDF comments): items moved and scaled like the drawing.
+function printedMarkupDoc(ov) {
+  const pr = ov.print, k = pr.k, ox = pr.offset[0], oy = pr.offset[1], f = ov.frame;
+  const items = ov.md.docItems(ov.mk, f).map(it => ov.md.scaleItem(it, (p) => [k * p[0] + ox, k * p[1] + oy], k));
+  const frame = { w: f.w * k, h: f.h * k, s: f.s * k };
+  return { mk: { ...ov.mk, frame, items }, frame };
 }
 // Sheet size (mm) and model scale (paper mm per drawing unit; 1 on layouts) the markups of a sheet are placed in.
 export function markupFrame(doc, idx, modelPaper) {
@@ -935,8 +965,8 @@ function drawOverlayCanvas(canvas, ov, k, ox, oy) {
   ctx.save();
   try {
     const dev = canvasDevice(ctx, { pxPerMM: k, offsetX: ox, offsetY: oy });
-    dev.begin(ov.frame.w, ov.frame.h);
-    ov.md.drawMarkupDoc(dev, ov.mk, { fonts, frame: ov.frame });
+    if (ov.print) dev.begin(ov.print.paper[0], ov.print.paper[1]); else dev.begin(ov.frame.w, ov.frame.h);
+    ov.md.drawMarkupDoc(printedDevice(dev, ov.print), ov.mk, { fonts, frame: ov.frame });
     dev.end();
   } finally { ctx.restore(); }
 }
@@ -947,8 +977,11 @@ function overlayPdfPage(dev, ov, o, pdfLib) {
   dev.end = function () {
     if (had) dev.end = prev; else delete dev.end;
     try {
-      ov.md.drawMarkupDoc(dev, ov.mk, { fonts, frame: ov.frame });
-      if (o.markupComments) ov.md.addPdfAnnotations(dev.page, ov.mk, { fonts, frame: ov.frame }, pdfLib);
+      ov.md.drawMarkupDoc(printedDevice(dev, ov.print), ov.mk, { fonts, frame: ov.frame });
+      if (o.markupComments) {
+        const pm = ov.print ? printedMarkupDoc(ov) : ov;
+        ov.md.addPdfAnnotations(dev.page, pm.mk, { fonts, frame: pm.frame }, pdfLib);
+      }
     } catch (e) { console.warn('Markups could not be added to the PDF', e); }
     return dev.end();
   };

@@ -2,6 +2,7 @@ import { loadEngine } from './engine-loader.js';
 import { SheetViewer } from './viewer.js';
 import { saveFile, listFiles, getFile, removeFile, clearFiles } from './history.js';
 import { createLoader, estimateOpenMs, learnOpenMs, estimateTaskMs, learnTaskMs } from './loader.js';
+import { mountPrint } from './print.js';
 
 const $ = (s, r = document) => r.querySelector(s);
 const drop = $('#drop'), fileInput = $('#file');
@@ -454,6 +455,8 @@ function setupViewer(rec) {
   $('.png', el).onclick = () => runExport(rec, 'png');
   $('.glb', el).onclick = () => runExport(rec, 'glb');
   $('.pdf3d', el).onclick = () => runExport(rec, 'pdf3d');
+  // Print to scale: a card under the PNG picture (paper, scale, window); it makes the file through runExport
+  try { rec.print = mountPrint(rec, { engine, toast, run: (kind, print) => runExport(rec, kind, print) }); } catch (e) { console.error(e); }
   // open on the tab AutoCAD would show for this file (its current layout or the Model)
   selectSheet(rec, (doc && doc.activeSheet) || 0);
 }
@@ -595,12 +598,15 @@ for (const ev of ['fullscreenchange', 'webkitfullscreenchange']) document.addEve
 window.addEventListener('popstate', () => { if (fullRec && !fsElement()) setFullUI(fullRec, false); });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && fullRec && !fsElement()) exitFull(); });
 
-async function runExport(rec, kind) {
+// print (Print to scale, src/ui/print.js): { opts: { area, window, scale, paper, orientation }, tag } for 'pdfOne'
+// and 'png'; null for the normal downloads (their files are exactly as before).
+async function runExport(rec, kind, print = null) {
   const base = safeName(rec.name);
   const s = currentSheet(rec);
   // view options the person chose with the tools (hidden layers, markups) go into the files too
-  const opts = { colorMode: rec.colorMode, modelPaper: rec.modelPaper, ...(rec.tools ? rec.tools.exportOptions() : {}) };
-  const labels = { pdfAll: 'Making the PDF', pdfOne: 'Making the PDF', png: 'Making the PNG picture', glb: 'Making the 3D model', pdf3d: 'Making the 3D PDF' };
+  const opts = { colorMode: rec.colorMode, modelPaper: rec.modelPaper, ...(rec.tools ? rec.tools.exportOptions() : {}), ...(print ? print.opts : {}) };
+  const labels = { pdfAll: 'Making the PDF', pdfOne: print ? 'Making the PDF to scale' : 'Making the PDF', png: print ? 'Making the PNG picture to scale' : 'Making the PNG picture', glb: 'Making the 3D model', pdf3d: 'Making the 3D PDF' };
+  const tag = print && print.tag ? '_' + safeName(print.tag) : '';
   const dpi = parseInt($('.dpi', rec.el).value, 10) || 300;
   const taskKind = kind === 'png' ? 'png' + dpi : kind;
   busy(rec, labels[kind], taskKind);
@@ -614,11 +620,11 @@ async function runExport(rec, kind) {
       fileName = base + '.pdf'; type = 'application/pdf';
     } else if (kind === 'pdfOne') {
       data = await engine.exportPDF(rec.doc, { ...opts, sheets: [rec.sheetIdx] });
-      fileName = base + '_' + safeName(s ? s.name : 'sheet') + '.pdf'; type = 'application/pdf';
+      fileName = base + '_' + safeName(s ? s.name : 'sheet') + tag + '.pdf'; type = 'application/pdf';
     } else if (kind === 'png') {
       data = await engine.exportPNG(rec.doc, rec.sheetIdx, { ...opts, dpi });
       const real = data && data.dpi ? data.dpi : dpi; // lower than asked when the sheet is too big for that DPI
-      fileName = base + '_' + safeName(s ? s.name : 'sheet') + '_' + real + 'dpi.png'; type = 'image/png';
+      fileName = base + '_' + safeName(s ? s.name : 'sheet') + tag + '_' + real + 'dpi.png'; type = 'image/png';
       if (real < dpi) note = ` It was made at ${real} DPI, the most this browser can make for a sheet this size.`;
     } else if (kind === 'glb') {
       data = await engine.exportGLB(rec.doc);
