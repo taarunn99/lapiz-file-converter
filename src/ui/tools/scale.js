@@ -2,8 +2,13 @@
 // of the screen) is, for example "1:100" inside a layout viewport, a scale bar that stays true while zooming, the
 // drawing units and, with a mouse, the pointer's coordinates in drawing units. Tapping a viewport on a layout in
 // View mode shows its outline and scale for a moment. Tapping the readout opens "Scale and units".
+// Views (viewports) that show nothing on the sheet (an empty or fully clipped window, often left under the real
+// one) are left out of the list ("1 empty view hidden") and never give the readout its scale. The sheet's own scale
+// text (title block "N.T.S", "As shown", "1:100") is compared with the views' real scales in plain words.
 import { esc, fmtNum, unitsInfo, el } from './util.js';
 import { iconHTML } from './icons.js';
+import { layersVersion } from './layers.js';
+import './lists.css';
 
 const SINGULAR = { millimetres: 'millimetre', centimetres: 'centimetre', decimetres: 'decimetre', metres: 'metre', kilometres: 'kilometre', micrometres: 'micrometre', inches: 'inch', feet: 'foot', yards: 'yard', miles: 'mile' };
 const S = new WeakMap(); // ctx -> state
@@ -33,11 +38,108 @@ function pointInPoly(poly, x, y) {
   }
   return inside;
 }
-// The viewport of a layout at a sheet point (the topmost one), or null for the paper itself.
-export function viewportAt(info, x, y) {
+// The viewport of a layout at a sheet point (the topmost one), or null for the paper itself. empty: indexes of
+// views known to show nothing (left out).
+export function viewportAt(info, x, y, empty = null) {
   if (!info || !info.viewports) return null;
-  const list = info.viewports.filter(v => v.on !== false && inRect(v.rect, x, y) && (!v.clip || v.clip.length < 3 || pointInPoly(v.clip, x, y)));
+  const list = info.viewports.filter((v, i) => v.on !== false && !(empty && empty.has(i)) && inRect(v.rect, x, y) && (!v.clip || v.clip.length < 3 || pointInPoly(v.clip, x, y)));
   return list.length ? list[list.length - 1] : null;
+}
+
+// Views of a layout that show nothing: the query index counts the objects each view sees (ix.perView, views in the
+// order of getSheetInfo); a view whose objects are all cut away (a block's clip, XCLIP) shows nothing too, checked
+// along each object's outline with the index's own visibility test when it offers one.
+function emptyKey(ctx) { return ctx.sheetIdx + '|' + (ctx.doc && ctx.doc.modelPaper || 'auto') + '|' + layersVersion(ctx); }
+export function emptyViewsOf(ix, nViews) {
+  const out = new Set();
+  const pv = ix && ix.perView;
+  if (!pv) return out;
+  const precise = typeof ix.geom === 'function' && typeof ix.visible === 'function' && typeof ix.outline === 'function' && !!ix.oView;
+  const shows = new Array(nViews).fill(false);
+  const todo = new Set();
+  for (let i = 0; i < nViews; i++) if (pv[i] > 0) { if (precise) todo.add(i); else shows[i] = true; }
+  for (let id = 0; id < ix.n && todo.size; id++) {
+    const vi = ix.oView[id];
+    if (!todo.has(vi)) continue;
+    let G = null;
+    try { G = ix.geom(id); } catch (e) { G = null; }
+    if (!G || !G.v || !(G.v.s > 0)) { shows[vi] = true; todo.delete(vi); continue; }
+    const v = G.v;
+    let vis = false;
+    for (const pl of ix.outline(id) || []) {
+      for (let k = 0; k < pl.length && !vis; k++) {
+        const a = pl[k], b = pl[k + 1] || a, steps = b === a ? 1 : 16;
+        for (let j = 0; j < steps && !vis; j++) {
+          const X = a[0] + (b[0] - a[0]) * j / steps, Y = a[1] + (b[1] - a[1]) * j / steps;
+          if (ix.visible(G, [(X - v.t[0]) / v.s, (Y - v.t[1]) / v.s])) vis = true;
+        }
+      }
+      if (vis) break;
+    }
+    if (vis) { shows[vi] = true; todo.delete(vi); }
+  }
+  for (let i = 0; i < nViews; i++) if (!shows[i]) out.add(i);
+  return out;
+}
+async function findEmptyViews(ctx) {
+  const s = st(ctx);
+  const key = emptyKey(ctx);
+  if (s.empty && s.empty.key === key) return s.empty.set;
+  if (s.emptyP && s.emptyP.key === key) return s.emptyP.p;
+  const info = sheetInfo(ctx);
+  if (!info || info.kind !== 'layout' || typeof ctx.engine.getQueryIndex !== 'function') return null;
+  const p = (async () => {
+    const ix = await ctx.engine.getQueryIndex(ctx.doc, ctx.sheetIdx, {});
+    const set = emptyViewsOf(ix, info.viewports.length);
+    // a sheet whose every view shows nothing keeps them all listed (nothing better to say)
+    if (set.size === info.viewports.length) set.clear();
+    if (emptyKey(ctx) === key) { s.empty = { key, set }; later(ctx); }
+    return set;
+  })();
+  s.emptyP = { key, p };
+  p.catch(() => { if (s.emptyP && s.emptyP.p === p) s.emptyP = null; });
+  return p;
+}
+const knownEmpty = (ctx) => { const s = st(ctx); return s.empty && s.empty.key === emptyKey(ctx) ? s.empty.set : null; };
+
+// Scale written on the sheet (title block "Original Scale: N.T.S", "As Shown", view titles "SCALE 1:50"), found
+// with Find: whole lines that are only a scale.
+const SCALE_TEXT = /^\s*(?:(?:original\s+)?scale\s*[:=]?\s*)?(n\.?\s?t\.?\s?s\.?|not\s+to\s+scale|as\s+shown|as\s+indicated|1\s*:\s*\d+(?:[.,]\d+)?)\s*(?:@\s*a\d)?\s*$/i;
+export function scaleTextKind(t) {
+  const m = SCALE_TEXT.exec(String(t || ''));
+  if (!m) return null;
+  const v = m[1].replace(/\s+/g, ' ').trim();
+  if (/^n/i.test(v)) return { kind: 'nts', text: v };
+  if (/^as/i.test(v)) return { kind: 'shown', text: v };
+  return { kind: 'ratio', text: v.replace(/\s/g, ''), ratio: parseFloat(v.split(':')[1].replace(',', '.')) };
+}
+async function sheetScaleTexts(ctx) {
+  if (typeof ctx.engine.findText !== 'function') return [];
+  const out = new Map();
+  for (const q of ['N.T.S', 'NTS', 'not to scale', 'as shown', 'as indicated', '1:']) {
+    let res = [];
+    try { res = await ctx.engine.findText(ctx.doc, q, { sheets: [ctx.sheetIdx] }) || []; } catch (e) { res = []; }
+    for (const r of res) {
+      if (r.space && r.space !== 'paper') continue;
+      const k = scaleTextKind(r.text);
+      if (k && !out.has(k.text.toUpperCase())) out.set(k.text.toUpperCase(), k);
+    }
+    await new Promise(r => setTimeout(r, 0));
+  }
+  return [...out.values()];
+}
+// One plain sentence: the scale the sheet's text gives against the views' real scales.
+export function titleScaleNote(found, viewScales) {
+  const list = [...new Set(viewScales)], n = viewScales.length;
+  const views = list.length ? list.slice(0, 4).join(', ').replace(/, ([^,]*)$/, ' and $1') + (list.length > 4 ? ' and more' : '') : '';
+  const viewsPart = views ? `The ${n === 1 ? 'view is' : n + ' views are'} drawn at ${views}: worked out from the drawing itself, so measurements here are exact.` : 'Use the scale bar or measure to read real sizes.';
+  if (!found.length) return list.length ? `The title block may give another scale, or none. ${viewsPart}` : '';
+  const nts = found.find(f => f.kind === 'nts'), shown = found.find(f => f.kind === 'shown'), ratios = found.filter(f => f.kind === 'ratio');
+  const said = found.slice(0, 3).map(f => '“' + f.text + '”').join(' and ');
+  if (nts) return `The title block says ${said} (not to scale). ${viewsPart}`;
+  if (shown && !ratios.length) return `The title block says ${said}: each view has its own scale, listed here. ${viewsPart}`;
+  if (ratios.length && list.length && ratios.every(r => list.includes(r.text))) return `The sheet says ${said}, the same as the ${n === 1 ? 'view' : 'views'} here.`;
+  return `The sheet says ${said}. ${viewsPart}`;
 }
 // Scale of a viewport in plain words. A standard scale (1:100) only when the ratio is one, within 1e-6; any other
 // ratio is never rounded to a standard one: "Not a standard scale" with the exact ratio to 2 decimals.
@@ -69,7 +171,7 @@ function scaleAt(ctx, x, y) {
     }
     return { where: 'Model', ratio: '', upm, space: 'model', vp: null, units };
   }
-  const vp = viewportAt(info, x, y);
+  const vp = viewportAt(info, x, y, knownEmpty(ctx));
   if (vp) { const sc = scaleOf(vp, units); return { where: 'Viewport', ratio: sc.text, standard: sc.standard, upm: vp.perspective ? null : vp.unitsPerMM, space: 'model', vp, units, perspective: !!vp.perspective }; }
   return { where: 'Sheet', ratio: '1:1', upm: 1, space: 'paper', vp: null, units: { name: 'mm', toMeters: 0.001 } };
 }
@@ -145,21 +247,45 @@ function openDetails(ctx) {
     : 'The file does not say which unit it uses. Lengths are shown in drawing units; check one known size (a door, a grid line) against a dimension to be sure.';
   let html = `<div class="sd-units"><span class="sd-big">Units: ${esc(u.long)}</span><p class="tp-note">${unitLine}</p></div>`;
   if (info && info.kind === 'layout') {
-    const vps = (info.viewports || []).filter(v => v.on !== false);
-    html += `<p class="tp-count-line">${vps.length ? (vps.length === 1 ? 'This sheet shows the drawing through 1 view (viewport). Tap it to see where it is.' : `This sheet shows the drawing through ${vps.length} views (viewports). Each view has its own scale. Tap one to see where it is.`) : 'This sheet has no views of the drawing: everything on it is drawn on the paper at real size.'}</p>`;
-    html += '<ul class="tp-list sd-vps">' + vps.map((v, i) => {
-      const sc = scaleOf(v, unitsOf(ctx));
-      const head = sc.standard || v.perspective ? sc.text : 'Not a standard scale';
-      const sub = (sc.standard || v.perspective ? '' : 'About ' + sc.text + '. ') + (sc.plain ? sc.plain + '.' : '') + (v.twistRad ? ' Turned ' + fmtNum(v.twistRad * 180 / Math.PI, 1) + '°.' : '');
-      return `<li><button type="button" class="sd-vp${sc.standard ? '' : ' odd'}" data-i="${i}">${iconHTML('target')}<span class="sd-vp-t"><strong>View ${i + 1}: ${esc(head)}</strong><span>${esc(sub)}</span></span>${iconHTML('chev-right')}</button></li>`;
-    }).join('') + '</ul>';
-    if (vps.some(v => !scaleOf(v, unitsOf(ctx)).standard && !v.perspective)) html += '<p class="tp-note">A view that is not at a standard scale was zoomed by hand in AutoCAD. Measurements are still exact: this tool works them out from the real drawing.</p>';
-    box.innerHTML = html;
-    box.querySelectorAll('.sd-vp').forEach(b => b.addEventListener('click', () => {
-      const v = vps[+b.dataset.i];
-      flashViewport(ctx, v);
-      ctx.viewer.zoomTo(v.rect, { margin: 32 });
-    }));
+    const vps = (info.viewports || []).map((v, i) => ({ v, i })).filter(x => x.v.on !== false);
+    let empty = knownEmpty(ctx), showEmpty = false, tbNote = null;
+    const draw = () => {
+      const shown = vps.filter(x => !(empty && empty.has(x.i)));
+      const hid = vps.filter(x => empty && empty.has(x.i));
+      let h = html;
+      h += `<p class="tp-count-line">${shown.length ? (shown.length === 1 ? 'This sheet shows the drawing through 1 view (viewport). Tap it to see where it is.' : `This sheet shows the drawing through ${shown.length} views (viewports). Each view has its own scale. Tap one to see where it is.`) : 'This sheet has no views of the drawing: everything on it is drawn on the paper at real size.'}</p>`;
+      const row = (x, n) => {
+        const v = x.v, sc = scaleOf(v, unitsOf(ctx));
+        const head = sc.standard || v.perspective ? sc.text : 'Not a standard scale';
+        const isEmpty = !!(empty && empty.has(x.i));
+        const sub = (isEmpty ? 'Shows nothing on this sheet. ' : '') + (sc.standard || v.perspective ? '' : 'About ' + sc.text + '. ') + (sc.plain ? sc.plain + '.' : '') + (v.twistRad ? ' Turned ' + fmtNum(v.twistRad * 180 / Math.PI, 1) + '°.' : '');
+        return `<li><button type="button" class="sd-vp${sc.standard ? '' : ' odd'}${isEmpty ? ' empty' : ''}" data-i="${x.i}">${iconHTML('target')}<span class="sd-vp-t"><strong>${isEmpty ? 'Empty view' : 'View ' + n}: ${esc(head)}</strong><span>${esc(sub)}</span></span>${iconHTML('chev-right')}</button></li>`;
+      };
+      h += '<ul class="tp-list sd-vps">' + shown.map((x, k) => row(x, k + 1)).join('') + (showEmpty ? hid.map(x => row(x, 0)).join('') : '') + '</ul>';
+      if (!empty && vps.length > 1) h += '<p class="tp-note sd-check">Checking which views show something...</p>';
+      if (hid.length) h += `<p class="tp-note sd-empty-n"><span>${hid.length} empty ${hid.length === 1 ? 'view' : 'views'} hidden: ${hid.length === 1 ? 'it shows' : 'they show'} nothing on this sheet.</span><button class="btn small ghost sd-empty-b" type="button">${showEmpty ? 'Hide' : 'Show'}</button></p>`;
+      if (tbNote) h += `<p class="sd-tb">${esc(tbNote)}</p>`;
+      if (shown.some(x => !scaleOf(x.v, unitsOf(ctx)).standard && !x.v.perspective)) h += '<p class="tp-note">A view that is not at a standard scale was zoomed by hand in AutoCAD. Measurements are still exact: this tool works them out from the real drawing.</p>';
+      box.innerHTML = h;
+      box.querySelectorAll('.sd-vp').forEach(b => b.addEventListener('click', () => {
+        const v = info.viewports[+b.dataset.i];
+        flashViewport(ctx, v);
+        ctx.viewer.zoomTo(v.rect, { margin: 32 });
+      }));
+      const eb = box.querySelector('.sd-empty-b');
+      if (eb) eb.onclick = () => { showEmpty = !showEmpty; draw(); };
+    };
+    draw();
+    const viewScales = () => vps.filter(x => !(empty && empty.has(x.i)) && !x.v.perspective).map(x => scaleOf(x.v, unitsOf(ctx)).text).filter(Boolean);
+    (async () => {
+      if (vps.length > 1) { try { empty = (await findEmptyViews(ctx)) || new Set(); } catch (e) { console.warn(e); empty = new Set(); } }
+      else empty = empty || new Set();
+      draw();
+      let found = [];
+      try { found = await sheetScaleTexts(ctx); } catch (e) { found = []; }
+      tbNote = titleScaleNote(found, viewScales()) || null;
+      draw();
+    })();
   } else {
     html += '<p class="tp-count-line">The Model sheet shows the whole drawing. It is not printed to a fixed scale, so use the scale bar or measure to read real sizes.</p>';
     box.innerHTML = html;

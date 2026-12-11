@@ -19,6 +19,7 @@ import { IDENT, mmul, apply, translate, scale, rotZ, ocsMatrix } from '../math3.
 import { decodeTextCodes, mtextPlain } from '../text.js';
 import { rootSpaces } from './layers.js';
 import { sheetParts, partShows } from './findtext.js';
+import { blockLabel } from './names.js';
 
 function attValue(a) {
   try {
@@ -132,7 +133,8 @@ export function countBlocks(doc, scene, states, o = {}) {
     let r = rows.get(it.name);
     if (!r) {
       const b = drawing.blocks.get(it.name);
-      r = { name: it.name, displayName: displayName(it.name, b), count: 0, top: 0, nested: 0, hidden: 0, paperSpace: 0, all: 0, overlapping: 0, bySheet: {}, layers: [], attributes: {}, variants: [], anonymous: /^\*/.test(it.name), dynamic: false, _layers: new Set(), _var: new Set(), _at: new Set() };
+      const lb = blockLabel(it.name);
+      r = { name: it.name, displayName: displayName(it.name, b), label: lb.label, from: lb.from, inside: lb.inside, unnamed: lb.unnamed, empty: !b || !(b.entities || []).length, count: 0, top: 0, nested: 0, hidden: 0, paperSpace: 0, all: 0, overlapping: 0, bySheet: {}, layers: [], attributes: {}, variants: [], anonymous: /^\*/.test(it.name), dynamic: false, _layers: new Set(), _var: new Set(), _at: new Set() };
       rows.set(it.name, r);
     }
     if (it.dynamic) { r.dynamic = true; r._var.add(it.blockName); }
@@ -165,11 +167,9 @@ export function countBlocks(doc, scene, states, o = {}) {
   return res;
 }
 
-// Name to show: bound xref blocks "XREF$0$NAME" show as NAME (from XREF); anonymous blocks say so.
-function displayName(name, b) {
-  const m = /^(.+?)\$\d+\$(.+)$/.exec(name);
-  if (m) return `${m[2]} (from ${m[1]})`;
-  if (/^\*U/i.test(name)) return `${name} (unnamed block)`;
-  if (b && b.description) return name;
-  return name;
+// Name to show: the symbol's own name (bound xref blocks "XREF$0$INNER$0$NAME" show as NAME (from XREF)); symbols
+// with only a code for a name (*U191, A$C69EE63EB) show as "Unnamed symbol". The real name stays in name.
+function displayName(name) {
+  const lb = blockLabel(name);
+  return lb.from ? `${lb.label} (from ${lb.from})` : lb.label;
 }

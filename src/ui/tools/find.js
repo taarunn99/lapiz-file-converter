@@ -1,8 +1,13 @@
 // Find: search all the words on every sheet (text, notes, symbol values, dimension text, tables). Results are
-// grouped by sheet; tapping one goes to it and makes it pulse. Next and previous step through them in order.
-import { esc, el, fmtNum } from './util.js';
+// grouped by sheet, the sheet on screen first; tapping one goes to it and makes it pulse. Next and previous step
+// through them in order. In each sheet the exact word comes first ("D-11"), then the places where the words are
+// inside a longer word ("WD-110"), under their own heading, and the count line gives both numbers. "Exact word"
+// keeps only the exact ones; it is off at first, so a part of a word ("toil") still finds "TOILET".
+import { esc, fmtNum } from './util.js';
 import { iconHTML } from './icons.js';
-import { isVisible } from './layers.js';
+import { isVisible, layerShortName } from './layers.js';
+import { isWholeWord } from '../../core/catalog/words.js';
+import './lists.css';
 
 const S = new WeakMap();
 const st = (ctx) => { let s = S.get(ctx); if (!s) { s = { q: '', matchCase: false, wholeWord: false, skipHidden: true, results: [], cur: -1, pulse: null, raf: 0, timer: 0, busy: false }; S.set(ctx, s); } return s; };
@@ -25,18 +30,33 @@ async function run(ctx) {
   s.busy = true; drawList(ctx);
   await new Promise(r => setTimeout(r, 0));
   let res = [];
-  // the engine skips layers hidden on screen; to include them, every layer is asked for
-  const o = { matchCase: s.matchCase, wholeWord: s.wholeWord };
+  // the engine skips layers hidden on screen; to include them, every layer is asked for. Every match is asked for;
+  // exact words and parts of longer words are told apart here.
+  const o = { matchCase: s.matchCase, wholeWord: false };
   if (!s.skipHidden) o.layerOverrides = { '*': true };
   try { res = await ctx.engine.findText(ctx.doc, q, o) || []; } catch (e) { console.error(e); }
   if (q !== s.q.trim()) return; // typed on meanwhile
   const hiddenCount = s.skipHidden ? res.filter(r => hiddenLayer(ctx, r.layer)).length : 0;
   if (s.skipHidden) res = res.filter(r => !hiddenLayer(ctx, r.layer));
-  // sheet order, then top to bottom, left to right on the sheet
-  res.sort((a, b) => a.sheetIdx - b.sheetIdx || (b.ymm - a.ymm) || (a.xmm - b.xmm));
-  s.results = res; s.hiddenCount = hiddenCount; s.cur = -1; s.busy = false;
+  for (const r of res) r.exact = exactOf(r);
+  const partCount = res.filter(r => !r.exact).length;
+  if (s.wholeWord) res = res.filter(r => r.exact);
+  res = rank(res, ctx.sheetIdx);
+  s.results = res; s.hiddenCount = hiddenCount; s.partCount = partCount; s.cur = -1; s.busy = false;
   drawList(ctx);
   ctx.viewer.requestOverlay();
+}
+
+// The found characters are a whole word (not inside a longer word such as "WD-110" for "D-11").
+export function exactOf(r) {
+  if (!Array.isArray(r.match) || !(r.match[1] > r.match[0])) return true;
+  return isWholeWord(r.text, r.match[0], r.match[1]);
+}
+// Order of the results: the sheet on screen first, then the other sheets in order; on each sheet the exact words
+// first, then the parts of longer words; each top to bottom, left to right on the sheet.
+export function rank(res, here) {
+  const so = (i) => (i === here ? -1 : i);
+  return res.slice().sort((a, b) => so(a.sheetIdx) - so(b.sheetIdx) || (b.exact !== false) - (a.exact !== false) || (b.ymm - a.ymm) || (a.xmm - b.xmm));
 }
 
 function highlight(r, q, matchCase) {
@@ -62,11 +82,16 @@ function drawList(ctx) {
   const R = s.results;
   if (!R.length) {
     count.textContent = '';
-    list.innerHTML = `<li class="tp-empty"><strong>“${esc(q)}” was not found</strong><span>${s.hiddenCount ? `${s.hiddenCount} more ${s.hiddenCount === 1 ? 'is' : 'are'} on hidden layers. ` : ''}Check the spelling, or switch off Match case and Whole word.</span></li>`;
+    const parts = s.wholeWord && s.partCount ? `It is inside a longer word ${s.partCount} ${s.partCount === 1 ? 'time' : 'times'}: switch off Exact word to see ${s.partCount === 1 ? 'it' : 'them'}. ` : '';
+    list.innerHTML = `<li class="tp-empty"><strong>“${esc(q)}” was not found${s.wholeWord ? ' as an exact word' : ''}</strong><span>${parts}${s.hiddenCount ? `${s.hiddenCount} more ${s.hiddenCount === 1 ? 'is' : 'are'} on hidden layers. ` : ''}${parts ? '' : `Check the spelling${s.matchCase || s.wholeWord ? ', or switch off Match case and Exact word' : ''}.`}</span></li>`;
     return;
   }
   const sheets = new Set(R.map(r => r.sheetIdx));
-  count.textContent = `${fmtNum(R.length, 0)} found on ${sheets.size} ${sheets.size === 1 ? 'sheet' : 'sheets'}` + (s.hiddenCount ? `, ${s.hiddenCount} more on hidden layers` : '');
+  const nExact = R.filter(r => r.exact !== false).length, nPart = R.length - nExact;
+  count.textContent = `${fmtNum(R.length, 0)} found on ${sheets.size} ${sheets.size === 1 ? 'sheet' : 'sheets'}`
+    + (nPart && nExact ? `: ${fmtNum(nExact, 0)} as the exact word, ${fmtNum(nPart, 0)} inside a longer word` : nPart ? `, all inside a longer word` : '')
+    + (s.wholeWord && s.partCount ? `. ${fmtNum(s.partCount, 0)} more inside a longer word` : '')
+    + (s.hiddenCount ? `, ${s.hiddenCount} more on hidden layers` : '');
   box.querySelector('.fd-pos').textContent = s.cur >= 0 ? `${s.cur + 1} of ${R.length}` : `${R.length}`;
   let html = '', last = -1;
   R.forEach((r, i) => {
@@ -77,7 +102,12 @@ function drawList(ctx) {
       const kind = ctx.doc.sheets[r.sheetIdx] && ctx.doc.sheets[r.sheetIdx].kind === 'model' ? 'model' : 'layout';
       html += `<li class="fd-group"><p class="tp-group-h">${iconHTML(kind)}<span>${esc(sheetName(ctx, r.sheetIdx))}</span><span class="tp-pill">${n}</span>${r.sheetIdx === ctx.sheetIdx ? '<span class="fd-here">On screen</span>' : ''}</p><ul class="tp-list">`;
     }
-    html += `<li><button type="button" class="fd-item${i === s.cur ? ' cur' : ''}" data-i="${i}" aria-current="${i === s.cur}"><span class="fd-t">${highlight(r, q, s.matchCase)}</span><span class="fd-l">Layer ${esc(r.layer || '0')}</span></button></li>`;
+    // the first part of a longer word on this sheet: a heading
+    if (r.exact === false && (i === 0 || R[i - 1].sheetIdx !== r.sheetIdx || R[i - 1].exact !== false)) {
+      const n = R.filter(x => x.sheetIdx === r.sheetIdx && x.exact === false).length;
+      html += `<li class="fd-sub">Inside a longer word (${n})</li>`;
+    }
+    html += `<li><button type="button" class="fd-item${i === s.cur ? ' cur' : ''}" data-i="${i}" aria-current="${i === s.cur}"><span class="fd-t">${highlight(r, q, s.matchCase)}</span><span class="fd-l" title="${esc('Layer ' + (r.layer || '0'))}">Layer ${esc(layerShortName(r.layer || '0'))}</span></button></li>`;
   });
   html += '</ul></li>';
   list.innerHTML = html;
@@ -147,7 +177,7 @@ export default {
       <label class="tp-search">${iconHTML('search')}<input type="search" enterkeyhint="search" placeholder="Search text on every sheet" aria-label="Search text" autocomplete="off" spellcheck="false"></label>
       <div class="fd-opts">
         <label class="fd-opt"><input type="checkbox" class="fd-case"><span>Match case</span></label>
-        <label class="fd-opt"><input type="checkbox" class="fd-word"><span>Whole word</span></label>
+        <label class="fd-opt" title="Only the exact word: D-11 finds D-11 but not WD-110"><input type="checkbox" class="fd-word"><span>Exact word</span></label>
         <label class="fd-opt"><input type="checkbox" class="fd-hid"><span>Skip hidden layers</span></label>
       </div>
       <div class="fd-bar"><p class="tp-count-line fd-count" role="status" aria-live="polite"></p>

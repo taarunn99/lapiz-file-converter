@@ -1,0 +1,59 @@
+/* Layers, Symbols, Find and Scale panels: parts added for readable names (u5-lists). Loaded after tools.css. */
+
+/* ---------- layers ---------- */
+.ly-full { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ink-2); min-height: 36px; cursor: pointer; }
+.ly-full input { width: 18px; height: 18px; accent-color: var(--blue); margin: 0; flex: none; }
+.ly-bulk { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; background: var(--blue-50); border: 1px solid var(--blue-100); border-radius: 12px; }
+.ly-bulk[hidden] { display: none; }
+.ly-bulk-n { font-size: 13px; color: var(--ink); font-variant-numeric: tabular-nums; }
+.ly-bulk-b { display: flex; gap: 8px; }
+.ly-bulk-b .btn { flex: 1 1 0; min-width: 0; min-height: 40px; padding-left: 8px; padding-right: 8px; white-space: nowrap; }
+.ly-undo { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 13px; color: var(--mint-ink, #1d6b4f); background: var(--mint-50, #eaf7f1); border-radius: 10px; padding: 4px 4px 4px 10px; }
+.ly-undo[hidden] { display: none; }
+.ly-undo .btn { flex: none; min-height: 36px; }
+.ly-list .ly-group { border-top: 0; }
+.ly-g-h { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 6px; padding: 12px 2px 4px; font-size: 12px; color: var(--ink-2); }
+.ly-g-t { font-weight: 500; }
+.ly-g-n { font-weight: 600; color: var(--ink-2); overflow-wrap: anywhere; }
+.ly-g-h .tp-pill { margin-left: auto; align-self: center; }
+.ly-list .ly-row { display: block; min-height: 0; }
+.ly-main { display: flex; align-items: center; gap: 6px; min-height: 48px; }
+.ly-main .tp-swatch { margin-left: -2px; }
+.ly-list .ly-name {
+  font: inherit; flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; text-align: left;
+  padding: 4px 2px; border: 0; background: transparent; color: var(--ink); cursor: pointer; border-radius: 8px;
+}
+.ly-list .ly-name:hover { background: var(--blue-50); }
+.ly-list .ly-n { max-width: 100%; font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ly-sub { max-width: 100%; font-size: 11.5px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ly-list .ly-row.off .ly-sub { color: #98a2b8; }
+.ly-list .ly-row.open { background: var(--bg); border-radius: 12px; border-top-color: transparent; }
+.ly-list .ly-row.open + li { border-top-color: transparent; }
+.ly-det { display: flex; flex-direction: column; gap: 6px; padding: 2px 10px 12px 52px; }
+.ly-line { font-size: 13px; overflow-wrap: anywhere; line-height: 1.4; }
+.ly-line span { display: inline-block; min-width: 84px; color: var(--ink-2); margin-right: 6px; }
+.ly-line b { font-weight: 600; }
+.ly-det-b { display: flex; gap: 8px; flex-wrap: wrap; }
+.ly-det-b .btn { min-height: 40px; }
+.tools-compact .ly-det { padding-left: 10px; }
+
+/* ---------- symbols ---------- */
+.bk-row .bk-head { align-items: center; }
+.bk-pic { width: 44px; height: 44px; flex: none; border: 1px solid var(--line); border-radius: 8px; background: #fff; display: block; }
+.bk-pic.empty { background: repeating-linear-gradient(45deg, #fff, #fff 5px, var(--bg) 5px, var(--bg) 10px); }
+.bk-tx { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.bk-tx .bk-name { font-weight: 600; }
+.bk-from { font-size: 11.5px; color: var(--ink-2); overflow-wrap: anywhere; }
+.bk-why { font-size: 11.5px; color: var(--gold-ink); overflow-wrap: anywhere; }
+.bk-why mark { background: #f6dc8c; color: var(--ink); border-radius: 3px; padding: 0 1px; }
+.bk-big { width: 140px; height: 140px; border: 1px solid var(--line); border-radius: 10px; background: #fff; align-self: flex-start; }
+
+/* ---------- find ---------- */
+.fd-sub { font-size: 11.5px; font-weight: 600; color: var(--ink-2); padding: 8px 8px 4px; border-top: 1px dashed var(--line-2) !important; }
+.fd-part { font-size: 11.5px; color: var(--gold-ink); }
+
+/* ---------- scale ---------- */
+.sd-empty-n { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.sd-empty-n .btn { flex: none; min-height: 36px; }
+.sd-vp.empty .sd-vp-t strong { color: var(--ink-2); }
+.sd-tb { font-size: 13px; line-height: 1.45; color: var(--ink); background: var(--gold-50, #fbf6e8); border: 1px solid var(--gold-100, #f1e4bf); border-radius: 10px; padding: 8px 10px; }

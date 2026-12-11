@@ -4,8 +4,7 @@
 // layouts, paper space and each viewport (inside the viewport's clip, not on a layer frozen in that viewport, inside
 // block clips and the printed area). Sheet coordinates are mm from the lower left corner of the sheet, y up.
 import { projector, opsTo2D } from '../../render/render.js';
-
-const WORD = /[\p{L}\p{N}_]/u;
+import { WORD } from './words.js';
 
 // ---------- text lines from prims ----------
 // Text prims are runs (one font, one format); runs of the same object on one baseline are joined into a line.
