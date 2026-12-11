@@ -661,7 +661,8 @@ export function buildDrawing(db, fonts, extra = {}) {
   function lwpoly(out, ctx, e) {
     const props = resolve(e, ctx); if (!visible(e, ctx, props)) return;
     const M = mmul(ctx.M, ocsMatrix(e.extrusionDirection));
-    const closed = !!(e.flag & 0x200) || !!(e.flag & 1);
+    // bit 512 is closed; bit 1 only says an extrusion is stored (LibreDWG gives DXF files the same bits)
+    const closed = !!(e.flag & 0x200);
     const verts = e.vertices || [];
     const varW = verts.some(v => (v.startWidth || 0) !== (v.endWidth || 0) || ((v.startWidth || 0) !== (verts[0].startWidth || 0)));
     const constW = e.constantWidth > 0 ? e.constantWidth : (verts.length && verts[0].startWidth > 0 && !varW ? verts[0].startWidth : 0);
