@@ -1,5 +1,9 @@
-// Block counts (engine.countBlocks), as AutoCAD's COUNT / BCOUNT count them:
-// - every block reference is counted, also references nested inside other blocks (top and nested are given apart);
+// Block counts (engine.countBlocks). count is AutoCAD's COUNT number: block references in MODEL SPACE that are
+// visible (not hidden by layers), nested references included; xrefs and paper space left out. Further fields give
+// the rest: hidden (model space references hidden by layers), paperSpace (visible references in paper space), all
+// (every reference anywhere, hidden or not), bySheet, overlapping (references lying exactly on another reference of
+// the same block: same insertion point, scale, rotation and mirror; AutoCAD COUNT flags these).
+// - references nested inside other blocks are counted (top and nested are given apart);
 // - a block array (MINSERT) counts rows x columns references;
 // - a dynamic block whose grips were used is stored as an anonymous block (*U...): it is counted under the dynamic
 //   block it came from (ACDB_BLOCKREPRESENTATION_DATA, read in rawdyn.js); an anonymous block with no such link keeps
@@ -65,10 +69,10 @@ export function blockInstances(drawing, o = {}) {
         Mi = mmul(Mi, rotZ(e.rotation || 0));
         if (rows > 1 || cols > 1) Mi = mmul(Mi, translate(c * (e.columnSpacing || 0), r * (e.rowSpacing || 0), 0));
         const pos = apply(Mi, 0, 0, 0);
-        out.push({ name, blockName: e.name, handle: e.handle != null ? String(e.handle) : null, layer, chain, depth, root, pos, attrs, copy: rows * cols > 1 ? [r, c] : null, dynamic: name !== e.name });
+        const Ms = mmul(Mi, scale(e.xScale || 1, e.yScale || 1, e.zScale || 1));
+        out.push({ name, blockName: e.name, handle: e.handle != null ? String(e.handle) : null, layer, chain, depth, root, pos, M: Ms, attrs, copy: rows * cols > 1 ? [r, c] : null, dynamic: name !== e.name });
         if (b && !isXrefBlock(b) || (b && o.includeXrefs)) {
-          let Mb = mmul(Mi, scale(e.xScale || 1, e.yScale || 1, e.zScale || 1));
-          Mb = mmul(Mb, translate(-bp.x, -bp.y, -(bp.z || 0)));
+          const Mb = mmul(Ms, translate(-bp.x, -bp.y, -(bp.z || 0)));
           walk(b.entities, Mb, layer, chain.concat(layer), depth + 1, root, stack.concat(e.name));
         }
       }
@@ -78,7 +82,8 @@ export function blockInstances(drawing, o = {}) {
   return out;
 }
 
-// states: layer states (layers.js layerStates) of the view. sheets: list of sheet indices for bySheet.
+// states: layer states (layers.js layerStates) of the view. o: { sheetIdx, allSpaces, includeHidden, keepEmpty,
+// includeXrefs }. Rows with count 0 are left out unless keepEmpty.
 export function countBlocks(doc, scene, states, o = {}) {
   const drawing = doc.drawing;
   if (!drawing._catInstances || drawing._catInstancesX !== !!o.includeXrefs) {
@@ -122,23 +127,28 @@ export function countBlocks(doc, scene, states, o = {}) {
     bySheetSets.set(idx, seen);
   }
   const rows = new Map();
+  const tol = (v) => Math.round(v * 1e6) / 1e6;
   inst.forEach((it, k) => {
     let r = rows.get(it.name);
     if (!r) {
       const b = drawing.blocks.get(it.name);
-      r = { name: it.name, displayName: displayName(it.name, b), count: 0, top: 0, nested: 0, visible: 0, bySheet: {}, layers: [], attributes: {}, variants: [], anonymous: /^\*/.test(it.name), dynamic: false, _layers: new Set(), _var: new Set() };
+      r = { name: it.name, displayName: displayName(it.name, b), count: 0, top: 0, nested: 0, hidden: 0, paperSpace: 0, all: 0, overlapping: 0, bySheet: {}, layers: [], attributes: {}, variants: [], anonymous: /^\*/.test(it.name), dynamic: false, _layers: new Set(), _var: new Set(), _at: new Set() };
       rows.set(it.name, r);
     }
-    const onSheet = o.sheetIdx != null ? bySheetSets.get(o.sheetIdx).has(k) : true;
     if (it.dynamic) { r.dynamic = true; r._var.add(it.blockName); }
     for (const [idx, set] of bySheetSets) if (set.has(k)) r.bySheet[idx] = (r.bySheet[idx] || 0) + 1;
-    const vis = shown(it);
-    if (vis) r.visible++;
-    if (!onSheet) return;
-    if (o.visibleOnly && !vis) return;
+    const vis = shown(it), inModel = it.root === msRoot;
+    r.all++;
+    if (inModel && !vis) r.hidden++;
+    if (!inModel && vis) r.paperSpace++;
+    // the counted set: AutoCAD COUNT (model space, visible), or what one sheet shows
+    const counted = o.sheetIdx != null ? bySheetSets.get(o.sheetIdx).has(k) : (o.allSpaces ? (vis || o.includeHidden) : inModel && (vis || o.includeHidden));
+    if (!counted) return;
     r.count++;
     if (it.depth) r.nested++; else r.top++;
     r._layers.add(it.layer);
+    const at = it.root.handle + '|' + it.M.map(tol).join(',');
+    if (r._at.has(at)) r.overlapping++; else r._at.add(at);
     for (const a of it.attrs) {
       const t = r.attributes[a.tag] || (r.attributes[a.tag] = {});
       t[a.value] = (t[a.value] || 0) + 1;
@@ -147,8 +157,8 @@ export function countBlocks(doc, scene, states, o = {}) {
   const res = [];
   for (const r of rows.values()) {
     r.layers = [...r._layers].sort(); r.variants = [...r._var].sort();
-    delete r._layers; delete r._var;
-    if (o.sheetIdx != null && !r.count) continue;
+    delete r._layers; delete r._var; delete r._at;
+    if (!r.count && (o.sheetIdx != null || !o.keepEmpty)) continue;
     res.push(r);
   }
   res.sort((a, b) => b.count - a.count || String(a.displayName).localeCompare(String(b.displayName)));

@@ -1068,14 +1068,13 @@ function drawTarget(doc, idx, o) {
   if (!view && !hasPrintOptions(o)) return { drawing: doc.drawing, sheet: doc.sheetsRaw[idx], opts: renderOpts(doc, idx, o) };
   const opts = renderOpts(doc, idx, o);
   if (view) opts.geometry = view.geometry(opts.geometry, idx);
-  if (hasPrintOptions(o)) opts.geometry = printGeometry(opts.geometry, doc.sheetsRaw[idx], o).geometry;
-  return { drawing: view ? view.drawing : doc.drawing, sheet: view ? view.sheet(idx) : doc.sheetsRaw[idx], opts };
+  const sheet = view ? view.sheet(idx) : doc.sheetsRaw[idx];
+  if (hasPrintOptions(o)) opts.geometry = printGeometry(opts.geometry, doc.sheetsRaw[idx], o, paperOf(sheet)).geometry;
+  return { drawing: view ? view.drawing : doc.drawing, sheet, opts };
 }
+const paperOf = (sheet) => () => (sheet.kind === 'model' ? [] : sheet._paper || (sheet._paper = sheet.getPaperPrims()));
 // Page size [w, h] mm of an export with print options.
-function exportSize(doc, idx, o) {
-  const g = printGeometry(geometry(doc, idx, o.modelPaper || doc.modelPaper || 'auto'), doc.sheetsRaw[idx], o);
-  return g.paper;
-}
+function exportSize(doc, idx, o) { return printInfo(doc, idx, o).paper; }
 // The layer view for overrides ov (null = the drawing as saved). Up to 3 views are kept per drawing.
 function viewFor(doc, o) {
   const ov = o && Object.prototype.hasOwnProperty.call(o, 'layerOverrides') ? normalizeOverrides(doc.drawing, o.layerOverrides) : doc.layerOverrides || null;
@@ -1151,12 +1150,25 @@ export function isolateLayers(doc, names) {
 // space }], xmm/ymm: centre of the found characters, sheet mm from the lower left corner, y up (the frame of
 // render.js and of the PDF); box: the 4 corners of the found characters; one entry per place each match is visible.
 // o: { matchCase, wholeWord, sheets: [idx...] (default all), layerOverrides }.
+// More options (AutoCAD FIND): wildcards (* any characters, ? one character), includeText (TEXT, MTEXT),
+// includeAttributes, includeDimensions, includeTables, includeLeaders, includeOle (pasted schedules), includeBlocks
+// (text inside block references), includeXrefs (all default true), ignoreHidden (default true; false also finds text
+// on layers that are off, frozen or not printed: those results have hidden: true and the position they would have).
 export function findText(doc, query, o = {}) {
-  return catalogFind(doc, sceneOf(doc, o), fonts, query, o);
+  const res = catalogFind(doc, sceneOf(doc, o), fonts, query, o);
+  if (o.ignoreHidden === false) {
+    const all = catalogFind(doc, sceneOf(doc, { layerOverrides: { '*': true } }), fonts, query, o);
+    const key = (r) => [r.sheetIdx, r.handle, r.viewportId, r.match[0], r.text, r.xmm.toFixed(3), r.ymm.toFixed(3)].join('|');
+    const seen = new Set(res.map(key));
+    for (const r of all) if (!seen.has(key(r))) res.push({ ...r, hidden: true });
+  }
+  return res;
 }
-// Block counts: [{ name, displayName, count, top, nested, visible, bySheet: { [idx]: n }, layers, attributes:
-// { [tag]: { [value]: n } }, variants (*U names grouped here), anonymous, dynamic }]. o: { sheetIdx (null = whole
-// drawing), visibleOnly, includeXrefs, layerOverrides }.
+// Block counts: [{ name, displayName, count, top, nested, hidden, paperSpace, all, overlapping, bySheet: { [idx]: n },
+// layers, attributes: { [tag]: { [value]: n } }, variants (*U names grouped here), anonymous, dynamic }].
+// count = AutoCAD COUNT: visible references in model space, nested included (MINSERT rows x columns), xrefs left out.
+// o: { sheetIdx (count = what that sheet shows), allSpaces (count model and paper space), includeHidden,
+// keepEmpty, includeXrefs, layerOverrides }. See src/core/catalog/blocks.js.
 export function countBlocks(doc, o = {}) {
   const sc = sceneOf(doc, o);
   const ov = sc.view ? sc.view.ov : null;
@@ -1165,6 +1177,9 @@ export function countBlocks(doc, o = {}) {
 // Print geometry facts for an export with print options: { paper: [w, h], k (printed mm per sheet mm), offset,
 // window, unitsPerMM, scaleExact }.
 export function printInfo(doc, idx, o = {}) {
-  const r = printGeometry(geometry(doc, idx, o.modelPaper || doc.modelPaper || 'auto'), doc.sheetsRaw[idx], o);
-  return { paper: r.paper, k: r.k, offset: r.offset, window: r.window, unitsPerMM: r.unitsPerMM, scaleExact: r.scaleExact };
+  const view = viewFor(doc, { ...o, layerOverrides: o.layerOverrides || null });
+  let g = geometry(doc, idx, o.modelPaper || doc.modelPaper || 'auto');
+  if (view) g = view.geometry(g, idx);
+  const r = printGeometry(g, doc.sheetsRaw[idx], o, paperOf(view ? view.sheet(idx) : doc.sheetsRaw[idx]));
+  return { paper: r.paper, k: r.k, offset: r.offset, window: r.window, unitsPerMM: r.unitsPerMM, scaleExact: r.scaleExact, area: r.area, centered: r.centered };
 }

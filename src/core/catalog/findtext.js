@@ -209,35 +209,24 @@ export function partShows(part, p, x, y) {
 }
 
 // ---------- search ----------
-function lowerMap(s) {
-  // per character lower case with the index of each lower case character in s
-  let out = '';
-  const idx = [];
-  let i = 0;
-  for (const ch of s) {
-    const l = ch.toLowerCase();
-    for (let k = 0; k < l.length; k++) idx.push(i);
-    out += l;
-    i += ch.length;
-  }
-  idx.push(s.length);
-  return { s: out, idx };
+// RegExp for the query: plain text, or with wildcards * (any characters) and ? (one character)
+function queryRegex(q, o) {
+  const esc = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const src = o.wildcards ? q.split(/([*?])/).map(t => (t === '*' ? '[^]*?' : t === '?' ? '.' : esc(t))).join('') : esc(q);
+  return new RegExp(src, 'gu' + (o.matchCase ? '' : 'i'));
 }
-function matches(line, q, o) {
+function matches(line, re, o) {
   const res = [];
-  const hay = o.matchCase ? { s: line.s, idx: null } : lowerMap(line.s);
-  const needle = o.matchCase ? q : q.toLowerCase();
-  if (!needle) return res;
-  let from = 0;
-  for (;;) {
-    const k = hay.s.indexOf(needle, from);
-    if (k < 0) break;
-    from = k + 1;
-    const i0 = hay.idx ? hay.idx[k] : k, i1 = hay.idx ? hay.idx[k + needle.length] : k + needle.length;
+  re.lastIndex = 0;
+  let m;
+  while ((m = re.exec(line.s))) {
+    const i0 = m.index, i1 = m.index + m[0].length;
+    if (i1 === i0) { re.lastIndex++; continue; }
+    re.lastIndex = i0 + 1;
     if (o.wholeWord) {
-      const before = line.s.slice(0, i0), after = line.s.slice(i1);
-      const b = [...before].pop(), a = [...after][0];
-      if ((b && WORD.test(b) && WORD.test([...line.s.slice(i0)][0])) || (a && WORD.test(a) && WORD.test([...line.s.slice(0, i1)].pop()))) continue;
+      const b = [...line.s.slice(0, i0)].pop(), a = [...line.s.slice(i1)][0];
+      const first = [...m[0]][0], last = [...m[0]].pop();
+      if ((b && WORD.test(b) && WORD.test(first)) || (a && WORD.test(a) && WORD.test(last))) continue;
     }
     res.push([i0, i1]);
   }
@@ -294,12 +283,24 @@ export function findText(doc, scene, fonts, query, o = {}) {
   if (!q) return [];
   const own = ownerIndex(doc.drawing);
   const out = [];
+  const re = queryRegex(q, o);
+  const want = (kind, inBlock, layer) => {
+    if (o.includeText === false && (kind === 'text' || kind === 'mtext')) return false;
+    if (o.includeAttributes === false && /^attribute/.test(kind)) return false;
+    if (o.includeDimensions === false && kind === 'dimension') return false;
+    if (o.includeTables === false && kind === 'table') return false;
+    if (o.includeLeaders === false && (kind === 'multileader' || kind === 'leader')) return false;
+    if (o.includeOle === false && kind === KIND.OLE2FRAME) return false;
+    if (o.includeBlocks === false && inBlock) return false;
+    if (o.includeXrefs === false && /\|/.test(layer)) return false;
+    return true;
+  };
   const sheets = o.sheets && o.sheets.length ? o.sheets : doc.sheets.map(s => s.index);
   for (const idx of sheets) {
     for (const part of sheetParts(doc, idx, scene)) {
       const lines = linesOf(part.prims, fonts);
       for (const line of lines) {
-        const ms = matches(line, q, o);
+        const ms = matches(line, re, o);
         if (!ms.length) continue;
         for (const [i0, i1] of ms) {
           const [a0, a1] = spanOf(line, i0, i1, fonts);
@@ -313,14 +314,17 @@ export function findText(doc, scene, fonts, query, o = {}) {
           const ent = hk ? own.byHandle.get(hk) : null;
           const owner = hk ? own.ownerOf.get(hk) : null;
           const top = owner || ent;
+          const kind = p.ole ? KIND.OLE2FRAME : top ? (KIND[top.type] || String(top.type).toLowerCase()) : 'text';
+          const layer = p.layers && p.layers.length ? p.layers[p.layers.length - 1] : '0';
+          const inBlock = !!(p.layers && p.layers.length > 1 && !owner && !(ent && ent.type === 'ATTRIB' && p.layers.length === 1));
+          if (!want(kind, inBlock, layer)) continue;
           const rot = Math.atan2(box[1][1] - box[0][1], box[1][0] - box[0][0]) * 180 / Math.PI;
           out.push({
             text: line.s, match: [i0, i1], sheetIdx: idx, xmm: cx, ymm: cy,
             hMM: Math.hypot(box[3][0] - box[0][0], box[3][1] - box[0][1]), rotDeg: Math.round(((rot % 360) + 360) % 360 * 1e6) / 1e6,
-            layer: p.layers && p.layers.length ? p.layers[p.layers.length - 1] : '0', // as drawn (layer 0 in blocks: the block's)
+            layer, // as drawn (layer 0 in blocks: the block reference's layer)
             handle: top && top.handle != null ? String(top.handle) : (p.handle != null ? String(p.handle) : null),
-            kind: p.ole ? KIND.OLE2FRAME : top ? (KIND[top.type] || String(top.type).toLowerCase()) : 'text',
-            box, viewportId: part.viewportId, space: part.kind,
+            kind, inBlock, box, viewportId: part.viewportId, space: part.kind,
           });
         }
       }
