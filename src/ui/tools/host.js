@@ -405,7 +405,7 @@ export function createToolHost(opts) {
     if (!SIZES.includes(size)) size = 'half';
     panelSize = size;
     panel.dataset.size = size;
-    if (!panel.hidden) stage.dataset.panelSize = size;
+    if (!panel.hidden && ctx.isPhone) stage.dataset.panelSize = size; else delete stage.dataset.panelSize;
     applyHeight();
     dropCover();
     grab.setAttribute('aria-label', `Panel size: ${SIZE_WORDS[size]}. Tap to change it`);
@@ -444,8 +444,8 @@ export function createToolHost(opts) {
     const h = panel.getBoundingClientRect().height;
     const i0 = SIZES.indexOf(d.size);
     let to;
-    if (d.v > 0.5) to = i0 - 1;                  // flicked down
-    else if (d.v < -0.5) to = i0 + 1;            // flicked up
+    if (d.v > 0.4) to = i0 - 1;                  // flicked down
+    else if (d.v < -0.4) to = i0 + 1;            // flicked up
     else to = SIZES.reduce((b, s, i) => (Math.abs(H[s] - h) < Math.abs(H[SIZES[b]] - h) ? i : b), 0);
     if (to < 0 || h < H.peek * 0.6) { closePanel(false); return; }
     setSize(SIZES[Math.min(to, SIZES.length - 1)]);
@@ -501,6 +501,7 @@ export function createToolHost(opts) {
     // the bottom sheet's heights follow the stage (full screen, turning the phone)
     heights = null;
     applyHeight();
+    if (!panel.hidden && ctx.isPhone) stage.dataset.panelSize = panelSize; else delete stage.dataset.panelSize;
   }
   const ro = new ResizeObserver(layout);
   ro.observe(stage);

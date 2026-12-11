@@ -425,6 +425,7 @@ function setupViewer(rec) {
   $('.stage', el).addEventListener('pointerdown', () => $('.stage', el).classList.add('touched'), { once: true });
   // keyboard: arrows move, + and - zoom, F or 0 fits
   canvas.addEventListener('keydown', (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey) return; // Ctrl+F opens Find (tool host), not Fit
     const step = 60 * (window.devicePixelRatio || 1);
     const k = e.key;
     if (k === 'ArrowLeft') rec.viewer.panBy(step, 0);

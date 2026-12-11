@@ -309,21 +309,21 @@
 /* tools used on the drawing: their instruction ("Tap where the length starts") shows above the drawing instead */
 .stage.has-tools.tools-compact.tool-pointer.panel-open:not([data-panel-size="full"]) .tbar-hint.on { opacity: 1; }
 /* Measure: the result and its buttons (Undo, Done, Save) */
-.stage[data-panel-size="peek"] .tpanel .ms > :not(.ms-read):not(.ms-acts):not(.ms-sr):not(.ms-save):not(.ms-wall) { display: none; }
+.stage.tools-compact[data-panel-size="peek"] .tpanel .ms > :not(.ms-read):not(.ms-acts):not(.ms-sr):not(.ms-save):not(.ms-wall) { display: none; }
 /* Inspect: what the object is and its main sizes */
-.stage[data-panel-size="peek"] .tpanel .in-look, .stage[data-panel-size="peek"] .tpanel .in-sec,
-.stage[data-panel-size="peek"] .tpanel .tpanel-content > .tp-row-actions, .stage[data-panel-size="peek"] .tpanel .in-handle,
-.stage[data-panel-size="peek"] .tpanel .in-row.small { display: none; }
+.stage.tools-compact[data-panel-size="peek"] .tpanel .in-look, .stage.tools-compact[data-panel-size="peek"] .tpanel .in-sec,
+.stage.tools-compact[data-panel-size="peek"] .tpanel .tpanel-content > .tp-row-actions, .stage.tools-compact[data-panel-size="peek"] .tpanel .in-handle,
+.stage.tools-compact[data-panel-size="peek"] .tpanel .in-row.small { display: none; }
 /* Markup: the drawing tools in one row that scrolls sideways, with Undo and Redo */
-.stage[data-panel-size="peek"] .tpanel .mk-panel > :not(.mk-tools):not(.mk-hist):not(.mk-live) { display: none; }
-.stage[data-panel-size="peek"] .tpanel .mk-tools { display: flex; overflow-x: auto; scrollbar-width: none; gap: 6px; }
-.stage[data-panel-size="peek"] .tpanel .mk-tools::-webkit-scrollbar { display: none; }
-.stage[data-panel-size="peek"] .tpanel .mk-tool { flex: 0 0 64px; }
+.stage.tools-compact[data-panel-size="peek"] .tpanel .mk-panel > :not(.mk-tools):not(.mk-hist):not(.mk-live) { display: none; }
+.stage.tools-compact[data-panel-size="peek"] .tpanel .mk-tools { display: flex; overflow-x: auto; scrollbar-width: none; gap: 6px; }
+.stage.tools-compact[data-panel-size="peek"] .tpanel .mk-tools::-webkit-scrollbar { display: none; }
+.stage.tools-compact[data-panel-size="peek"] .tpanel .mk-tool { flex: 0 0 64px; }
 /* Layers, Find, Symbols: the search and the list (options and notes are in the bigger panel) */
-.stage[data-panel-size="peek"] .tpanel .ly-summary, .stage[data-panel-size="peek"] .tpanel .fd-opts,
-.stage[data-panel-size="peek"] .tpanel .bk-note, .stage[data-panel-size="peek"] .tpanel .bk-exp { display: none; }
+.stage.tools-compact[data-panel-size="peek"] .tpanel .ly-summary, .stage.tools-compact[data-panel-size="peek"] .tpanel .fd-opts,
+.stage.tools-compact[data-panel-size="peek"] .tpanel .bk-note, .stage.tools-compact[data-panel-size="peek"] .tpanel .bk-exp { display: none; }
 /* Scale: the units and the views */
-.stage[data-panel-size="peek"] .tpanel .scale-details > .tp-note { display: none; }
+.stage.tools-compact[data-panel-size="peek"] .tpanel .scale-details > .tp-note { display: none; }
 
 /* ---------- one-time tip on touch screens: one finger places, two fingers move ---------- */
 .tbar-tip {
