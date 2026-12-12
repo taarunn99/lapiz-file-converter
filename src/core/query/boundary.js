@@ -356,7 +356,7 @@ function* arrange(edges, eps, info, gapTol = 0) {
         const br = bridgeAt(X, e, cands, eps, gapTol);
         if (br) { br.bid = bridges.length; bridges.push(br); }
       }
-      if ((i & 255) === 255) yield;
+      if ((i & 255) === 255) { if (info.deadline && now() > info.deadline) throw TOO_SLOW; yield; }
     }
     if (bridges.length) { edges = edges.concat(bridges); mkGrid(); }
     info.bridges = bridges.length;
@@ -387,7 +387,8 @@ function* arrange(edges, eps, info, gapTol = 0) {
         for (const p of ends(B)) if (p[0] >= ba[0] - eps && p[0] <= ba[2] + eps && p[1] >= ba[1] - eps && p[1] <= ba[3] + eps) { const r = nearest(A, p); if (r && r.d <= eps) addSplit(i, r.t); }
       }
     });
-    if ((i & 127) === 127) yield;
+    if ((i & 7) === 7 && info.deadline && now() > info.deadline) throw TOO_SLOW;
+    if ((i & 127) === 127) { if (info.deadline && now() > info.deadline) throw TOO_SLOW; yield; }
   }
   info.tests = tests;
   // A whole circle is cut in four (a piece must not come back to its start); a copy of it drawn over it (or an arc of
@@ -442,7 +443,7 @@ function* arrange(edges, eps, info, gapTol = 0) {
       }
     }
   }
-  yield;
+  { if (info.deadline && now() > info.deadline) throw TOO_SLOW; yield; }
   // end points -> vertices (points closer than eps are one)
   const m = pieces.length;
   const px = new Float64Array(2 * m), py = new Float64Array(2 * m);
@@ -466,7 +467,7 @@ function* arrange(edges, eps, info, gapTol = 0) {
   }
   const vid = new Int32Array(2 * m).fill(-1), vx = [], vy = [];
   for (let k = 0; k < 2 * m; k++) { const r = find(k); if (vid[r] < 0) { vid[r] = vx.length; vx.push(px[r]); vy.push(py[r]); } vid[k] = vid[r]; }
-  yield;
+  { if (info.deadline && now() > info.deadline) throw TOO_SLOW; yield; }
   // pieces about as short as the tolerance (where three lines nearly meet, they leave a crumb of a triangle) are
   // shrunk to a point: their directions are not reliable, and the order of lines around a point must be
   const vp = new Int32Array(vx.length); for (let i = 0; i < vx.length; i++) vp[i] = i;
@@ -1065,7 +1066,9 @@ function* traceViewBox(ix, vi, xmm, ymm, opts) {
     const tb = [box[0] - q[0], box[1] - q[1], box[2] - q[0], box[3] - q[1]];
     if (edges.length > LIMIT_PIECES) return { v, vi, q, gap: true, tooBig: true };
     const ta = prof ? now() : 0;
-    const A = yield* arrange(edges, eps, info, gt);
+    info.deadline = now() + 2 * budget;
+    let A;
+    try { A = yield* arrange(edges, eps, info, gt); } catch (e) { if (e === TOO_SLOW) return { v, vi, q, gap: true, tooBig: true, slow: true }; throw e; }
     if (prof) prof.push(['arrange', now() - ta, A.pieces.length, info.tests]);
     yield;
     const tt = prof ? now() : 0;
@@ -1132,7 +1135,10 @@ function* traceView(ix, vi, xmm, ymm, opts) {
   const edges = [...set].filter(k => !W.edges[k].bridge).map(k => ({ ...W.edges[k] }));
   if (prof) prof.push(['box of the outline', now() - ti, edges.length]);
   const ta = prof ? now() : 0;
-  const A = yield* arrange(edges, eps, info, gt);
+  // the exact face may take at most twice the time allowed for the search; past that the area is not given
+  info.deadline = now() + 2 * (opts.budgetMs || 4000);
+  let A;
+  try { A = yield* arrange(edges, eps, info, gt); } catch (e) { if (e === TOO_SLOW) return { v, vi, q, gap: true, tooBig: true, slow: true }; throw e; }
   const T = topology(A);
   if (prof) prof.push(['arrange', now() - ta, A.pieces.length, info.tests, info.bridges]);
   const cand = T.cycles.filter(c => c.area > eps * c.perimeter * 4 && boxHas(c.box, 0, 0)).sort((a, b) => a.area - b.area);
@@ -1334,6 +1340,7 @@ function gapOf(ix, R) {
   const { v, q, T } = R;
   const toS = (p) => ({ xmm: (p[0] + q[0]) * v.s + v.t[0], ymm: (p[1] + q[1]) * v.s + v.t[1] });
   const base = { id: null, method: 'boundary', area: null, perimeter: null, noArea: true, gap: true, exact: false, type: 'BOUNDARY', space: v.space, viewportId: v.id, units: v.space === 'paper' ? v.unitsName : ix.doc.units.name };
+  if (R.slow) return { ...base, gap: false, tooLong: true, note: 'There are too many curves around this point to work out the area in time. Zoom in and use Tap corners, or tap inside a simpler shape.' };
   if (R.tooBig) return { ...base, note: 'The lines around this point do not close near it (the area found would be too big). Tap inside a closed room, or use Tap corners.' };
   // the search ran out of time: say so, never that there is a gap
   if (R.outOfTime) return { ...base, gap: true, tooLong: true, note: 'The area around this point is very large (it may be the space outside the building), and the tool stopped before it found where its lines close. Tap inside a room, or use Tap corners.' };
