@@ -564,9 +564,16 @@ function* withBoundary(ix, objs, xmm, ymm, opts) {
   }
   const best = oc[0] || (objs[0] ? (() => { const c = { ...objs[0], kind: 'object' }; delete c.layer; return c; })() : null);
   if (best) {
-    const res = { ...best, choices: oc.length > 1 ? oc : null };
-    // the lines around the point do not close: said so beside the closed object (the open ends, for the screen)
-    if (b && b.gap) res.linesOpen = { note: b.note, gaps: b.gaps || [], openings: b.openings || null, choices: b.choices || null };
+    const lab = best.label || objectLabel(objs[0] || {});
+    const lc = b && b.gap && b.choices ? b.choices : [];
+    const choices = [{ ...best, label: lab }, ...lc, ...oc.filter(o => o.id !== best.id)];
+    const res = { ...best, label: lab, choices: choices.length > 1 ? choices : null, alternative: choices.length > 1 ? choices[1] : null };
+    // the lines around the point do not close: said so beside the closed object, in its note and as choices (the open
+    // ends, for the screen)
+    if (b && b.gap) {
+      res.linesOpen = { note: b.note, gaps: b.gaps || [], openings: b.openings || null, choices: b.choices || null };
+      if (b.note) res.note = [best.note, 'The area shown is the ' + lab.charAt(0).toLowerCase() + lab.slice(1) + '.', b.note].filter(Boolean).join(' ');
+    }
     return res;
   }
   return b;
