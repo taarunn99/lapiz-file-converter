@@ -422,10 +422,12 @@ function* arrange(edges, eps, info, gapTol = 0) {
       ts.sort((a, b) => d * (a - b));
     }
     const P = ts.map(t => pointAt(e, t));
+    // every cut is kept, even one a hair from another: the tiny piece between them is shrunk to a point when the
+    // points are joined below, which joins whatever met each of them (an end lying on this line a hair from its end)
     const keep = [0];
     for (let k = 1; k < ts.length; k++) {
       const last = keep[keep.length - 1];
-      if (Math.hypot(P[k][0] - P[last][0], P[k][1] - P[last][1]) <= eps) { if (k === ts.length - 1 && keep.length > 1) keep[keep.length - 1] = k; continue; }
+      if (P[k][0] === P[last][0] && P[k][1] === P[last][1]) { if (k === ts.length - 1 && keep.length > 1) keep[keep.length - 1] = k; continue; }
       keep.push(k);
     }
     for (let k = 1; k < keep.length; k++) {
