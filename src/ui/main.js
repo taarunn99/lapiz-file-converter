@@ -200,6 +200,32 @@ drop.addEventListener('drop', (e) => handleFiles([...(e.dataTransfer?.files || [
 window.addEventListener('dragover', (e) => e.preventDefault());
 window.addEventListener('drop', (e) => { e.preventDefault(); if (e.target.closest && !e.target.closest('#drop')) handleFiles([...(e.dataTransfer?.files || [])]); });
 
+// Copy a drawing in File Explorer or Finder, then press Ctrl+V (Cmd+V on a Mac) anywhere on the page to open it.
+const isMac = /Mac|iPhone|iPad/.test(navigator.platform || UA);
+document.querySelectorAll('.paste-key').forEach((k) => { k.textContent = isMac ? 'Cmd+V' : 'Ctrl+V'; });
+document.addEventListener('paste', (e) => {
+  const cd = e.clipboardData; if (!cd) return;
+  const files = [...(cd.files || [])];
+  if (!files.length) for (const it of cd.items || []) if (it.kind === 'file') { const f = it.getAsFile(); if (f) files.push(f); }
+  const t = e.target;
+  const typing = !!(t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName || '')));
+  const named = /\.(dwg|dxf)\b/i.test(cd.getData('text/plain') + ' ' + cd.getData('text/uri-list'));
+  const drawings = files.filter(f => isCad(f.name) || !/\.[a-z0-9]{2,4}$/i.test(f.name));
+  if (drawings.length) {
+    e.preventDefault();
+    // a copied file can come with a picture of its icon: open the drawings, report any other real files
+    handleFiles(files.filter(f => drawings.includes(f) || !/^image\//.test(f.type)));
+    return;
+  }
+  if (typing) return; // text pasted into a box stays normal
+  if (named && files.every(f => /^image\//.test(f.type))) {
+    e.preventDefault();
+    toast('This browser passed only the name of the copied file, not the file itself. Drag the file onto this page or press Choose files.', true);
+    return;
+  }
+  if (files.length) { e.preventDefault(); handleFiles(files); }
+});
+
 async function handleFiles(files) {
   const ok = [], bad = [];
   for (const f of files) {

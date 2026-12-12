@@ -168,6 +168,7 @@ img { display: block; max-width: 100%; height: auto; }
 .drop.over .drop-ico { transform: translateY(-4px); background: var(--blue); color: #fff; }
 .drop-title { font-family: var(--display); font-weight: 600; font-size: 22px; letter-spacing: -.01em; }
 .drop-sub { color: var(--ink-2); font-size: 15px; max-width: 40ch; text-wrap: balance; }
+.paste-key { font: 600 .85em var(--sans); padding: 1px 6px; border: 1px solid var(--blue-200); border-bottom-width: 2px; border-radius: 5px; background: var(--surface); color: var(--ink); white-space: nowrap; }
 .drop-btn {
   display: inline-flex; align-items: center; gap: 8px; margin-top: var(--s1);
   background: var(--blue); color: #fff; font-weight: 600; font-size: 15px;
