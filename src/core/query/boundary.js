@@ -747,6 +747,9 @@ class Walk {
     const key = (i + 524288) * 1048576 + (j + 524288);
     let C = this.raw.get(key);
     if (C) return C;
+    // a search reaching across a huge number of cells (a construction line kilometres long, a drawing far from its
+    // origin) is given up: never a hang and never memory running out
+    if (this.raw.size > 400000 || ((this.raw.size & 1023) === 1023 && now() > this.deadline)) throw TOO_SLOW;
     C = [];
     const cs = this.cs, e = this.eps, v = this.v, q = this.q, ix = this.ix;
     const x0 = i * cs - e, y0 = j * cs - e, x1 = (i + 1) * cs + e, y1 = (j + 1) * cs + e;
@@ -1496,7 +1499,9 @@ export function* traceGen(ix, xmm, ymm, opts = {}) {
   }
   let best = null, gap = null;
   for (const vi of views) {
-    const R = yield* traceView(ix, vi, xmm, ymm, opts);
+    let R;
+    try { R = yield* traceView(ix, vi, xmm, ymm, opts); }
+    catch (e) { if (e !== TOO_SLOW) throw e; const v = ix.views[vi]; R = { v, vi, q: sheetToView(v, xmm, ymm), gap: true, tooBig: true, slow: true }; }
     if (R.none) continue;
     if (R.Fo && !R.gap) {
       const r = resultOf(ix, R, style);
