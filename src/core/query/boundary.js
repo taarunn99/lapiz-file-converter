@@ -389,6 +389,13 @@ function* arrange(edges, eps, info, gapTol = 0) {
     if ((i & 127) === 127) yield;
   }
   info.tests = tests;
+  // A whole circle is cut in four (a piece must not come back to its start); a copy of it drawn over it (or an arc of
+  // it) must be cut at the same points, or the two would leave those points as two lines in exactly the same direction
+  for (let i = 0; i < n; i++) {
+    const e = edges[i];
+    if (e.k !== 'A' || Math.abs(e.t1 - e.t0) < TAU - 1e-9) continue;
+    for (let k = 1; k < 4; k++) { const t = e.t0 + (e.t1 - e.t0) * k / 4; addSplit(i, t); cross.push(pointAt(e, t)); }
+  }
   // Every crossing splits every line passing within eps of it: lines drawn over each other must be cut at the same
   // places, or a third line crossing them would meet only one of them (and the faces on the two sides would leak
   // into each other along the copy it does not meet).
