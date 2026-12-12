@@ -215,7 +215,7 @@ function hint(s) {
     else h = n === 0 ? v + ' the first point of the run' : v + ' the next point. Done or a double ' + v.toLowerCase() + ' finishes';
   } else if (s.mode === 'area') {
     const n = s.pts.length, cut = s.areaSign < 0;
-    if (s.areaMethod === 'inside') h = cut ? v + ' inside the opening to take it away' : v + ' inside a closed outline or hatch';
+    if (s.areaMethod === 'inside') h = cut ? v + ' inside the opening to take it away' : v + ' inside a room, roof or hatch';
     else if (s.arcMid) h = 'Now ' + v.toLowerCase() + ' where the curve ends';
     else if (s.curveNext && n) h = v + ' any point on the curve';
     else h = n === 0 ? v + (cut ? ' the first corner of the opening' : ' the first corner') : n < 3 ? v + ' the next corner' : v + ' the next corner, or press Close shape to finish';
