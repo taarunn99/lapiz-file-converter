@@ -27,7 +27,7 @@ for (const f of files) {
         if (h.length) { hits++; const inf = ix.info(h[0].id); JSON.stringify(inf); ix.outline(h[0].id); }
         const sn = ix.snap(x, y, 1.5, { from: prev });
         if (sn) { snaps++; if (prev) E.measureDistance(prev, sn); prev = sn; }
-        const ar = ix.areaAt(x, y); if (ar) areas++;
+        const ar = ix.areaAt(x, y, { budgetMs: +(process.env.QS_BUDGET || 4000) }); if (ar) areas++;
         const w = E.sheetToWorld(doc, idx, x, y); if (w) E.worldToSheet(doc, idx, w.x, w.y, w.z, w.viewportId);
         const d = Date.now() - a; tq += d; if (d > worstQ) { worstQ = d; worstQf = `${path.basename(f)} #${idx} (${x.toFixed(1)},${y.toFixed(1)})`; }
       }

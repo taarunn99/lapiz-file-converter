@@ -20,6 +20,7 @@ import { sheetToView, worldToView, viewsAt, isPlan } from './sheetinfo.js';
 // the objects AutoCAD's boundary detection uses
 const USE = new Set(['LINE', 'XLINE', 'RAY', 'ARC', 'CIRCLE', 'ELLIPSE', 'LWPOLYLINE', 'POLYLINE2D', 'POLYLINE3D', 'SPLINE', 'MLINE']);
 const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+const TOO_SLOW = new Error('boundary search over its time budget');
 const nextTask = typeof setImmediate === 'function' ? () => new Promise(r => setImmediate(r))
   : (typeof MessageChannel !== 'undefined' ? (() => { const ch = new MessageChannel(), q = []; ch.port1.onmessage = () => { const f = q.shift(); if (f) f(); }; return () => new Promise(r => { q.push(r); ch.port2.postMessage(0); }); })() : () => new Promise(r => setTimeout(r, 0)));
 // splines are followed by straight pieces this close to the curve: 0.001 mm on the sheet (0.1 mm at 1:100)
@@ -680,6 +681,8 @@ class Walk {
     this.capT = opts.capT || null;
     this.gt = opts.gt || 0; // gap tolerance (bridges at dead ends)
     this.raw = new Map(); this.bfrom = new Map();
+    // the search's deadline, and where two lines meet (worked out once per pair: on curves it takes a solver)
+    this.deadline = opts.deadline || Infinity; this.xmemo = new Map(); this.tc = 0;
   }
   objEdges(id) {
     let L = this.objs.get(id);
@@ -797,7 +800,12 @@ class Walk {
         for (const p of [f.a, f.b]) { const t = ((p[0] - ax) * rx + (p[1] - ay) * ry) / L1; if (t < 0 || t > 1) continue; const dx = ax + rx * t - p[0], dy = ay + ry * t - p[1]; if (dx * dx + dy * dy <= eps * eps) consider(t); }
         return;
       }
-      const xs = xsect(e, f, eps);
+      const mk = ei + ':' + k;
+      let xs = this.xmemo.get(mk);
+      if (!xs) {
+        if ((++this.tc & 15) === 0 && now() > this.deadline) throw TOO_SLOW;
+        xs = xsect(e, f, eps); this.xmemo.set(mk, xs);
+      }
       for (const r of xs) { const t = e.k === 'A' ? normT(e, r.t1) : r.t1; if (t != null) consider(t); }
       for (const p of [f.pa, f.pb]) if (p[0] >= eb[0] - eps && p[0] <= eb[2] + eps && p[1] >= eb[1] - eps && p[1] <= eb[3] + eps) { const r = nearest(e, p); if (r && r.d <= eps) consider(e.k === 'A' ? normT(e, r.t) : r.t); }
     };
@@ -993,7 +1001,7 @@ class Walk {
 }
 
 function* walkView(ix, vi, q, fb, eps, opts, info) {
-  const W = new Walk(ix, vi, q, eps, opts, info);
+  const W = new Walk(ix, vi, q, eps, { ...opts, deadline: now() + (opts.budgetMs || 4000) }, info);
   const ptol = SPLINE_TOL_MM / W.v.s;
   // the ray goes no further than the view
   const dir = [Math.cos(RAY), Math.sin(RAY)];
@@ -1004,6 +1012,7 @@ function* walkView(ix, vi, q, fb, eps, opts, info) {
   const maxSteps = opts.maxSteps || 20000;
   const t0 = now(), budget = opts.budgetMs || 4000;
   let s0 = 0, hit, deadAll = [], walks = 0;
+  try {
   while ((hit = W.ray(s0, smax))) {
     const w = W.walk(hit.k, hit.u, hit.d, maxSteps);
     walks++;
@@ -1014,6 +1023,11 @@ function* walkView(ix, vi, q, fb, eps, opts, info) {
     if (w.area > eps * 1e-3) return { W, w, ptol, walks };
     s0 = W.rayExit(w.pieces) + 2 * eps; // an island: the face's outline is further along the ray
     if (now() - t0 > budget) return { W, open: true, tooBig: true, dead: deadAll };
+  }
+  } catch (e) {
+    // too many curves to meet within the time allowed: say the area is too big to trace, never hang
+    if (e === TOO_SLOW) return { W, open: true, tooBig: true, dead: deadAll };
+    throw e;
   }
   return walks ? { W, open: true, dead: deadAll } : { none: true };
 }
