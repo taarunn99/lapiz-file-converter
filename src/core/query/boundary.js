@@ -537,12 +537,14 @@ function lineLine(A, B, i, j, eps, splits, cross = null) {
   }
 }
 
-// Order of lines leaving one point: by their direction a short way along them (4 x the tolerance), not at the point
-// itself. Lines that leave in the same direction (a door leaf's end and its swing, tangent to each other) are then
-// told apart by how they curve, whatever tiny rounding the directions carry in the frame of the view (the Model sheet
-// and a layout view are turned differently). A turn of k (1 / radius, positive to the left) moves the direction at
-// distance r by k r / 2.
-function pang(a, k, eps) { let x = a + k * 2 * eps; if (x > Math.PI) x -= 2 * Math.PI; else if (x <= -Math.PI) x += 2 * Math.PI; return x; }
+// Order of lines leaving one point: by their direction a short way along them (64 x the tolerance, the distance
+// within which two crossings are one meeting, see xsect), not at the point itself. Lines that leave in the same
+// direction (a door leaf's end and its swing, tangent to each other) are then told apart by how they curve, whatever
+// tiny rounding the directions carry in the frame of the view (the Model sheet and a layout view are turned
+// differently); and two curves that touch (two crossings a hair apart, taken as one meeting) are ordered as they lie
+// past it, not as they lie between the two crossings. A turn of k (1 / radius, positive to the left) moves the
+// direction of the chord to distance r by k r / 2.
+function pang(a, k, eps) { let x = a + k * 32 * eps; if (x > Math.PI) x -= 2 * Math.PI; else if (x <= -Math.PI) x += 2 * Math.PI; return x; }
 // Half-edges, faces and their properties.
 function topology(A) {
   const { pieces, vx, vy } = A, m = pieces.length, H = 2 * m, nv = vx.length;
