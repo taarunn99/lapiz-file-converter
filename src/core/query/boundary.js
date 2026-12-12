@@ -146,10 +146,23 @@ const nearBox = (b, X, r) => X[0] >= b[0] - r && X[0] <= b[2] + r && X[1] >= b[1
 // The bridge closing the gap at end X of edge e (cands: the lines near X), or null.
 function bridgeAt(X, e, cands, eps, tol) {
   if (!(tol > eps) || !deadEnd(X, cands, eps)) return null;
-  // a line that runs a hair past a line it crosses (an overrun at a corner) is joined already: no bridge
+  // a line that runs a hair past a line it crosses (an overrun at a corner) is joined already: no bridge. A spline is
+  // one line (all its straight stand-ins), and the point where a piece joins the next piece of its own object is no
+  // crossing (a polyline whose last piece is shorter than the tolerance still gets its gap closed).
+  const own = e.src ? cands.filter(g => g.src === e.src && !g.bridge) : [e];
+  const far = Math.hypot(e.pa[0] - X[0], e.pa[1] - X[1]) <= Math.hypot(e.pb[0] - X[0], e.pb[1] - X[1]) ? e.pb : e.pa;
   for (const f of cands) {
-    if (f === e || f.bridge || !nearBox(f.box, X, tol)) continue;
-    for (const r of xsect(e, f, eps)) { const P = r.p || (e.k === 'L' ? [e.a[0] + (e.b[0] - e.a[0]) * r.t1, e.a[1] + (e.b[1] - e.a[1]) * r.t1] : pointAt(e, r.t1)); if (Math.hypot(P[0] - X[0], P[1] - X[1]) <= tol) return null; }
+    if (f === e || f.bridge || (e.src && f.src === e.src) || !nearBox(f.box, X, tol)) continue;
+    for (const g of own) {
+      if (!nearBox(g.box, X, tol)) continue;
+      for (const r of xsect(g, f, eps)) {
+        const P = r.p || (g.k === 'L' ? [g.a[0] + (g.b[0] - g.a[0]) * r.t1, g.a[1] + (g.b[1] - g.a[1]) * r.t1] : pointAt(g, r.t1));
+        const d = Math.hypot(P[0] - X[0], P[1] - X[1]);
+        if (d <= eps || d > tol) continue;
+        if (g === e && f.id === e.id && Math.hypot(P[0] - far[0], P[1] - far[1]) <= 2 * eps) continue;
+        return null;
+      }
+    }
   }
   let best = null;
   for (const f of cands) {
