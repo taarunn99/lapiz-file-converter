@@ -1062,7 +1062,7 @@ function* traceViewBox(ix, vi, xmm, ymm, opts) {
     // the smallest anticlockwise boundary around the point
     const cand = T.cycles.filter(c => c.area > eps * c.perimeter * 4 && boxHas(c.box, 0, 0)).sort((a, b) => a.area - b.area);
     let Fo = null;
-    for (const c of cand) if (pointInPoly(polyOf(T, c, ptol), 0, 0)) { Fo = c; break; }
+    for (const c of cand) if (pointInPoly(polyOf(T, c, ptol), 0, 0)) { Fo = pruneLobes(T, c, ptol); break; }
     // inside the search box with room to spare: nothing outside it can change this face (the view's own edge is a
     // hard limit: nothing is seen beyond it)
     const m8 = eps * 8 + gt; // a gap bridged to a line outside the box could change the face
@@ -1123,7 +1123,7 @@ function* traceView(ix, vi, xmm, ymm, opts) {
   if (prof) prof.push(['arrange', now() - ta, A.pieces.length, info.tests, info.bridges]);
   const cand = T.cycles.filter(c => c.area > eps * c.perimeter * 4 && boxHas(c.box, 0, 0)).sort((a, b) => a.area - b.area);
   let Fo = null;
-  for (const c of cand) if (pointInPoly(polyOf(T, c, ptol), 0, 0)) { Fo = c; break; }
+  for (const c of cand) if (pointInPoly(polyOf(T, c, ptol), 0, 0)) { Fo = pruneLobes(T, c, ptol); break; }
   const m8 = eps * 8 + gt;
   // the cells cover gb completely, so lines outside them lie wholly outside gb (and a bridge to them could reach
   // no further than the gap tolerance into it)
@@ -1180,6 +1180,44 @@ function splineFix(T, c) {
   return { area, perimeter: per };
 }
 
+// The face around the point, without parts that touch it at a single point only. Lines drawn twice a hair apart can
+// leave such a part joined to the face's outline at one point (a wall cavity hanging on a corner); a region that
+// touches the face only at a point is not part of it (AutoCAD's boundary does not take it either). The outline is
+// cut into simple loops where it comes back to a point it passed: of the loops that enclose area, only the one around
+// the point is kept, with the holes and lines hanging inside it.
+function pruneLobes(T, c, ptol) {
+  const L = c.list;
+  if (L.length < 4) return c;
+  const pos = new Map(), st = [], loops = [];
+  for (const e of L) {
+    const v = T.org[e];
+    if (pos.has(v)) { const lp = st.splice(pos.get(v)); for (const h of lp) pos.delete(T.org[h]); loops.push(lp); }
+    pos.set(v, st.length); st.push(e);
+  }
+  if (!loops.length) return c;
+  loops.push(st);
+  const areaOf = (lp) => { let a = 0; for (const e of lp) a += (e & 1 ? -1 : 1) * T.parea[e >> 1]; return a; };
+  const As = loops.map(areaOf), tol = T.eps * 4;
+  const pos2 = loops.map((lp, i) => As[i] > tol * 1e3 ? i : -1).filter(i => i >= 0);
+  if (pos2.length < 2) return c;
+  const keep = pos2.find(i => pointInPoly(polyOf(T, { list: loops[i] }, ptol), 0, 0));
+  if (keep == null) return c;
+  const KP = polyOf(T, { list: loops[keep] }, ptol);
+  const mid = (e) => { const p = T.pieces[e >> 1]; return p.k === 'L' ? [(T.vx[p.va] + T.vx[p.vb]) / 2, (T.vy[p.va] + T.vy[p.vb]) / 2] : pointAt(p, (p.t0 + p.t1) / 2); };
+  const kept = new Set(loops[keep]);
+  loops.forEach((lp, i) => {
+    if (i === keep || pos2.includes(i)) return;
+    let best = lp[0], bl = -1;
+    for (const e of lp) if (T.plen[e >> 1] > bl) { bl = T.plen[e >> 1]; best = e; }
+    const m = mid(best);
+    if (pointInPoly(KP, m[0], m[1])) for (const e of lp) kept.add(e);
+  });
+  const list = L.filter(e => kept.has(e));
+  let area = 0, per = 0;
+  for (const e of list) { area += (e & 1 ? -1 : 1) * T.parea[e >> 1]; if (T.cyc[e ^ 1] !== c.id) per += T.plen[e >> 1]; }
+  return { ...c, list, area, perimeter: per, poly: undefined, lobes: pos2.length - 1 };
+}
+
 // Islands of the face (style 'outer': closed groups directly inside it; 'normal': nested ones alternate; 'ignore').
 function islandsOf(T, Fo, ptol, style, eps) {
   if (style === 'ignore') return [];
@@ -1188,7 +1226,7 @@ function islandsOf(T, Fo, ptol, style, eps) {
   // closed groups inside the face's outline: their outer boundaries (clockwise cycles of other groups)
   const holes = [], subs = [];
   for (const c of T.cycles) {
-    if (c === Fo || !inF(c)) continue;
+    if (c === Fo || c.id === Fo.id || !inF(c)) continue;
     if (c.comp === Fo.comp) { if (c.area > 0) subs.push(c); continue; } // shapes hanging on the outline itself
     if (!(c.area < -eps * c.perimeter * 4)) continue; // open lines only (no area): not an island
     const p0 = [T.vx[T.org[c.list[0]]], T.vy[T.org[c.list[0]]]];
@@ -1383,7 +1421,7 @@ function* leakOf(ix, R, style, r) {
   const T2 = topology(A);
   const cand = T2.cycles.filter(c => c.area > eps * c.perimeter * 4 && boxHas(c.box, 0, 0)).sort((a, b) => a.area - b.area);
   let F2 = null;
-  for (const c of cand) if (pointInPoly(polyOf(T2, c, R.ptol), 0, 0)) { F2 = c; break; }
+  for (const c of cand) if (pointInPoly(polyOf(T2, c, R.ptol), 0, 0)) { F2 = pruneLobes(T2, c, R.ptol); break; }
   if (!F2 || !(F2.area < 0.5 * Fo.area)) return null;
   const r2 = resultOf(ix, { ...R, T: T2, Fo: F2, info }, style);
   delete r2._face;
