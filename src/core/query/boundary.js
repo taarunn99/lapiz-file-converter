@@ -466,7 +466,8 @@ function* arrange(edges, eps, info, gapTol = 0) {
     const p = pieces[i], u = vid[2 * i], w = vid[2 * i + 1];
     if (u === w) continue;
     const L = p.k === 'L' ? Math.hypot(p.b[0] - p.a[0], p.b[1] - p.a[1]) : Math.max(Math.hypot(p.u[0], p.u[1]), Math.hypot(p.v[0], p.v[1])) * Math.abs(p.t1 - p.t0);
-    if (L <= 4 * eps) { const a = vf(u), b = vf(w); if (a !== b) { vp[b] = a; shrunk++; } }
+    // a closed gap's free end moves onto the line it was joined to, not that line's point onto the free end
+    if (L <= 4 * eps) { const a = vf(u), b = vf(w); if (a !== b) { if (p.bridge) vp[a] = b; else vp[b] = a; shrunk++; } }
   }
   // Two short pieces between the same two points (a lens no wider than the tolerance: a line ending on a small arc a
   // hair past where it crosses it) are one point too: their directions at the two ends cannot be told apart reliably,
